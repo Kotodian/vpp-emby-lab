@@ -3028,7 +3028,12 @@ http1_app_tx_callback (http_ctx_t *hc, u32 req_index, transport_send_params_t *s
 {
   http_ctx_t *req;
 
-  req = http_ctx_get_w_thread (req_index, hc->c_thread_index);
+  req = http_ctx_get_w_thread_if_valid (req_index, hc->c_thread_index);
+  if (!req)
+    {
+      HTTP_DBG (1, "req already deleted");
+      return;
+    }
 
   if (PREDICT_FALSE (req->req_flags & HTTP_REQ_F_TX_CANCELLED))
     {
@@ -3087,7 +3092,12 @@ http1_app_rx_evt_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t th
   if (PREDICT_FALSE (hc->state == HTTP_CONN_STATE_CLOSED))
     return;
 
-  req = http_ctx_get_w_thread (req_index, thread_index);
+  req = http_ctx_get_w_thread_if_valid (req_index, thread_index);
+  if (!req)
+    {
+      HTTP_DBG (1, "req already deleted");
+      return;
+    }
 
   if (http1_req_state_is_rx_valid (hc, req))
     http1_req_run_state_machine (hc, req, 0, 0);

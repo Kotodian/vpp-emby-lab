@@ -80,9 +80,16 @@ add_vpp_tool(vcl_socket_proxy
 
 option(VPP_BUILD_VCL_TESTS "Build VCL tests" ON)
 if(VPP_BUILD_VCL_TESTS)
+  # Link the code under test directly so fixtures can override calls despite -Bsymbolic-functions.
   add_vpp_test(vcl_ldp_socket_test
-    SOURCES test_socket.c
+    SOURCES test_socket.c vppcom.c
     LINK_LIBRARIES vcl_ldpreload vppcom vppinfra svm dl pthread
+    ENABLE_EXPORTS
+    NO_INSTALL
+  )
+  add_vpp_test(vcl_locked_mt_test
+    SOURCES test_locked.c vcl_locked.c
+    LINK_LIBRARIES vppcom vppinfra svm dl pthread
     ENABLE_EXPORTS
     NO_INSTALL
   )

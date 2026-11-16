@@ -1213,6 +1213,10 @@ vls_mt_acq_locks (vcl_locked_session_t *vls, vls_mt_ops_t op)
       vls_mt_spool_rlock ();
       break;
     case VLS_MT_OP_SPOOL:
+      /* Pool operations such as accept can wait for control replies. The
+       * wait hooks release/reacquire the MQ lock, so it must be owned here
+       * too, in the same MQ-before-spool order used by polling. */
+      vls_mt_mq_lock ();
       vls_mt_spool_wlock ();
       break;
     default:

@@ -13,6 +13,7 @@
 #include <vnet/session/application_interface.h>
 #include <vnet/session/application_local.h>
 #include <vnet/session/session_debug.h>
+#include <vnet/session/session_tx.h>
 #include <svm/queue.h>
 #include <sys/timerfd.h>
 
@@ -1058,13 +1059,9 @@ session_tx_dgram_copy (session_tx_context_t *ctx, u32 len, u8 *data, u32 left)
     {
       /* Dgram sent, the burst drops it */
       ctx->dgram_offset += hdr->data_length + SESSION_CONN_HDR_LEN;
-      /* The burst's scan checked the dgrams after the first have the same
-       * length and nothing sent, so their headers need not be read */
+      /* Complete datagrams in a batch may have different lengths. */
       if (left > n_bytes_read)
-	{
-	  hdr->data_length = ctx->dgram_len;
-	  hdr->data_offset = 0;
-	}
+        svm_fifo_peek (ctx->s->tx_fifo, ctx->dgram_offset, sizeof (*hdr), (u8 *) hdr);
     }
 
   return n_bytes_read;
@@ -1169,7 +1166,7 @@ session_tx_fill_buffer (session_worker_t *wrk, session_tx_context_t *ctx, vlib_b
     session_tx_fifo_chain_tail (wrk, ctx, b, n_bufs, is_dgram, dma);
 }
 
-/* Bytes to send from the same length dgrams at the head of the tx fifo, in
+/* Bytes to send from complete datagrams or a segmented datagram, in
  * up to max_segs segments of at most snd_mss bytes */
 always_inline void
 session_tx_set_dgram_params (vlib_main_t *vm, session_tx_context_t *ctx, session_tx_burst_t *b,
@@ -1179,7 +1176,7 @@ session_tx_set_dgram_params (vlib_main_t *vm, session_tx_context_t *ctx, session
 
   n_bytes_per_buf = vlib_buffer_get_default_data_size (vm);
   ctx->dgram_offset = 0;
-  ctx->dgram_len = 0;
+  ctx->n_segs_per_evt = 0;
 
   /* A lone header may be a zero length dgram, which must reach the drop below */
   if (max_dequeue < sizeof (ctx->hdr))
@@ -1204,43 +1201,25 @@ session_tx_set_dgram_params (vlib_main_t *vm, session_tx_context_t *ctx, session
     }
   ASSERT (ctx->hdr.data_length > ctx->hdr.data_offset);
   len = ctx->hdr.data_length - ctx->hdr.data_offset;
-  ctx->sp.snd_mss = clib_min (ctx->sp.snd_mss, len);
-
-  if (ctx->hdr.gso_size)
-    {
-      ctx->sp.snd_mss = clib_min (ctx->sp.snd_mss, ctx->hdr.gso_size);
-    }
-
-  /* Process multiple dgrams if smaller than min (buf_space, mss).
-   * This avoids handling multiple dgrams if they require buffer
-   * chains */
   chain_limit = clib_min (n_bytes_per_buf - TRANSPORT_MAX_HDRS_LEN, ctx->sp.snd_mss);
-  if (ctx->hdr.data_length <= chain_limit)
+  if (!ctx->hdr.data_offset && !ctx->hdr.gso_size && len <= chain_limit)
     {
-      u32 first_dgram_len, offset, max_offset, n_dgrams = 1;
-      session_dgram_hdr_t hdr;
-
-      ctx->sp.snd_mss = clib_min (ctx->sp.snd_mss, len);
-      offset = ctx->hdr.data_length + sizeof (session_dgram_hdr_t);
-      first_dgram_len = len;
-      max_offset = clib_min (max_dequeue, 32 << 10);
-
-      while (offset < max_offset)
-	{
-	  svm_fifo_peek (ctx->s->tx_fifo, offset, sizeof (hdr), (u8 *) &hdr);
-	  if (offset + sizeof (hdr) + hdr.data_length > max_dequeue ||
-	      first_dgram_len != hdr.data_length)
-	    break;
-	  /* Only the first dgram can have been sent in part */
-	  ASSERT (hdr.data_offset == 0);
-	  len += first_dgram_len;
-	  /* A dgram past the burst only shows more are ready */
-	  if (n_dgrams++ >= max_segs)
-	    break;
-	  offset += sizeof (hdr) + hdr.data_length;
-	}
-      ctx->dgram_len = first_dgram_len;
+      u32 payload, count;
+      count = session_tx_plan_dgrams (ctx->s->tx_fifo, clib_min (max_dequeue, 32 << 10),
+                                      max_segs, chain_limit, ~0, &payload);
+      if (count)
+        {
+          ctx->max_len_to_snd = b->max_dequeue = payload;
+          ctx->n_segs_per_evt = ctx->n_bufs_needed = count;
+          ctx->n_bufs_per_seg = 1;
+          ctx->deq_per_buf = ctx->deq_per_first_buf = chain_limit;
+          return;
+        }
     }
+
+  ctx->sp.snd_mss = clib_min (ctx->sp.snd_mss, len);
+  if (ctx->hdr.gso_size)
+    ctx->sp.snd_mss = clib_min (ctx->sp.snd_mss, ctx->hdr.gso_size);
 
   /* Bytes ready in the dgrams the burst can send */
   b->max_dequeue = len;
@@ -1344,7 +1323,8 @@ session_tx_burst_inline (session_worker_t *wrk, session_tx_burst_t *b, u8 is_dgr
       ctx->max_len_to_snd = b->n_bytes;
     }
 
-  session_tx_set_buffer_params (vm, ctx);
+  if (!is_dgram || !ctx->n_segs_per_evt)
+    session_tx_set_buffer_params (vm, ctx);
   next_index = b->next_node;
   is_cless = is_dgram && transport_connection_is_cless (ctx->tc);
 

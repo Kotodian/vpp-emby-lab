@@ -32,7 +32,6 @@ typedef struct session_tx_context_
   u16 n_segs_per_evt;
   u16 n_bufs_needed;
   u8 n_bufs_per_seg;
-  u16 dgram_len;    /**< dgram bursts, length of the dgrams after the first */
   u32 dgram_offset; /**< dgram bursts, tx fifo offset of the current dgram */
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
   session_dgram_hdr_t hdr; /**< dgram bursts, header of the current dgram */

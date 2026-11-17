@@ -2930,6 +2930,16 @@ tcp_test_bbr (vlib_main_t *vm, unformat_input_t *input)
       return -1;
     }
 
+  /* Half-open connections have selected BBR but do not own a BBR pool
+   * entry yet. Formatting must not dereference worker state in that phase. */
+  clib_memset (tc, 0, sizeof (*tc));
+  tc->state = TCP_STATE_SYN_SENT;
+  tc->c_thread_index = (clib_thread_index_t) ~0;
+  tc->cc_algo = tcp_cc_algo_get (TCP_CC_BBR);
+  state = format (0, "%U%c", tc->cc_algo->format, tc, 0);
+  TCP_TEST (strstr ((char *) state, "not initialized") != 0,
+	    "bbr formats a half-open connection without pool state: %s", state);
+  vec_free (state);
   tcp_test_set_time (thread_index, 1);
   if (tcp_test_bbr_edges (thread_index))
     return 1;
@@ -2948,6 +2958,10 @@ tcp_test_bbr (vlib_main_t *vm, unformat_input_t *input)
   TCP_TEST (bbr_send_quantum (tc, expected_rate) == 2 * tc->snd_mss,
 	    "bbr send quantum respects small MSS (%u)", bbr_send_quantum (tc, expected_rate));
   tcp_test_bbr_cleanup (tc);
+  state = format (0, "%U%c", tc->cc_algo->format, tc, 0);
+  TCP_TEST (strstr ((char *) state, "not initialized") != 0,
+	    "bbr formats a connection after releasing its pool state: %s", state);
+  vec_free (state);
 
   /* Refresh the cached quantum when the effective MSS changes without a
    * pacing-rate change. Start from a 4 segment initial window. */
@@ -18264,7 +18278,7 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
       tcp_rack_state_t *rack;
       tcp_bt_sample_t *bts;
       session_worker_t *swrk = 0;
-      transport_send_params_t sp = { .max_burst_size = 1 };
+      transport_send_params_t sp = { .max_burst_size = 1, .flags = TRANSPORT_SND_F_CTRL_ONLY };
       u32 pending_bufs = 0, pending_nexts = 0, expected_seq;
       f64 old_rto, old_reo, now;
       int rv = 0;
@@ -18284,7 +18298,7 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
       tc->mss = tc->rcv_opts.mss = 1000;
       tc->rcv_opts.flags &= ~TCP_OPTS_FLAG_TSTAMP;
       tc->cfg_flags &= ~TCP_CFG_F_TSO;
-      transport_connection_snd_params (&tc->connection, &sp);
+      tcp_session_send_params (tc, &sp);
       tc->connection.flags &= ~TRANSPORT_CONNECTION_F_IS_TX_PACED;
       if (!TCP_TEST_I (svm_fifo_enqueue (ctx.client_s->tx_fifo, sizeof (data), data) ==
 			 sizeof (data),

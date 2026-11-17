@@ -377,6 +377,7 @@ void tcp_reschedule (tcp_connection_t * tc);
 fib_node_index_t tcp_lookup_rmt_in_fib (tcp_connection_t * tc);
 u32 tcp_session_push_header (transport_connection_t *tconn, vlib_buffer_t **b, u32 n_bufs,
 			     u32 available_bytes);
+void tcp_session_send_params (tcp_connection_t *tc, transport_send_params_t *sp);
 int tcp_session_custom_tx (void *conn, transport_send_params_t *sp);
 
 __clib_export void tcp_connection_timers_init (tcp_connection_t *tc);

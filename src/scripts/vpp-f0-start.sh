@@ -7,6 +7,10 @@ VPP=$VPP_INSTALL_DIR/bin/vpp
 VCTL="$VPP_INSTALL_DIR/bin/vppctl -s /run/vpp-dpdk/cli.sock"
 export LD_LIBRARY_PATH="$VPP_INSTALL_DIR/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+if [ -e /var/lib/vpp-f0-wan-on-linux ]; then
+  echo 'vpp-f0: WAN is held on Linux after a fault' >&2
+  exit 1
+fi
 if [ -e /run/vpp-wan-recovery-required ]; then
   echo 'vpp-f0: WAN recovery is still pending; refusing a competing cutover' >&2
   exit 1

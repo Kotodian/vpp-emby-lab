@@ -10955,8 +10955,13 @@ tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
       tc->ssthresh = tc->prev_ssthresh = 1500;
       tc->mrtt_us = 0.1;
       tcp_test_set_time (thread_index, exit_time);
+      transport_connection_tx_pacer_init (&tc->connection, 1000000, 0, tc->snd_mss);
+      transport_connection_tx_pacer_update_bytes (&tc->connection, tc->snd_mss);
       tcp_fastrecovery_on (tc);
       tcp_loss_exit_recovery (tc, &ac);
+      TCP_TEST (tc->c_pacer.bucket == -(f64) tc->snd_mss &&
+		  !transport_connection_tx_pacer_burst (&tc->connection),
+		"recovery exit preserves pacing debt on the next send");
       if (i)
 	{
 	  TCP_TEST ((bts->flags & (TCP_BTS_IS_LOST | TCP_BTS_TX_LOST)) ==

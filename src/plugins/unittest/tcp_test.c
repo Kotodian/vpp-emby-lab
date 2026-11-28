@@ -10276,6 +10276,23 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
       pending_bufs = vec_len (swrk->pending_tx_buffers);
       pending_nexts = vec_len (swrk->pending_tx_nexts);
       expected_seq = tc->snd_una + (tail ? 1000 : 0);
+      if (kind == 0)
+	{
+	  u32 flight = tcp_flight_size (tc);
+
+	  transport_connection_tx_pacer_init (&tc->connection, 1000000, tc->snd_mss,
+					      4 * tc->snd_mss);
+	  tc->cwnd = flight;
+	  tc->flags |= TCP_CONN_RXT_PENDING;
+	  if (!TCP_TEST_I (transport_custom_tx (TRANSPORT_PROTO_TCP, &tc->connection, &sp) == 0 &&
+			     tc->c_pacer.bucket == 0 && tc->c_pacer.catchup_credit == 0,
+			   "blocked recovery discards credit without charging unsent data"))
+	    {
+	      rv = 1;
+	      goto cleanup;
+	    }
+	  tc->cwnd = flight + tc->snd_mss;
+	}
       tc->flags |= TCP_CONN_RXT_PENDING;
       sp.max_burst_size = 1;
       if (!TCP_TEST_I (
@@ -10285,6 +10302,13 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
 				       vm, swrk->pending_tx_buffers[pending_bufs])))
 				      ->seq_number) == expected_seq,
 	    "RACK recovery transmits the selected segment %u", kind))
+	{
+	  rv = 1;
+	  goto cleanup;
+	}
+      if (kind == 0 &&
+	  !TCP_TEST_I (tc->c_pacer.bucket == -(f64) tc->snd_mss,
+		       "window-limited repair charges exactly the transmitted segment"))
 	{
 	  rv = 1;
 	  goto cleanup;

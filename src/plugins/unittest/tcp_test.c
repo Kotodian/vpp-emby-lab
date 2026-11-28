@@ -3806,6 +3806,7 @@ tcp_test_rto_rpc (void *argp)
   tc->rcv_dupacks = 0;
 
   tcp_fastrecovery_on (tc);
+  tcp_dsack_recovery_init (tc);
   a->fr_in_fastrecovery = tcp_in_fastrecovery (tc) && !tcp_in_recovery (tc);
 
   /* Use sentinels to verify snapshot preservation and loss-window reduction. */
@@ -3865,6 +3866,7 @@ tcp_test_headrtx_setup_rpc (void *argp)
   tc->flags |= TCP_CONN_RECOVERY | TCP_CONN_FRXT_FIRST | TCP_CONN_RXT_PENDING;
   tc->rcv_opts.flags |= TCP_OPTS_FLAG_SACK;
   tcp_test_rto_set_flight (tc, 4 * mss);
+  tcp_dsack_recovery_init (tc);
   tc->snd_congestion = tc->snd_nxt - mss;
   tc->snd_rxt_bytes = 0;
   tc->rxt_delivered = 0;
@@ -10242,6 +10244,7 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
       tc->sack_sb.lost_bytes += bts->max_seq - bts->min_seq;
       tc->lost += bts->max_seq - bts->min_seq;
       tcp_fastrecovery_on (tc);
+      tcp_dsack_recovery_init (tc);
       tcp_rack_recovery_init (tc);
       tc->snd_congestion = tc->snd_nxt;
       tc->cwnd = 8000;
@@ -11145,11 +11148,15 @@ tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
   tc->sack_sb.high_rxt = range.end;
   TCP_TEST (!tcp_bt_next_rack_rxt_range (tc, &range),
 	    "RACK retransmit selection skips fresh retransmissions and unexpired ranges");
+  TCP_TEST (tc->sack_sb.lost_bytes == 100 && !tcp_loss_should_reenter_recovery (tc, &ac, 1),
+	    "a repair still in flight cannot trigger a second RACK recovery");
 
   tcp_test_set_time (thread_index, 1.216);
   lost = tcp_rack_detect_loss (tc, &next_to);
   TCP_TEST (lost == 200 && tc->sack_sb.lost_bytes == 300,
 	    "coalesced timeout expires all remaining candidates");
+  TCP_TEST (tcp_loss_should_reenter_recovery (tc, &ac, 1),
+	    "a different expired range triggers RACK recovery with a repair in flight");
   tcp_test_rack_cleanup (tc);
 
   /* Verify that a lost retransmission is counted and rewinds high_rxt. */
@@ -11190,6 +11197,8 @@ tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
   tcp_test_set_time (thread_index, 2.336);
   lost = tcp_rack_detect_loss (tc, &next_to);
   TCP_TEST (lost == 100, "lost retransmission counted as a new loss");
+  TCP_TEST (tcp_loss_should_reenter_recovery (tc, &ac, 1),
+	    "an expired retransmission can trigger RACK recovery again");
   TCP_TEST (tc->sack_sb.lost_bytes == 100,
 	    "lost retransmission does not duplicate scoreboard loss");
   TCP_TEST (tc->sack_sb.high_rxt == 0, "lost retransmission rewinds high_rxt");

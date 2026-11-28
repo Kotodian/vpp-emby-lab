@@ -1632,16 +1632,31 @@ bt_next_rxt_range (tcp_byte_tracker_t *bt, tcp_bt_sample_t *cur, tcp_rxt_range_t
   return 1;
 }
 
+static tcp_bt_sample_t *
+bt_first_rack_loss (tcp_byte_tracker_t *bt, tcp_bt_sample_t *cur)
+{
+  /* IS_LOST is retained for aggregate accounting on a fresh retransmission.
+   * TX_LOST identifies the active transmission that is eligible to send. */
+  while (cur && (!(cur->flags & TCP_BTS_TX_LOST) || (cur->flags & TCP_BTS_IS_SACKED)))
+    cur = bt_next_sample (bt, cur);
+  return cur;
+}
+
+u8
+tcp_bt_has_rack_loss (tcp_connection_t *tc)
+{
+  tcp_byte_tracker_t *bt = tc->bt;
+
+  return tc->sack_sb.lost_bytes && bt_first_rack_loss (bt, bt_get_sample (bt, bt->head));
+}
+
 static u8
 bt_next_rack_rxt_range (tcp_byte_tracker_t *bt, tcp_bt_sample_t *cur, tcp_rxt_range_t *range,
 			tcp_bt_sample_t **range_start)
 {
   tcp_bt_sample_t *next;
 
-  /* IS_LOST is retained for aggregate accounting on a fresh retransmission.
-   * TX_LOST identifies the active transmission that is eligible to send. */
-  while (cur && (!(cur->flags & TCP_BTS_TX_LOST) || (cur->flags & TCP_BTS_IS_SACKED)))
-    cur = bt_next_sample (bt, cur);
+  cur = bt_first_rack_loss (bt, cur);
   if (!cur)
     {
       *range_start = 0;

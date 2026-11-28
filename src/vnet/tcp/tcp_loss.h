@@ -6,7 +6,7 @@
 #ifndef SRC_VNET_TCP_TCP_LOSS_H_
 #define SRC_VNET_TCP_TCP_LOSS_H_
 
-#include <vnet/tcp/tcp_types.h>
+#include <vnet/tcp/tcp_bt.h>
 
 __clib_export void tcp_loss_on_ack (tcp_connection_t *tc, tcp_ack_ctx_t *ac);
 __clib_export u8 tcp_loss_old_ack_needs_full_feedback (tcp_connection_t *tc);
@@ -94,7 +94,7 @@ static_always_inline u8
 tcp_loss_should_reenter_recovery (tcp_connection_t *tc, tcp_ack_ctx_t *ac, u8 has_sack)
 {
   if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_RACK))
-    return tc->sack_sb.lost_bytes != 0;
+    return tcp_bt_has_rack_loss (tc);
 
   return tcp_loss_default_should_enter_recovery (tc, ac, has_sack);
 }

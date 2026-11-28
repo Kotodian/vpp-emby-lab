@@ -5076,6 +5076,8 @@ typedef struct
   u8 first_cwnd_growth_enabled;
   u32 first_tr_occurences;
   u32 first_rto_boff;
+  f64 first_pacer_debt;
+  f64 first_pacer_credit;
   u32 cwnd_after_first;
   u32 flight_after_first;
   u32 cc_space_after_first;
@@ -5155,8 +5157,11 @@ tcp_test_rto_rpc (void *argp)
   tc->cwnd_limited_seq = tc->snd_una;
   tc->rcv_opts.flags |= TCP_OPTS_FLAG_SACK_PERMITTED;
   a->mss = tc->snd_mss;
+  transport_connection_tx_pacer_init (&tc->connection, 1000000, a->mss, a->mss);
   tcp_timer_retransmit_handler (tc);
 
+  a->first_pacer_debt = tc->c_pacer.bucket;
+  a->first_pacer_credit = tc->c_pacer.catchup_credit;
   a->first_in_recovery = tcp_in_recovery (tc);
   a->first_cwnd_growth_enabled = tc->cwnd_limited_seq == tc->snd_nxt;
   a->first_tr_occurences = tc->tr_occurences;
@@ -5584,6 +5589,12 @@ tcp_test_rto_reduce_once_e2e (vlib_main_t *vm, unformat_input_t *input)
 	goto cleanup;
       }
     if (!TCP_TEST_I ((a->first_rto_boff >= 1), "first rto backed off"))
+      {
+	rv = 1;
+	goto cleanup;
+      }
+    if (!TCP_TEST_I (a->first_pacer_debt == -(f64) a->mss && a->first_pacer_credit == 0,
+		     "RTO repair charges its segment without using idle pacing credit"))
       {
 	rv = 1;
 	goto cleanup;
@@ -18206,7 +18217,15 @@ tcp_test_tlp_probe_output (vlib_main_t *vm, tcp_connection_t *tc, clib_thread_in
   rack->flags |= TCP_RACK_F_TLP_RTT;
   rack->timer_type = TCP_RACK_TIMER_PTO;
 
+  transport_connection_tx_pacer_init (&tc->connection, 1000000, mss, mss);
   tcp_tlp_send_probe (tc);
+
+  if (!TCP_TEST_I (tc->c_pacer.bucket == -(f64) mss && tc->c_pacer.catchup_credit == 0,
+		   "TLP %s probe charges its segment without using idle pacing credit", probe_kind))
+    {
+      rv = 1;
+      goto cleanup;
+    }
 
   if (!TCP_TEST_I (vec_len (swrk->pending_tx_buffers) == pending_bufs_len + 1 &&
 		     vec_len (swrk->pending_tx_nexts) == pending_nexts_len + 1,
@@ -18424,6 +18443,8 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
 	      goto cleanup;
 	    }
 	  tc->cwnd = flight + tc->snd_mss;
+	  transport_connection_tx_pacer_update_bytes (&tc->connection, tc->snd_mss);
+	  tcp_fastrecovery_first_on (tc);
 	}
       tc->flags |= TCP_CONN_RXT_PENDING;
       sp.max_burst_size = 1;
@@ -18439,8 +18460,9 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
 	  goto cleanup;
 	}
       if (kind == 0 &&
-	  !TCP_TEST_I (tc->c_pacer.bucket == -(f64) tc->snd_mss,
-		       "window-limited repair charges exactly the transmitted segment"))
+	  !TCP_TEST_I (tc->c_pacer.bucket == -2.0 * tc->snd_mss && !tcp_fastrecovery_first (tc) &&
+			 !transport_connection_tx_pacer_burst (&tc->connection),
+		       "the first RACK repair sends one MSS with debt and charges it once"))
 	{
 	  rv = 1;
 	  goto cleanup;
@@ -19571,7 +19593,12 @@ tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
   tc->ssthresh = 1500;
   tc->mrtt_us = 0.1;
   tc->flags |= TCP_CONN_RXT_PENDING;
+  transport_connection_tx_pacer_init (&tc->connection, 1000000, 0, tc->snd_mss);
+  transport_connection_tx_pacer_update_bytes (&tc->connection, tc->snd_mss);
   tcp_loss_enter_recovery (tc);
+  TCP_TEST (tc->c_pacer.bucket == -(f64) tc->snd_mss &&
+	      !transport_connection_tx_pacer_burst (&tc->connection),
+	    "recovery entry preserves pacing debt before a repair");
   rack = tcp_rack_get_state (tc);
   TCP_TEST (rack->rxt_in_flight == 200 && tc->snd_rxt_bytes == 200 && tc->rxt_delivered == 0,
 	    "recovery starts from active retransmission copies");

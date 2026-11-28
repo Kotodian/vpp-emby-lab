@@ -1705,6 +1705,18 @@ tcp_check_syn_flood (tcp_connection_t *tc)
   tm->sdl_cb (&args);
 }
 
+static inline void
+tcp_charge_timed_data (tcp_connection_t *tc, u32 bytes)
+{
+  if (!transport_connection_is_tx_paced (&tc->connection))
+    return;
+
+  /* A timer sends one segment regardless of the budget. Directly following
+   * sends still need to wait for it, so discard idle credit before charging. */
+  transport_connection_tx_pacer_clear_credit (&tc->connection);
+  transport_connection_tx_pacer_update_bytes (&tc->connection, bytes);
+}
+
 void
 tcp_tlp_send_probe (tcp_connection_t *tc)
 {
@@ -1760,8 +1772,7 @@ tcp_tlp_send_probe (tcp_connection_t *tc)
 
   if (n_bytes)
     {
-      if (transport_connection_is_tx_paced (&tc->connection))
-	transport_connection_tx_pacer_update_bytes (&tc->connection, n_bytes);
+      tcp_charge_timed_data (tc, n_bytes);
       rack->flags = (rack->flags & ~(TCP_RACK_F_TLP_RTT | TCP_RACK_F_TLP_IS_RXT)) |
 		    (is_retrans ? TCP_RACK_F_TLP_IS_RXT : 0);
       tc->flags |= TCP_CONN_TLP_PENDING;
@@ -1853,6 +1864,7 @@ tcp_timer_retransmit_handler (tcp_connection_t *tc)
 
       bi = vlib_get_buffer_index (vm, b);
       tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
+      tcp_charge_timed_data (tc, n_bytes);
 
       tc->rto = clib_min (tc->rto << 1, TCP_RTO_MAX);
       tcp_retransmit_timer_update (&wrk->timer_wheel, tc);
@@ -2205,7 +2217,7 @@ tcp_fastrecovery_prr_snd_space (tcp_connection_t * tc)
     space = clib_max (space, (int) tc->snd_mss);
   /* Without sack, the head a partial ack showed lost goes out whatever the share (RFC 6582), as
    * nothing else may bring an ack. The share is charged for it */
-  else if (tcp_fastrecovery_first (tc))
+  else if (!tcp_rack_enabled (tc) && tcp_fastrecovery_first (tc))
     space = clib_max (space, (int) clib_min (tc->snd_mss, tc->snd_congestion - tc->snd_una));
   /* A negative share is debt, which losses marked before the next delivery pay first, as RFC
    * 9937. At least 1, as 0 means unsized */
@@ -2289,7 +2301,7 @@ tcp_retransmit_sack_inline (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 bur
 			    tcp_rxt_backend_t backend)
 {
   u32 n_written = 0, offset, max_bytes, n_segs = 0;
-  u8 snd_limited = 0, can_rescue = 0, cc_limited = 0, have_unsent, short_room;
+  u8 snd_limited = 0, can_rescue = 0, cc_limited = 0, have_unsent, short_room, first_repair = 0;
   u32 bi, max_deq, burst_bytes, sent_bytes = 0, av_wnd, outstanding;
   tcp_rxt_cursor_t cursor = {};
   tcp_rxt_range_t *range = 0;
@@ -2301,7 +2313,17 @@ tcp_retransmit_sack_inline (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 bur
   ASSERT (tcp_in_cong_recovery (tc));
 
   if (transport_connection_is_tx_paced (&tc->connection))
-    burst_bytes = transport_connection_tx_pacer_burst (&tc->connection);
+    {
+      burst_bytes = transport_connection_tx_pacer_burst (&tc->connection);
+      /* The first RACK repair can borrow one MSS from the pacer. Charge the
+       * bytes below so that subsequent repairs and new data still wait. */
+      if (backend == TCP_RXT_BACKEND_RACK && burst_bytes < tc->snd_mss && !tcp_in_recovery (tc) &&
+	  tcp_fastrecovery_first (tc))
+	{
+	  burst_bytes = tc->snd_mss;
+	  first_repair = 1;
+	}
+    }
   else
     burst_bytes = burst_size * tc->snd_mss;
   burst_size = clib_min (burst_size, burst_bytes / tc->snd_mss);
@@ -2338,6 +2360,14 @@ tcp_retransmit_sack_inline (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 bur
       range = tcp_rxt_next_range (tc, backend, &cursor, have_unsent, &can_rescue, &snd_limited);
       if (!range)
 	{
+	  if (first_repair)
+	    {
+	      /* The lost range was acknowledged before its queued repair ran. */
+	      tcp_fastrecovery_first_off (tc);
+	      if (max_deq)
+		tcp_program_retransmit (tc);
+	      break;
+	    }
 	  /* We are out of lost holes to retransmit so send some new data. */
 	  if (have_unsent)
 	    {
@@ -2455,7 +2485,11 @@ done:
   /* Snapshot delivered so the next prr send only credits data delivered
    * since we actually put bytes on the wire this round */
   if (n_segs)
-    tc->prev_prr_delivered = tc->prr_delivered;
+    {
+      if (backend == TCP_RXT_BACKEND_RACK)
+	tcp_fastrecovery_first_off (tc);
+      tc->prev_prr_delivered = tc->prr_delivered;
+    }
   return n_segs;
 }
 

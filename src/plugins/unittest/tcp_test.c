@@ -10759,12 +10759,12 @@ tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
   tcp_bt_track_tx (tc, 300);
   tc->snd_nxt = 300;
   tcp_test_set_time (thread_index, 0.40);
-  tcp_test_track_rxt (tc, 0, 100);
+  tcp_test_track_rxt (tc, 0, 200);
   block = (sack_block_t) { 100, 200 };
   vec_add1 (tc->rcv_opts.sacks, block);
   tcp_test_set_time (thread_index, 0.50);
   tcp_test_rcv_sacks (tc, tc->snd_una, &ac);
-  TCP_TEST (tcp_test_bt_tx_order_is_sane (tc),
+  TCP_TEST (ac.rxt_sacked == 100 && tcp_test_bt_tx_order_is_sane (tc),
 	    "partial SACK unlinks only its delivered prefix from transmit order");
   vec_reset_length (tc->rcv_opts.sacks);
   block = (sack_block_t) { 200, 300 };
@@ -10782,6 +10782,8 @@ tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
   TCP_TEST (sack_reneged && tcp_test_bt_tx_order_is_sane (tc) && tc->prr_delivered == 17 &&
 	      tc->sack_sb.lost_bytes == 300 && tc->lost == 300,
 	    "SACK reneging accounts scoreboard and lifetime loss without PRR delivery credit");
+  TCP_TEST (rack->rxt_in_flight == 0 && tc->rxt_delivered == tc->snd_rxt_bytes,
+	    "reneging retires the remaining retransmitted bytes once");
   tcp_fastrecovery_off (tc);
   tc->prr_delivered = 0;
   have_range = tcp_bt_next_rack_rxt_range (tc, &range);
@@ -10789,10 +10791,13 @@ tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
 	    "SACK reneging makes the full discarded range retransmission eligible");
   tcp_test_set_time (thread_index, 0.70);
   tcp_test_track_rxt (tc, 100, 300);
+  TCP_TEST (rack->rxt_in_flight == 200, "replacement copies start a fresh flight after reneging");
   vec_reset_length (tc->rcv_opts.sacks);
   block = (sack_block_t) { 100, 300 };
   vec_add1 (tc->rcv_opts.sacks, block);
-  tcp_test_set_time (thread_index, 0.95);
+  /* The original tail established a 0.30s minimum RTT. Let the
+   * replacement's ACK arrive after that ambiguity window. */
+  tcp_test_set_time (thread_index, 1.05);
   tcp_test_rcv_sacks (tc, tc->snd_una, &ac);
   TCP_TEST ((rack->flags & TCP_RACK_F_SEG_IS_RXT) && rack->end_seq == 300,
 	    "retransmitted reneged data advances RACK.segment");

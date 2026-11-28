@@ -19,8 +19,16 @@ net_ok() {
 }
 
 rollback() {
+  local unit state
   log "VPP unavailable: stopping qbit and restoring the WAN to Linux"
   touch /run/vpp-wan-recovery-required
+  # A pending WebUI request can otherwise race the downloader's stop job.
+  for unit in qbittorrent-webui.socket qbittorrent-webui.service; do
+    state=$(systemctl show -p LoadState --value "$unit") || return 1
+    if [ "$state" != not-found ]; then
+      systemctl stop "$unit" >> "$LOG" 2>&1 || return 1
+    fi
+  done
   # Explicit stop suppresses VPP's Restart= policy while recovery runs.
   systemctl stop qbittorrent.service nginx-vcl.service >> "$LOG" 2>&1 || return 1
   systemctl stop vpp-f0.service >> "$LOG" 2>&1 || log "VPP service stop failed; retrying recovery directly"

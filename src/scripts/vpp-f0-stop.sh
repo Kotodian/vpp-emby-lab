@@ -18,6 +18,12 @@ write_sysfs() { log "sysfs: $1 <- $2"; printf '%s\n' "$2" > "$1"; }
 
 log "WAN recovery started"
 # Stop applications first. They must never restart on the restored kernel path.
+for unit in qbittorrent-webui.socket qbittorrent-webui.service; do
+  state=$(systemctl show -p LoadState --value "$unit")
+  if [ "$state" != not-found ]; then
+    run systemctl stop "$unit"
+  fi
+done
 for unit in qbittorrent.service nginx-vcl.service; do
   if systemctl is-active --quiet "$unit"; then
     run systemctl stop "$unit"

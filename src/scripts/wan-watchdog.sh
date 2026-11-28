@@ -20,8 +20,17 @@ net_ok() {
 
 rollback() {
   local unit state
+  # ExecStop owns the NIC until it removes the cutover marker. A clean stop
+  # can look like a dead VPP to a probe that started before the stop job.
+  if [ ! -e /run/vpp-wan-recovery-required ]; then
+    [ -e "$MARKER" ] || return 0
+    if [ "$(systemctl show -p ActiveState --value vpp-f0.service)" = deactivating ]; then
+      return 0
+    fi
+  fi
   log "VPP unavailable: stopping qbit and restoring the WAN to Linux"
   touch /run/vpp-wan-recovery-required
+  touch /var/lib/vpp-f0-wan-on-linux || log "could not persist the VPP start hold"
   # A pending WebUI request can otherwise race the downloader's stop job.
   for unit in qbittorrent-webui.socket qbittorrent-webui.service; do
     state=$(systemctl show -p LoadState --value "$unit") || return 1

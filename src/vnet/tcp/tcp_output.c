@@ -2120,7 +2120,7 @@ tcp_n_segs_fit (tcp_connection_t *tc, u32 bytes, u32 space)
 
 static int
 tcp_transmit_unsent (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 burst_size,
-		     u32 available_bytes)
+		     u32 available_bytes, u32 *sent_bytes)
 {
   u32 offset, max_dequeue, n_segs = 0, n_written, bi, available_wnd, max_bytes;
   vlib_main_t *vm = wrk->vm;
@@ -2143,6 +2143,7 @@ tcp_transmit_unsent (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 burst_size
       bi = vlib_get_buffer_index (vm, b);
       tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
       offset += n_written;
+      *sent_bytes += n_written;
       available_bytes -= n_written;
       n_segs += 1;
 
@@ -2267,6 +2268,19 @@ tcp_rxt_last_range (tcp_connection_t *tc, tcp_rxt_backend_t backend, tcp_rxt_cur
   return cursor->hole ? &cursor->hole->range : 0;
 }
 
+static inline void
+tcp_recovery_pacer_update (tcp_connection_t *tc, u32 sent_bytes, u8 cc_limited)
+{
+  if (!transport_connection_is_tx_paced (&tc->connection))
+    return;
+
+  /* A closed congestion window ends catch-up. Only bytes put on the
+   * wire can create pacing debt for the next ACK. */
+  if (cc_limited)
+    transport_connection_tx_pacer_clear_credit (&tc->connection);
+  transport_connection_tx_pacer_update_bytes (&tc->connection, sent_bytes);
+}
+
 /**
  * Do retransmit with SACKs
  */
@@ -2338,9 +2352,9 @@ tcp_retransmit_sack_inline (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 bur
 	      /* A model-owned recovery allowance is already bounded by the pacer. */
 	      if (!tc->cc_algo->get_recovery_snd_space)
 		burst_size = clib_min (burst_size, TCP_RXT_MAX_BURST);
-	      n_segs_new = tcp_transmit_unsent (wrk, tc, burst_size, max_deq);
+	      n_segs_new = tcp_transmit_unsent (wrk, tc, burst_size, max_deq, &sent_bytes);
 	      n_bytes_new = n_segs_new * tc->snd_mss;
-	      sent_bytes += clib_min (max_deq, n_bytes_new);
+
 	      /* Rerun if data left fits the room. Else wait for an ack, which brings room */
 	      if (max_deq > n_bytes_new && n_segs_new < n_segs_fit)
 		tcp_program_retransmit (tc);
@@ -2437,10 +2451,11 @@ tcp_retransmit_sack_inline (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 bur
 
 done:
 
-  sent_bytes = clib_min (sent_bytes, burst_bytes);
-  sent_bytes = cc_limited ? burst_bytes : sent_bytes;
-  if (transport_connection_is_tx_paced (&tc->connection))
-    transport_connection_tx_pacer_update_bytes (&tc->connection, sent_bytes);
+  tcp_recovery_pacer_update (tc, sent_bytes, cc_limited);
+  /* Snapshot delivered so the next prr send only credits data delivered
+   * since we actually put bytes on the wire this round */
+  if (n_segs)
+    tc->prev_prr_delivered = tc->prr_delivered;
   return n_segs;
 }
 
@@ -2568,18 +2583,19 @@ send_unsent:
       burst_size = clib_min (burst_size, tcp_n_segs_fit (tc, max_deq, av_wnd));
       if (!burst_size)
 	goto done;
-      n_segs_now = tcp_transmit_unsent (wrk, tc, burst_size, max_deq);
+      n_segs_now = tcp_transmit_unsent (wrk, tc, burst_size, max_deq, &sent_bytes);
       if (n_segs_now < burst_size || (n_segs_now && max_deq > n_segs_now * tc->snd_mss))
 	tcp_program_retransmit (tc);
-      sent_bytes += clib_min (max_deq, n_segs_now * tc->snd_mss);
+
       n_segs += n_segs_now;
     }
 
 done:
-  sent_bytes = clib_min (sent_bytes, burst_bytes);
-  sent_bytes = cc_limited ? burst_bytes : sent_bytes;
-  if (transport_connection_is_tx_paced (&tc->connection))
-    transport_connection_tx_pacer_update_bytes (&tc->connection, sent_bytes);
+  tcp_recovery_pacer_update (tc, sent_bytes, cc_limited);
+  /* Snapshot delivered so the next prr send only credits data delivered
+   * since we actually put bytes on the wire this round */
+  if (n_segs)
+    tc->prev_prr_delivered = tc->prr_delivered;
 
   return n_segs;
 }

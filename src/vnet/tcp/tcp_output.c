@@ -1928,11 +1928,18 @@ tcp_retransmit_sack_inline (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 bur
       tcp_enqueue_to_output (wrk, b, bi, tc->c_is_ip4);
       sent_bytes += n_written;
 
-      /* A repaired head needs a full RTO to return its ACK. Retaining an
-       * older deadline can time it out again before even one RTT elapses.
-       * Keep an active REO timer, and do not defer RTO for tail repairs. */
-      if (backend == TCP_RXT_BACKEND_RACK && offset == 0 && !tcp_rack_timer_is_reordering (tc))
-	tcp_retransmit_timer_update (&wrk->timer_wheel, tc);
+      if (backend == TCP_RXT_BACKEND_RACK && offset == 0)
+	{
+	  u8 was_reo = tcp_rack_timer_is_reordering (tc);
+	  u32 interval = clib_max ((u32) tc->rto * TCP_TO_TIMER_TICK, 1);
+
+	  /* Give the repaired head a full RTO. If REO still wins, keep its
+	   * original wheel slot or its pending dispatch. */
+	  interval = tcp_rack_timer_rto_update (tc, interval);
+	  if (!was_reo || !tcp_rack_timer_is_reordering (tc) ||
+	      !tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT))
+	    tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT, interval);
+	}
 
       sb->high_rxt += n_written;
       ASSERT (seq_leq (sb->high_rxt, tc->snd_nxt));

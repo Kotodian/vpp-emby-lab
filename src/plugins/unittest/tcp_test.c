@@ -10,6 +10,7 @@
 #include <vnet/tcp/tcp_timer.h>
 #include <vnet/tcp/tcp_tlp.h>
 #include <svm/fifo_segment.h>
+#include <vppinfra/math.h>
 #include <unittest/session/test_session_helpers.h>
 #include <unittest/tcp/tcp_tamper.h>
 #include <unittest/tcp/tcp_e2e_helpers.h>
@@ -3697,6 +3698,33 @@ typedef struct
 
 static tcp_test_rto_rpc_args_t tcp_test_rto_rpc_args;
 
+/* Model a fresh flight without sending loopback packets that would be ACKed
+ * before the test can dispatch its timeout. */
+static void
+tcp_test_rto_set_flight (tcp_connection_t *tc, u32 bytes)
+{
+  scoreboard_clear (&tc->sack_sb);
+  tc->snd_nxt = tc->snd_una;
+  tc->snd_rxt_bytes = tc->rxt_delivered = 0;
+  if (tc->bt)
+    {
+      if (pool_elts (tc->bt->samples))
+	tcp_bt_flush_samples (tc);
+      tcp_bt_track_tx (tc, bytes);
+      if (tcp_rack_enabled (tc))
+	{
+	  tcp_rack_state_t *rack = tcp_rack_get_state (tc);
+	  tcp_bt_sample_t *sample = pool_elt_at_index (tc->bt->samples, tc->bt->head);
+
+	  /* Every original byte has waited a full RTO in this fixture. */
+	  rack->rxt_in_flight = 0;
+	  rack->rtt = clib_max (tc->srtt * TCP_TICK, TCP_TIMER_TICK);
+	  sample->tx_time -= tc->rto * TCP_TICK;
+	}
+    }
+  tc->snd_nxt += bytes;
+}
+
 static void
 tcp_test_rto_rpc (void *argp)
 {
@@ -3750,6 +3778,14 @@ tcp_test_rto_rpc (void *argp)
   /* A retransmitted range may be counted delivered and later reneged. In
    * that case high_rxt still covers the head but no retransmitted bytes are
    * left to retire before sending its replacement. */
+  if (tc->bt)
+    {
+      tcp_bt_sample_t *head = pool_elt_at_index (tc->bt->samples, tc->bt->head);
+      head->flags |= TCP_BTS_IS_SACKED | TCP_BTS_IS_DELIVERED;
+      tcp_bt_tx_order_remove (tc->bt, head);
+      if (tcp_rack_enabled (tc))
+	tcp_rack_get_state (tc)->rxt_in_flight = 0;
+    }
   tc->rxt_delivered = tc->snd_rxt_bytes;
   tcp_scoreboard_set_reneging (&tc->sack_sb, 1, 0);
   tcp_timer_reset (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT);
@@ -3765,7 +3801,7 @@ tcp_test_rto_rpc (void *argp)
   tc->snd_una = tc->snd_nxt;
   (void) svm_fifo_enqueue (a->s->tx_fifo, a->total_bytes, a->data);
   tc->snd_wnd = a->total_bytes;
-  tc->snd_nxt = tc->snd_una + a->total_bytes;
+  tcp_test_rto_set_flight (tc, a->total_bytes);
   tc->snd_congestion = tc->snd_nxt;
   tc->rcv_dupacks = 0;
 
@@ -3828,25 +3864,38 @@ tcp_test_headrtx_setup_rpc (void *argp)
   tc->connection.flags &= ~TRANSPORT_CONNECTION_F_IS_TX_PACED;
   tc->flags |= TCP_CONN_RECOVERY | TCP_CONN_FRXT_FIRST | TCP_CONN_RXT_PENDING;
   tc->rcv_opts.flags |= TCP_OPTS_FLAG_SACK;
-  tc->snd_nxt = tc->snd_una + 4 * mss;
+  tcp_test_rto_set_flight (tc, 4 * mss);
   tc->snd_congestion = tc->snd_nxt - mss;
   tc->snd_rxt_bytes = 0;
   tc->rxt_delivered = 0;
   tc->prr_delivered = 0;
 
-  pool_get (sb->holes, hole);
-  clib_memset (hole, 0, sizeof (*hole));
-  hole->start = tc->snd_una;
-  hole->end = tc->snd_una + 2 * mss;
-  hole->next = TCP_INVALID_SACK_HOLE_INDEX;
-  hole->prev = TCP_INVALID_SACK_HOLE_INDEX;
-  hole->is_lost = 1;
-  sb->head = sb->tail = scoreboard_hole_index (sb, hole);
-  sb->cur_rxt_hole = TCP_INVALID_SACK_HOLE_INDEX;
+  if (tc->bt)
+    {
+      tcp_bt_split_at (tc, tc->snd_una + 2 * mss);
+      tcp_bt_sample_t *head = pool_elt_at_index (tc->bt->samples, tc->bt->head);
+      if (tcp_rack_enabled (tc))
+	tcp_rack_mark_sample_lost (tc, head);
+      else
+	head->flags |= TCP_BTS_IS_LOST;
+      tcp_bt_init_rxt (tc, tc->snd_una);
+    }
+  else
+    {
+      pool_get (sb->holes, hole);
+      clib_memset (hole, 0, sizeof (*hole));
+      hole->start = tc->snd_una;
+      hole->end = tc->snd_una + 2 * mss;
+      hole->next = TCP_INVALID_SACK_HOLE_INDEX;
+      hole->prev = TCP_INVALID_SACK_HOLE_INDEX;
+      hole->is_lost = 1;
+      sb->head = sb->tail = scoreboard_hole_index (sb, hole);
+      sb->cur_rxt_hole = TCP_INVALID_SACK_HOLE_INDEX;
+    }
   sb->high_rxt = tc->snd_una;
   sb->high_sacked = tc->snd_nxt;
   sb->rescue_rxt = tc->snd_una - 1;
-  sb->lost_bytes = scoreboard_hole_bytes (hole);
+  sb->lost_bytes = 2 * mss;
 
   /* Leave exactly one MSS of congestion-control send space. */
   tc->cwnd = tcp_flight_size (tc) + mss;
@@ -4059,7 +4108,7 @@ tcp_test_rto_reduce_once_e2e (vlib_main_t *vm, unformat_input_t *input)
 
   /* Freeze the peer window wide and mark the queued data as in flight. */
   client_tc->snd_wnd = total_bytes;
-  client_tc->snd_nxt = client_tc->snd_una + total_bytes;
+  tcp_test_rto_set_flight (client_tc, total_bytes);
   client_tc->snd_congestion = client_tc->snd_nxt;
   client_tc->rcv_dupacks = 0;
 
@@ -10137,17 +10186,21 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
     .type = TRANSPORT_ENDPT_ATTR_CC_ALGO,
     .cc_algo = TCP_CC_BBR,
   };
+  const u32 reo_ticks = 500;
   u8 data[3000] = {};
 
-  for (u32 kind = 0; kind < 3; kind++)
+  for (u32 kind = 0; kind < 5; kind++)
     {
       tcp_e2e_ctx_t ctx;
       tcp_connection_t *tc;
       tcp_rack_state_t *rack;
       tcp_bt_sample_t *bts;
+      tcp_worker_ctx_t *wrk;
       session_worker_t *swrk = 0;
       transport_send_params_t sp = { .max_burst_size = 1 };
       u32 pending_bufs = 0, pending_nexts = 0, expected_seq;
+      u32 marker = TCP_TIMER_HANDLE_INVALID;
+      u8 tail = kind & 1, with_reo = kind >= 2, reo_pending = kind == 4;
       f64 old_rto, old_reo, now;
       int rv = 0;
 
@@ -10184,7 +10237,7 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
       tcp_bt_track_tx (tc, 2000);
       tc->snd_nxt += 2000;
       tc->app_limited = 0;
-      bts = pool_elt_at_index (tc->bt->samples, kind == 1 ? tc->bt->tail : tc->bt->head);
+      bts = pool_elt_at_index (tc->bt->samples, tail ? tc->bt->tail : tc->bt->head);
       tcp_rack_mark_sample_lost (tc, bts);
       tc->sack_sb.lost_bytes += bts->max_seq - bts->min_seq;
       tc->lost += bts->max_seq - bts->min_seq;
@@ -10194,10 +10247,24 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
       tc->cwnd = 8000;
       tc->rto = 0.48 * THZ;
       tc->srtt = 0.28 * THZ;
-      tcp_retransmit_timer_reschedule (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc,
-				       0.15 / TCP_TIMER_TICK);
-      if (kind == 2)
-	tcp_rack_arm_reorder_timer (tc, 0.05, 0);
+      wrk = tcp_get_worker (tc->c_thread_index);
+      tcp_retransmit_timer_reschedule (&wrk->timer_wheel, tc, 0.15 / TCP_TIMER_TICK);
+      if (with_reo)
+	{
+	  tcp_rack_arm_reorder_timer (tc, (reo_ticks - 0.5) * TCP_TIMER_TICK, 0);
+	  if (reo_pending)
+	    {
+	      tcp_timer_reset (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT);
+	      tc->pending_timers |= 1 << TCP_TIMER_RETRANSMIT;
+	    }
+	  else
+	    {
+	      /* Insert a marker ahead of REO in its slot. Even reloading the
+	       * timer into the same slot would reverse their list order. */
+	      marker = tw_timer_start_tcp_twsl (&wrk->timer_wheel, tc->c_c_index,
+						TCP_TIMER_RETRANSMIT, reo_ticks);
+	    }
+	}
       rack = tcp_rack_get_state (tc);
       old_rto = rack->rto_deadline;
       old_reo = rack->reo_deadline;
@@ -10205,7 +10272,7 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
       swrk = session_main_get_worker (tc->c_thread_index);
       pending_bufs = vec_len (swrk->pending_tx_buffers);
       pending_nexts = vec_len (swrk->pending_tx_nexts);
-      expected_seq = tc->snd_una + (kind == 1 ? 1000 : 0);
+      expected_seq = tc->snd_una + (tail ? 1000 : 0);
       tc->flags |= TCP_CONN_RXT_PENDING;
       sp.max_burst_size = 1;
       if (!TCP_TEST_I (
@@ -10219,15 +10286,51 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
 	  rv = 1;
 	  goto cleanup;
 	}
-      if (!TCP_TEST_I (kind == 0 ? rack->rto_deadline > now + 0.479 : rack->rto_deadline == old_rto,
-		       "RACK head retransmission refreshes RTO; tail and REO retain it %u", kind) ||
-	  !TCP_TEST_I (rack->reo_deadline == old_reo,
-		       "RACK retransmission preserves REO deadline %u", kind))
-	rv = 1;
+      if (!TCP_TEST_I (tail ?
+			 rack->rto_deadline == old_rto :
+			 fabs (rack->rto_deadline - now - tc->rto * TCP_TICK) <= TCP_TIMER_TICK,
+		       "RACK refreshes the saved RTO only on head repair %u", kind) ||
+	  !TCP_TEST_I (rack->reo_deadline == old_reo &&
+			 tcp_rack_timer_is_reordering (tc) == with_reo,
+		       "RACK preserves the earlier REO deadline and timer selection %u", kind))
+	{
+	  rv = 1;
+	  goto cleanup;
+	}
+      if (with_reo)
+	{
+	  f64 saved_rto = rack->rto_deadline;
+
+	  if (!TCP_TEST_I (reo_pending ?
+			     (tc->pending_timers & (1 << TCP_TIMER_RETRANSMIT)) &&
+			       tc->timers[TCP_TIMER_RETRANSMIT] == TCP_TIMER_HANDLE_INVALID :
+			     wrk->timer_wheel.timers[marker].next ==
+			       tc->timers[TCP_TIMER_RETRANSMIT],
+			   "RACK preserves the queued or pending REO expiry %u", kind))
+	    {
+	      rv = 1;
+	      goto cleanup;
+	    }
+	  /* Dispatch the REO expiry for this connection without advancing the
+	   * worker's shared timer wheel past other sessions' timers. */
+	  tcp_timer_reset (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT);
+	  tcp_set_time_now (wrk, old_reo);
+	  tcp_timer_retransmit_handler (tc);
+	  tcp_set_time_now (wrk, now);
+	  if (!TCP_TEST_I (rack->timer_type == TCP_RACK_TIMER_RTO && !rack->reo_deadline &&
+			     rack->rto_deadline == saved_rto &&
+			     tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT),
+			   "REO expiry restores the saved RTO for the outstanding head %u", kind))
+	    rv = 1;
+	}
 
     cleanup:
+      if (marker != TCP_TIMER_HANDLE_INVALID)
+	tw_timer_stop_tcp_twsl (&wrk->timer_wheel, marker);
       if (swrk)
 	{
+	  if (reo_pending)
+	    tc->pending_timers &= ~(1 << TCP_TIMER_RETRANSMIT);
 	  for (u32 i = pending_bufs; i < vec_len (swrk->pending_tx_buffers); i++)
 	    vlib_buffer_free_one (vm, swrk->pending_tx_buffers[i]);
 	  vec_set_len (swrk->pending_tx_buffers, pending_bufs);

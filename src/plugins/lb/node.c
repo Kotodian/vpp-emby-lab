@@ -11,7 +11,8 @@
 
 #define foreach_lb_error \
  _(NONE, "no error") \
- _(PROTO_NOT_SUPPORTED, "protocol not supported")
+ _(PROTO_NOT_SUPPORTED, "protocol not supported") \
+ _(VIP_PORT_MISS, "vip port not configured, punt")
 
 typedef enum
 {
@@ -205,7 +206,7 @@ lb_node_get_other_ports6 (ip6_header_t *ip60)
 
 static_always_inline void
 lb_node_get_hash (lb_main_t *lbm, vlib_buffer_t *p, u8 is_input_v4, u32 *hash,
-		  u32 *vip_idx, u8 per_port_vip)
+		  u32 *vip_idx, u8 *port_miss, u8 per_port_vip)
 {
   vip_port_key_t key;
   clib_bihash_kv_8_8_t kv, value;
@@ -216,6 +217,7 @@ lb_node_get_hash (lb_main_t *lbm, vlib_buffer_t *p, u8 is_input_v4, u32 *hash,
 
   /* For vip case, retrieve vip index for ip lookup */
   *vip_idx = vnet_buffer (p)->ip.adj_index[VLIB_TX];
+  *port_miss = 0;
 
   /* Extract the L4 port number from the packet */
   if (is_input_v4)
@@ -261,8 +263,11 @@ lb_node_get_hash (lb_main_t *lbm, vlib_buffer_t *p, u8 is_input_v4, u32 *hash,
       kv.key = key.as_u64;
       if (clib_bihash_search_8_8 (&lbm->vip_index_per_port, &kv, &value) < 0)
 	{
-	  /* Set default vip */
+	  /* No per-port VIP for this (protocol, port): the load balancer is
+	     not configured to handle it, punt it to the host stack instead of
+	     falling back to the default VIP. */
 	  *vip_idx = 0;
+	  *port_miss = 1;
 	}
       else
 	{
@@ -308,9 +313,18 @@ STATIC_ASSERT ((LB_HASH_PREFETCH_DISTANCE & (LB_HASH_PREFETCH_DISTANCE - 1)) == 
 static_always_inline u32
 lb_node_process_packet (vlib_main_t *vm, vlib_node_runtime_t *node, lb_main_t *lbm,
 			lb_hash_t *sticky_ht, vlib_buffer_t *p0, u32 hash0, u32 vip_index0,
-			u32 lb_time, clib_thread_index_t thread_index, u8 is_input_v4,
+			u8 port_miss0, u32 lb_time, clib_thread_index_t thread_index, u8 is_input_v4,
 			lb_encap_type_t encap_type)
 {
+  if (PREDICT_FALSE (port_miss0))
+    {
+      u32 next = is_input_v4 ? lbm->punt4_next_index : lbm->punt6_next_index;
+      if (next == ~0)
+        return LB_NEXT_DROP;
+      p0->error = node->errors[LB_ERROR_VIP_PORT_MISS];
+      return next;
+    }
+
   lb_vip_t *vip0 = pool_elt_at_index (lbm->vips, vip_index0);
   u32 asindex0 = 0;
   u32 available_index0;
@@ -562,13 +576,14 @@ lb_node_fn (vlib_main_t * vm,
 
   u32 next_hash[LB_HASH_PREFETCH_DISTANCE] = { 0 };
   u32 next_vip_idx[LB_HASH_PREFETCH_DISTANCE] = { 0 };
+  u8 port_miss[LB_HASH_PREFETCH_DISTANCE] = { 0 };
   u32 hash_slot = 0;
   u32 n_hashes = clib_min (n_left_from, ARRAY_LEN (next_hash));
   for (u32 i = 0; i < n_hashes; i++)
     {
       vlib_buffer_t *p0 = vlib_get_buffer (vm, from[i]);
       lb_node_get_hash (lbm, p0, is_input_v4, &next_hash[i],
-                        &next_vip_idx[i], per_port_vip);
+                        &next_vip_idx[i], &port_miss[i], per_port_vip);
       lb_hash_prefetch_bucket (sticky_ht, next_hash[i]);
     }
 
@@ -580,13 +595,14 @@ lb_node_fn (vlib_main_t * vm,
         {
           u32 hash0 = next_hash[hash_slot];
           u32 vip_index0 = next_vip_idx[hash_slot];
+          u8 port_miss0 = port_miss[hash_slot];
           vlib_buffer_t *p =
             vlib_get_buffer (vm, from[ARRAY_LEN (next_hash)]);
 
           /* Refill the consumed slot and prefetch the bucket four packets
              ahead. Reading the hash input also warms the packet header. */
           lb_node_get_hash (lbm, p, is_input_v4, &next_hash[hash_slot],
-                            &next_vip_idx[hash_slot], per_port_vip);
+                            &next_vip_idx[hash_slot], &port_miss[hash_slot], per_port_vip);
           lb_hash_prefetch_bucket (sticky_ht, next_hash[hash_slot]);
           hash_slot =
             (hash_slot + 1) & (LB_HASH_PREFETCH_DISTANCE - 1);
@@ -600,7 +616,7 @@ lb_node_fn (vlib_main_t * vm,
           vlib_buffer_t *p0 = vlib_get_buffer (vm, pi0);
           u32 next0 =
             lb_node_process_packet (vm, node, lbm, sticky_ht, p0, hash0,
-                                    vip_index0, lb_time, thread_index,
+                                    vip_index0, port_miss0, lb_time, thread_index,
                                     is_input_v4, encap_type);
 
           vlib_validate_buffer_enqueue_x1 (
@@ -611,6 +627,7 @@ lb_node_fn (vlib_main_t * vm,
         {
           u32 hash0 = next_hash[hash_slot];
           u32 vip_index0 = next_vip_idx[hash_slot];
+          u8 port_miss0 = port_miss[hash_slot];
           hash_slot =
             (hash_slot + 1) & (LB_HASH_PREFETCH_DISTANCE - 1);
 
@@ -623,7 +640,7 @@ lb_node_fn (vlib_main_t * vm,
           vlib_buffer_t *p0 = vlib_get_buffer (vm, pi0);
           u32 next0 =
             lb_node_process_packet (vm, node, lbm, sticky_ht, p0, hash0,
-                                    vip_index0, lb_time, thread_index,
+                                    vip_index0, port_miss0, lb_time, thread_index,
                                     is_input_v4, encap_type);
 
           vlib_validate_buffer_enqueue_x1 (
@@ -882,7 +899,11 @@ lb_nat_in2out_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 
               if (lb_nat44_mapping_match (lbm, &key40, &index40))
                 {
-                  next0 = LB_NAT4_IN2OUT_NEXT_DROP;
+                  /* Not a reply to a load-balanced flow: not ours to rewrite.
+                     Carry on through the ip4-unicast feature arc so normal
+                     processing happens (vip interception or local delivery
+                     and punt to the host stack). */
+                  vnet_feature_next (&next0, b0);
                   goto trace0;
                 }
 
@@ -946,7 +967,7 @@ lb_nat_in2out_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 
               if (lb_nat66_mapping_match (lbm, &key60, &index60))
                 {
-                  next0 = LB_NAT6_IN2OUT_NEXT_DROP;
+                  vnet_feature_next (&next0, b0);
                   goto trace0;
                 }
 
@@ -1008,8 +1029,7 @@ lb_nat_in2out_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
       vlib_put_next_frame (vm, node, next_index, n_left_to_next);
     }
 
-  vlib_node_increment_counter (vm, stats_node_index,
-                               LB_NAT_IN2OUT_ERROR_IN2OUT_PACKETS,
+  vlib_node_increment_counter (vm, stats_node_index, LB_ERROR_NONE,
                                pkts_processed);
   return frame->n_vectors;
 }
@@ -1337,6 +1357,8 @@ VNET_FEATURE_INIT (lb_nat4_in2out_node_fn, static) =
   {
     .arc_name = "ip4-unicast",
     .node_name = "lb-nat4-in2out",
+    /* Reverse SNAT first, then restore the backend source to the VIP. */
+    .runs_after = VNET_FEATURES ("nat-pre-out2in"),
     .runs_before =  VNET_FEATURES("ip4-lookup"),
   };
 
@@ -1353,7 +1375,113 @@ VLIB_REGISTER_NODE (lb_nat4_in2out_node) =
       {
           [LB_NAT4_IN2OUT_NEXT_DROP] = "error-drop",
           [LB_NAT4_IN2OUT_NEXT_LOOKUP] = "ip4-lookup",
+          [LB_NAT4_IN2OUT_NEXT_PUNT] = "ip4-punt",
       },
+  };
+
+/**
+ * ip4-local feature: a VIP which is also configured as an interface address
+ * never reaches the lb fib entry, since the interface installs a
+ * local-receive /32 which always beats the lb DPO. Intercept such traffic
+ * (dst address + protocol + dst port of a configured per-port VIP) here and
+ * hand it to the nat4 load balancer. Everything else continues through the
+ * arc untouched, so ssh and the punt path keep working.
+ */
+static uword
+lb4_local_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
+		   vlib_frame_t * frame)
+{
+  lb_main_t *lbm = &lb_main;
+  u32 n_left, *from, next_index, *to_next, n_left_to_next;
+
+  from = vlib_frame_vector_args (frame);
+  n_left = frame->n_vectors;
+  next_index = node->cached_next_index;
+
+  while (n_left > 0)
+    {
+      vlib_get_next_frame (vm, node, next_index, to_next, n_left_to_next);
+
+      while (n_left > 0 && n_left_to_next > 0)
+	{
+	  vlib_buffer_t *b0;
+	  ip4_header_t *ip40;
+	  clib_bihash_kv_8_8_t kv0, value0;
+	  vip_port_key_t key0;
+	  uword *prefix0;
+	  u32 bi0, next0;
+
+	  bi0 = from[0];
+	  to_next[0] = bi0;
+	  from += 1;
+	  to_next += 1;
+	  n_left -= 1;
+	  n_left_to_next -= 1;
+
+	  b0 = vlib_get_buffer (vm, bi0);
+	  ip40 = vlib_buffer_get_current (b0);
+	  next0 = LB4_LOCAL_NEXT_FEATURE;
+
+	  if (PREDICT_TRUE (ip40->protocol == IP_PROTOCOL_TCP
+			    || ip40->protocol == IP_PROTOCOL_UDP))
+	    {
+	      prefix0 = hash_get (lbm->vip_prefix_index_by_addr4,
+				  ip40->dst_address.as_u32);
+
+	      if (PREDICT_TRUE (prefix0 != 0))
+		{
+		  key0.vip_prefix_index = (u32) prefix0[0];
+		  key0.protocol = ip40->protocol;
+		  key0.port = ((udp_header_t *) (ip40 + 1))->dst_port;
+		  key0.rsv = 0;
+		  kv0.key = key0.as_u64;
+
+		  if (clib_bihash_search_8_8 (&lbm->vip_index_per_port, &kv0,
+					      &value0) == 0)
+		    {
+		      /* Tell the lb node which vip prefix it came for, just
+			 like the fib DPO would have. */
+		      vnet_buffer (b0)->ip.adj_index[VLIB_TX] =
+			(u32) prefix0[0];
+		      next0 = LB4_LOCAL_NEXT_LB;
+		      goto enqueue0;
+		    }
+		}
+	    }
+
+	  /* Not ours: keep going in the ip4-local arc. */
+	  vnet_feature_next (&next0, b0);
+
+	enqueue0:
+	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
+					  n_left_to_next, bi0, next0);
+	}
+
+      vlib_put_next_frame (vm, node, next_index, n_left_to_next);
+    }
+
+  return frame->n_vectors;
+}
+
+VLIB_REGISTER_NODE (lb4_local_node) =
+  {
+    .function = lb4_local_node_fn,
+    .name = "lb4-local",
+    .vector_size = sizeof (u32),
+    .n_next_nodes = LB4_LOCAL_N_NEXT,
+    .next_nodes =
+      {
+	[LB4_LOCAL_NEXT_DROP] = "ip4-drop",
+	[LB4_LOCAL_NEXT_FEATURE] = "ip4-local-end-of-arc",
+	[LB4_LOCAL_NEXT_LB] = "lb4-nat4-port",
+      },
+  };
+
+VNET_FEATURE_INIT (lb4_local_feature, static) =
+  {
+    .arc_name = "ip4-local",
+    .node_name = "lb4-local",
+    .runs_before = VNET_FEATURES ("ip4-local-end-of-arc"),
   };
 
 VNET_FEATURE_INIT (lb_nat6_in2out_node_fn, static) =
@@ -1376,5 +1504,6 @@ VLIB_REGISTER_NODE (lb_nat6_in2out_node) =
       {
           [LB_NAT6_IN2OUT_NEXT_DROP] = "error-drop",
           [LB_NAT6_IN2OUT_NEXT_LOOKUP] = "ip6-lookup",
+          [LB_NAT6_IN2OUT_NEXT_PUNT] = "ip6-punt",
       },
   };

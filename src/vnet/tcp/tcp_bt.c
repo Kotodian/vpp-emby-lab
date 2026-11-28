@@ -1064,13 +1064,21 @@ tcp_bt_account_sample_delivery (tcp_connection_t *tc, tcp_bt_ack_state_t *state,
       if (!(bts->flags & TCP_BTS_IS_DELIVERED) ||
 	  ((bts->flags & TCP_BTS_IS_RXT) && !(bts->flags & (TCP_BTS_TX_LOST | TCP_BTS_IS_SACKED))))
 	{
+	  f64 ack_rtt = state->rack->rtt;
+
 	  /* Keep RACK's DupThresh fallback in sync with the packet-distance
 	   * reordering estimate used by the legacy SACK path. Retransmissions
 	   * cannot provide unambiguous reordering evidence. */
 	  if (!(bts->flags & TCP_BTS_IS_RXT))
 	    tcp_bt_update_reorder (tc, bts->flags, start, state->fack);
-	  state->rack_updated |=
-	    tcp_rack_sample_acked (tc, state->rack, bts, end, &state->fack, state->now);
+	  if (tcp_rack_sample_acked (tc, state->rack, bts, end, &state->fack, state->now))
+	    {
+	      /* RACK uses the latest valid transmission covered by this ACK.
+	       * RTTs share the ACK time, so its sample is the smallest one. */
+	      if (state->rack_updated)
+		state->rack->rtt = clib_min (ack_rtt, state->rack->rtt);
+	      state->rack_updated = 1;
+	    }
 	}
     }
   else if (state->account_sack && !(bts->flags & TCP_BTS_IS_SACKED))

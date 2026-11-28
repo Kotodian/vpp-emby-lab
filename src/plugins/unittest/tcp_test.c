@@ -10394,6 +10394,65 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
 }
 
 static int
+tcp_test_rack_sack_rtt (clib_thread_index_t thread_index)
+{
+  const f64 sent[] = { 1.0, 1.01, 1.20, 1.21, 1.27 };
+  const sack_block_t blocks[] = { { .start = 100, .end = 200 }, { .start = 300, .end = 400 } };
+
+  for (u32 recent_first = 0; recent_first < 2; recent_first++)
+    {
+      tcp_connection_t tc;
+      tcp_ack_ctx_t ac;
+      tcp_rack_state_t *rack;
+      int passed;
+
+      tcp_test_rack_init (&tc, thread_index);
+      rack = tcp_rack_get_state (&tc);
+      tc.state = TCP_STATE_ESTABLISHED;
+      tc.srtt = 0.24 * THZ;
+      tcp_rack_note_rtt_sample (rack, 0.239, sent[0]);
+      for (u32 i = 0; i < ARRAY_LEN (sent); i++)
+	{
+	  tcp_test_set_time (thread_index, sent[i]);
+	  tcp_bt_track_tx (&tc, tc.snd_mss);
+	  tc.snd_nxt += tc.snd_mss;
+	}
+
+      /* Lower sequence, later transmission. SACK processing visits this
+       * repair before a higher, earlier original transmission. */
+      tcp_test_set_time (thread_index, 1.28);
+      tcp_test_track_rxt (&tc, blocks[0].start, blocks[0].end);
+      vec_add1 (tc.rcv_opts.sacks, blocks[1 - recent_first]);
+      vec_add1 (tc.rcv_opts.sacks, blocks[recent_first]);
+      tc.rcv_opts.n_sack_blocks = 2;
+      tcp_test_set_time (thread_index, 1.52);
+      tcp_test_rack_rcv_ack (&tc, tc.snd_una, &ac);
+      passed =
+	TCP_TEST_I (fabs (rack->rtt - 0.24) < TCP_TICK && rack->end_seq == blocks[0].end,
+		    "RACK uses the newest sample across SACK blocks (recent first %u, RTT %.3f)",
+		    recent_first, rack->rtt);
+      passed &=
+	TCP_TEST_I (ac.last_lost == 2 * tc.snd_mss && tcp_rack_timer_is_reordering (&tc) &&
+		      fabs (rack->reo_deadline - 1.57) <= 2 * TCP_TIMER_TICK,
+		    "RACK marks old holes and waits for the newer one (recent first %u, lost %u)",
+		    recent_first, ac.last_lost);
+
+      vec_reset_length (tc.rcv_opts.sacks);
+      vec_add1 (tc.rcv_opts.sacks, ((sack_block_t) { .start = 300, .end = 500 }));
+      tc.rcv_opts.n_sack_blocks = 1;
+      tcp_test_set_time (thread_index, 1.58);
+      tcp_test_rack_rcv_ack (&tc, tc.snd_una, &ac);
+      passed &= TCP_TEST_I (
+	fabs (rack->rtt - 0.31) < TCP_TICK && rack->end_seq == blocks[0].end && ac.last_lost == 0,
+	"RACK samples later reordering on a separate ACK (recent first %u)", recent_first);
+      tcp_test_rack_cleanup (&tc);
+      if (!passed)
+	return 1;
+    }
+  return 0;
+}
+
+static int
 tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
 {
   clib_thread_index_t thread_index = vm->thread_index;
@@ -10409,7 +10468,7 @@ tcp_test_rack (vlib_main_t *vm, unformat_input_t *input)
   u8 have_range, reo_wnd_updated, sack_reneged;
   tcp_cc_algorithm_t test_cc;
 
-  if (tcp_test_rack_rto_restart (vm) ||
+  if (tcp_test_rack_sack_rtt (thread_index) || tcp_test_rack_rto_restart (vm) ||
       tcp_test_tlp_probe_output (vm, tc, thread_index, 0 /* expect_retransmit */) ||
       tcp_test_tlp_probe_output (vm, tc, thread_index, 1 /* expect_retransmit */))
     return 1;

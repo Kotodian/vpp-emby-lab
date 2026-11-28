@@ -92,11 +92,14 @@ tcp_rack_mark_reneged_lost (tcp_connection_t *tc)
       if (!(bts->flags & TCP_BTS_TX_LOST))
 	{
 	  newly_lost += bts->max_seq - bts->min_seq;
-	  tcp_rack_mark_sample_lost (tc, bts);
+	  tcp_bt_tx_order_remove (bt, bts);
+	  bts->flags |= TCP_BTS_TX_LOST;
 	}
       index = next;
     }
-  /* Reneging handling already rebuilt sack_sb.lost_bytes for this range. */
+  /* Reneging restored every outstanding range as lost, including copies
+   * already retired by SACK. No retransmitted copy remains in flight. */
+  tcp_rack_get_state (tc)->rxt_in_flight = 0;
   tc->lost += newly_lost;
 }
 

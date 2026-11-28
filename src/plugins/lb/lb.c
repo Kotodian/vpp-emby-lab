@@ -168,7 +168,7 @@ u8 *format_lb_vip (u8 * s, va_list * args)
       s = format (s, " type:%s port:%u target_port:%u",
          (vip->encap_args.srv_type == LB_SRV_TYPE_CLUSTERIP)?"clusterip":
              "nodeport",
-         ntohs(vip->port), ntohs(vip->encap_args.target_port));
+         vip->port, ntohs(vip->encap_args.target_port));
     }
 
   return s;
@@ -220,7 +220,7 @@ u8 *format_lb_vip_detailed (u8 * s, va_list * args)
          format_white_space, indent,
          (vip->encap_args.srv_type == LB_SRV_TYPE_CLUSTERIP)?"clusterip":
              "nodeport",
-         ntohs(vip->port), ntohs(vip->encap_args.target_port));
+         vip->port, ntohs(vip->encap_args.target_port));
     }
 
   //Print counters
@@ -311,7 +311,7 @@ static void lb_vip_garbage_collection(lb_vip_t *vip)
           if (lb_vip_is_nat4_port(vip)) {
               m_key4.addr = as->address.ip4;
               m_key4.port = vip->encap_args.target_port;
-              m_key4.protocol = 0;
+              m_key4.protocol = lb_ip_proto_to_nat_proto (vip->protocol);
               m_key4.fib_index = 0;
 
               kv4.key = m_key4.as_u64;
@@ -326,7 +326,7 @@ static void lb_vip_garbage_collection(lb_vip_t *vip)
               m_key6.addr.as_u64[0] = as->address.ip6.as_u64[0];
               m_key6.addr.as_u64[1] = as->address.ip6.as_u64[1];
               m_key6.port = vip->encap_args.target_port;
-              m_key6.protocol = 0;
+              m_key6.protocol = lb_ip_proto_to_nat_proto (vip->protocol);
               m_key6.fib_index = 0;
 
               kv6.key[0] = m_key6.as_u64[0];
@@ -695,7 +695,7 @@ next:
             clib_bihash_kv_8_8_t kv4;
             m_key4.addr = as->address.ip4;
             m_key4.port = vip->encap_args.target_port;
-            m_key4.protocol = 0;
+            m_key4.protocol = lb_ip_proto_to_nat_proto (vip->protocol);
             m_key4.fib_index = 0;
 
             if (vip->encap_args.srv_type == LB_SRV_TYPE_CLUSTERIP)
@@ -709,7 +709,7 @@ next:
             m->src_ip_is_ipv6 = 0;
             m->as_ip.ip4 = as->address.ip4;
             m->as_ip_is_ipv6 = 0;
-            m->src_port = vip->port;
+            m->src_port = clib_host_to_net_u16 (vip->port);
             m->target_port = vip->encap_args.target_port;
             m->vrf_id = 0;
             m->fib_index = 0;
@@ -723,7 +723,7 @@ next:
             m_key6.addr.as_u64[0] = as->address.ip6.as_u64[0];
             m_key6.addr.as_u64[1] = as->address.ip6.as_u64[1];
             m_key6.port = vip->encap_args.target_port;
-            m_key6.protocol = 0;
+            m_key6.protocol = lb_ip_proto_to_nat_proto (vip->protocol);
             m_key6.fib_index = 0;
 
             if (vip->encap_args.srv_type == LB_SRV_TYPE_CLUSTERIP)
@@ -740,7 +740,7 @@ next:
             m->as_ip.ip6.as_u64[0] = as->address.ip6.as_u64[0];
             m->as_ip.ip6.as_u64[1] = as->address.ip6.as_u64[1];
             m->as_ip_is_ipv6 = 1;
-            m->src_port = vip->port;
+            m->src_port = clib_host_to_net_u16 (vip->port);
             m->target_port = vip->encap_args.target_port;
             m->vrf_id = 0;
             m->fib_index = 0;
@@ -1236,6 +1236,12 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
     {
       lb_vip_add_port_filter(lbm, vip, vip_prefix_index, *vip_index);
       vip->vip_prefix_index = vip_prefix_index;
+
+      /* Remember where this address lives so the ip4-local feature can
+         intercept traffic to a VIP which is also an interface address. */
+      if (lb_vip_is_ip4 (vip->type) && vip->plen == 128)
+	hash_set (lbm->vip_prefix_index_by_addr4, vip->prefix.ip4.as_u32,
+		  vip_prefix_index);
     }
 
   lb_put_writer_lock();
@@ -1283,6 +1289,30 @@ int lb_vip_del(u32 vip_index)
   if (vip->port != 0)
     {
       rv = lb_vip_del_port_filter(lbm, vip);
+
+      if (lb_vip_is_ip4 (vip->type) && vip->plen == 128)
+	{
+	  /* Another per-port vip may still be using the same address */
+	  lb_vip_t *v;
+	  u32 found = 0;
+
+	  pool_foreach (v, lbm->vips)
+	    {
+	      if (v == vip || !(v->flags & LB_VIP_FLAGS_USED) ||
+		  v->port == 0 || !lb_vip_is_ip4 (v->type))
+		continue;
+	      if (v->prefix.ip4.as_u32 == vip->prefix.ip4.as_u32)
+		{
+		  hash_set (lbm->vip_prefix_index_by_addr4,
+			    v->prefix.ip4.as_u32, v->vip_prefix_index);
+		  found = 1;
+		  break;
+		}
+	    }
+	  if (!found)
+	    hash_unset (lbm->vip_prefix_index_by_addr4,
+			vip->prefix.ip4.as_u32);
+	}
     }
 
   //Set the VIP as unused
@@ -1374,10 +1404,16 @@ int lb_nat4_interface_add_del (u32 sw_if_index, int is_del)
     {
       vnet_feature_enable_disable ("ip4-unicast", "lb-nat4-in2out",
                                    sw_if_index, 0, 0, 0);
+      vnet_feature_enable_disable ("ip4-local", "lb4-local",
+                                   sw_if_index, 0, 0, 0);
     }
   else
     {
       vnet_feature_enable_disable ("ip4-unicast", "lb-nat4-in2out",
+                                   sw_if_index, 1, 0, 0);
+      /* Catch client traffic to a VIP which is a local interface address:
+         the fib local-receive entry wins over the lb dpo in that case. */
+      vnet_feature_enable_disable ("ip4-local", "lb4-local",
                                    sw_if_index, 1, 0, 0);
     }
 
@@ -1436,6 +1472,13 @@ lb_init (vlib_main_t * vm)
   clib_spinlock_init (&lbm->writer_lock);
   lbm->per_cpu_sticky_buckets = LB_DEFAULT_PER_CPU_STICKY_BUCKETS;
   lbm->flow_timeout = LB_DEFAULT_FLOW_TIMEOUT;
+
+  /* Punt path used when a per-port VIP is not configured for the packet's
+     (protocol, port): hand the packet to the host stack. */
+  vlib_node_t *punt4_node = vlib_get_node_by_name (vm, (u8 *) "ip4-punt");
+  vlib_node_t *punt6_node = vlib_get_node_by_name (vm, (u8 *) "ip6-punt");
+  lbm->punt4_next_index = punt4_node ? punt4_node->index : ~0;
+  lbm->punt6_next_index = punt6_node ? punt6_node->index : ~0;
   lbm->ip4_src_address.as_u32 = 0xffffffff;
   lbm->ip6_src_address.as_u64[0] = 0xffffffffffffffffL;
   lbm->ip6_src_address.as_u64[1] = 0xffffffffffffffffL;

@@ -49,14 +49,25 @@ typedef enum {
 typedef enum {
   LB_NAT4_IN2OUT_NEXT_DROP,
   LB_NAT4_IN2OUT_NEXT_LOOKUP,
+  LB_NAT4_IN2OUT_NEXT_PUNT,
   LB_NAT4_IN2OUT_N_NEXT,
 } LB_nat4_in2out_next_t;
 
 typedef enum {
   LB_NAT6_IN2OUT_NEXT_DROP,
   LB_NAT6_IN2OUT_NEXT_LOOKUP,
+  LB_NAT6_IN2OUT_NEXT_PUNT,
   LB_NAT6_IN2OUT_N_NEXT,
 } LB_nat6_in2out_next_t;
+
+/* ip4-local arc: catch traffic addressed to a VIP which is also a local
+   interface address (the normal case for a one-armed VIP on the WAN). */
+typedef enum {
+  LB4_LOCAL_NEXT_DROP,
+  LB4_LOCAL_NEXT_FEATURE,
+  LB4_LOCAL_NEXT_LB,
+  LB4_LOCAL_N_NEXT,
+} lb4_local_next_t;
 
 #define foreach_lb_nat_in2out_error                       \
 _(UNSUPPORTED_PROTOCOL, "Unsupported protocol")         \
@@ -530,6 +541,14 @@ typedef struct {
   u32 flow_timeout;
 
   /**
+   * Node indexes used to punt packets whose (protocol, port) is not
+   * configured on any per-port VIP back to the host stack, instead of
+   * silently falling back to the default VIP.
+   */
+  u32 punt4_next_index;
+  u32 punt6_next_index;
+
+  /**
    * Per VIP counter
    */
   vlib_simple_counter_main_t vip_counters[LB_N_VIP_COUNTERS];
@@ -552,6 +571,11 @@ typedef struct {
 
   /* lookup per_port vip by key */
   clib_bihash_8_8_t vip_index_per_port;
+
+  /* ip4 address -> vip_prefix_index, for per-port vips. Needed by the
+     ip4-local feature, which cannot use the fib because the VIP address
+     is owned by an interface (local-receive always wins there). */
+  uword *vip_prefix_index_by_addr4;
 
   /* Find a static mapping by AS IP : target_port */
   clib_bihash_8_8_t mapping_by_as4;

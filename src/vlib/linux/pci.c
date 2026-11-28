@@ -497,7 +497,12 @@ vlib_pci_bind_to_uio (vlib_main_t *vm, vlib_pci_addr_t *addr,
       ((strcmp ("vfio-pci", (char *) driver_name) == 0) ||
        (strcmp ("uio_pci_generic", (char *) driver_name) == 0) ||
        (strcmp ("igb_uio", (char *) driver_name) == 0)))
-    goto err0;
+    {
+      vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class,
+		"%U: already bound to '%s', nothing to do",
+		format_vlib_pci_addr, addr, (char *) driver_name);
+      goto err0;
+    }
 
   if (!force)
     {
@@ -574,27 +579,100 @@ vlib_pci_bind_to_uio (vlib_main_t *vm, vlib_pci_addr_t *addr,
       vec_reset_length (s);
     }
 
+  /* Everything below is the one place that changes the kernel driver binding
+     of a PCI device. Failures used to be silently ignored: vpp reported
+     success while the NIC stayed on its kernel driver, and DPDK EAL later
+     failed with a confusing "no device found" error. Log every step. */
+  vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class,
+	    "%U: binding to uio: target '%s', current kernel driver '%s', "
+	    "iommu-group %d, force %d", format_vlib_pci_addr, addr,
+	    uio_drv_name, driver_name ? (char *) driver_name : "none",
+	    di->iommu_group, force);
+
   s = format (s, "%v/driver/unbind%c", dev_dir_name, 0);
-  clib_sysfs_write ((char *) s, "%U", format_vlib_pci_addr, addr);
+  error = clib_sysfs_write ((char *) s, "%U", format_vlib_pci_addr, addr);
+  if (error)
+    {
+      vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class,
+		"%U: write '%s' failed: %U (no kernel driver bound, "
+		"continuing)", format_vlib_pci_addr, addr, (char *) s,
+		format_clib_error, error);
+      clib_error_free (error);
+      error = 0;
+    }
+  else
+    vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class,
+	      "%U: unbound kernel driver '%s' (wrote '%s')",
+	      format_vlib_pci_addr, addr,
+	      driver_name ? (char *) driver_name : "none", (char *) s);
   vec_reset_length (s);
 
   s = format (s, "%v/driver_override%c", dev_dir_name, 0);
   if (access ((char *) s, F_OK) == 0)
     {
-      clib_sysfs_write ((char *) s, "%s", uio_drv_name);
+      error = clib_sysfs_write ((char *) s, "%s", uio_drv_name);
+      if (error)
+	{
+	  vlib_log (VLIB_LOG_LEVEL_WARNING, pci_log.class,
+		    "%U: write '%s' = '%s' failed: %U",
+		    format_vlib_pci_addr, addr, (char *) s, uio_drv_name,
+		    format_clib_error, error);
+	  clib_error_free (error);
+	  error = 0;
+	}
+      else
+	vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class,
+		  "%U: '%s' set to '%s'", format_vlib_pci_addr, addr,
+		  (char *) s, uio_drv_name);
       clear_driver_override = 1;
     }
   else
     {
       vec_reset_length (s);
       s = format (s, "%s/%s/new_id%c", sysfs_pci_drv_path, uio_drv_name, 0);
-      clib_sysfs_write ((char *) s, "0x%04x 0x%04x", di->vendor_id,
-			di->device_id);
+      error = clib_sysfs_write ((char *) s, "0x%04x 0x%04x", di->vendor_id,
+			       di->device_id);
+      if (error)
+	{
+	  vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class,
+		    "%U: write '%s' failed: %U (usually harmless)",
+		    format_vlib_pci_addr, addr, (char *) s, format_clib_error,
+		    error);
+	  clib_error_free (error);
+	  error = 0;
+	}
+      else
+	vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class,
+		  "%U: '%s' = 0x%04x 0x%04x", format_vlib_pci_addr, addr,
+		  (char *) s, di->vendor_id, di->device_id);
     }
   vec_reset_length (s);
 
   s = format (s, "%s/%s/bind%c", sysfs_pci_drv_path, uio_drv_name, 0);
-  clib_sysfs_write ((char *) s, "%U", format_vlib_pci_addr, addr);
+  error = clib_sysfs_write ((char *) s, "%U", format_vlib_pci_addr, addr);
+  if (error)
+    {
+      clib_error_t *e = error;
+
+      error = clib_error_return (0,
+				 "bind PCI device %U to '%s' failed "
+				 "(write '%s'): %U",
+				 format_vlib_pci_addr, addr, uio_drv_name,
+				 (char *) s, format_clib_error, e);
+      clib_error_free (e);
+      vlib_log (VLIB_LOG_LEVEL_ERR, pci_log.class, "%U", format_clib_error,
+		error);
+      if (clear_driver_override)
+	{
+	  vec_reset_length (s);
+	  s = format (s, "%v/driver_override%c", dev_dir_name, 0);
+	  clib_sysfs_write ((char *) s, "%c", 0);
+	  vec_reset_length (s);
+	}
+      goto err0;
+    }
+  vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class, "%U: '%s' succeeded",
+	    format_vlib_pci_addr, addr, (char *) s);
   vec_reset_length (s);
 
   if (clear_driver_override)
@@ -603,6 +681,28 @@ vlib_pci_bind_to_uio (vlib_main_t *vm, vlib_pci_addr_t *addr,
       clib_sysfs_write ((char *) s, "%c", 0);
       vec_reset_length (s);
     }
+
+  /* A successful write to sysfs 'bind' is not proof; the driver symlink is.
+     Refuse to continue with a NIC still on its kernel driver. */
+  {
+    u8 *now = clib_file_get_resolved_basename ("%v/driver", dev_dir_name);
+
+    if (!now || strcmp ((char *) now, uio_drv_name))
+      {
+	error = clib_error_return (0,
+				   "PCI device %U still bound to '%s' after "
+				   "binding to '%s'",
+				   format_vlib_pci_addr, addr,
+				   now ? (char *) now : "none", uio_drv_name);
+	vlib_log (VLIB_LOG_LEVEL_ERR, pci_log.class, "%U", format_clib_error,
+		  error);
+	vec_free (now);
+	goto err0;
+      }
+    vlib_log (VLIB_LOG_LEVEL_NOTICE, pci_log.class,
+	      "%U: driver is now '%v'", format_vlib_pci_addr, addr, now);
+    vec_free (now);
+  }
 
 err1:
   closedir (dir);

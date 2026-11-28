@@ -11,7 +11,8 @@
 
 #define foreach_lb_error \
  _(NONE, "no error") \
- _(PROTO_NOT_SUPPORTED, "protocol not supported")
+ _(PROTO_NOT_SUPPORTED, "protocol not supported") \
+ _(VIP_PORT_MISS, "vip port not configured, punt")
 
 typedef enum
 {
@@ -165,7 +166,7 @@ lb_node_get_other_ports6 (ip6_header_t *ip60)
 
 static_always_inline void
 lb_node_get_hash (lb_main_t *lbm, vlib_buffer_t *p, u8 is_input_v4, u32 *hash,
-		  u32 *vip_idx, u8 per_port_vip)
+		  u32 *vip_idx, u8 *port_miss, u8 per_port_vip)
 {
   vip_port_key_t key;
   clib_bihash_kv_8_8_t kv, value;
@@ -176,6 +177,7 @@ lb_node_get_hash (lb_main_t *lbm, vlib_buffer_t *p, u8 is_input_v4, u32 *hash,
 
   /* For vip case, retrieve vip index for ip lookup */
   *vip_idx = vnet_buffer (p)->ip.adj_index[VLIB_TX];
+  *port_miss = 0;
 
   /* Extract the L4 port number from the packet */
   if (is_input_v4)
@@ -221,8 +223,11 @@ lb_node_get_hash (lb_main_t *lbm, vlib_buffer_t *p, u8 is_input_v4, u32 *hash,
       kv.key = key.as_u64;
       if (clib_bihash_search_8_8 (&lbm->vip_index_per_port, &kv, &value) < 0)
 	{
-	  /* Set default vip */
+	  /* No per-port VIP for this (protocol, port): the load balancer is
+	     not configured to handle it, punt it to the host stack instead of
+	     falling back to the default VIP. */
 	  *vip_idx = 0;
+	  *port_miss = 1;
 	}
       else
 	{
@@ -282,11 +287,12 @@ lb_node_fn (vlib_main_t * vm,
 
   u32 nexthash0 = 0;
   u32 next_vip_idx0 = ~0;
+  u8 next_port_miss0 = 0;
   if (PREDICT_TRUE(n_left_from > 0))
     {
       vlib_buffer_t *p0 = vlib_get_buffer (vm, from[0]);
       lb_node_get_hash (lbm, p0, is_input_v4, &nexthash0,
-                        &next_vip_idx0, per_port_vip);
+                        &next_vip_idx0, &next_port_miss0, per_port_vip);
     }
 
   while (n_left_from > 0)
@@ -303,6 +309,7 @@ lb_node_fn (vlib_main_t * vm,
           u8 counter = 0;
           u32 hash0 = nexthash0;
           u32 vip_index0 = next_vip_idx0;
+          u8 port_miss0 = next_port_miss0;
           u32 next0;
 
           if (PREDICT_TRUE(n_left_from > 1))
@@ -311,7 +318,7 @@ lb_node_fn (vlib_main_t * vm,
               //Compute next hash and prefetch bucket
               lb_node_get_hash (lbm, p1, is_input_v4,
                                 &nexthash0, &next_vip_idx0,
-                                per_port_vip);
+                                &next_port_miss0, per_port_vip);
               lb_hash_prefetch_bucket (sticky_ht, nexthash0);
               //Prefetch for encap, next
               CLIB_PREFETCH(vlib_buffer_get_current (p1) - 64, 64, STORE);
@@ -333,6 +340,19 @@ lb_node_fn (vlib_main_t * vm,
           n_left_to_next -= 1;
 
           p0 = vlib_get_buffer (vm, pi0);
+
+          if (PREDICT_FALSE (port_miss0))
+            {
+              /* (protocol, port) is not configured on this per-port VIP:
+                 this traffic is not ours to balance, punt it to the host. */
+              next0 = (is_input_v4) ? lbm->punt4_next_index
+                                    : lbm->punt6_next_index;
+              if (PREDICT_FALSE (next0 == ~0))
+                next0 = LB_NEXT_DROP;
+              else
+                p0->error = node->errors[LB_ERROR_VIP_PORT_MISS];
+              goto enqueue0;
+            }
 
           vip0 = pool_elt_at_index(lbm->vips, vip_index0);
 
@@ -497,7 +517,7 @@ lb_node_fn (vlib_main_t * vm,
                   ip4_header_t *ip40;
                   u32 old_dst;
                   ip40 = vlib_buffer_get_current (p0);
-                  uh = (udp_header_t *) (ip40 + 1);
+                  uh = ip4_next_header (ip40);
                   old_dst = ip40->dst_address.as_u32;
                   ip40->dst_address = lbm->ass[asindex0].address.ip4;
 
@@ -507,14 +527,33 @@ lb_node_fn (vlib_main_t * vm,
                       csum, lbm->ass[asindex0].address.ip4.as_u32);
                   ip40->checksum = ip_csum_fold (csum);
 
-                  if (ip40->protocol == IP_PROTOCOL_UDP)
+                  /* TCP and UDP share the src/dst port offsets, so both can
+                     be rewritten here. Note that a zero L4 checksum (UDP)
+                     means the checksum was not computed and must stay zero. */
+                  if (PREDICT_TRUE (ip40->protocol == IP_PROTOCOL_TCP
+                                    || ip40->protocol == IP_PROTOCOL_UDP))
                     {
-                      uh->dst_port = vip0->encap_args.target_port;
-                      csum = uh->checksum;
-                      csum = ip_csum_sub_even (csum, old_dst);
-                      csum = ip_csum_add_even (
-                          csum, lbm->ass[asindex0].address.ip4.as_u32);
-                      uh->checksum = ip_csum_fold (csum);
+                      u16 old_port = uh->dst_port;
+                      u16 new_port = vip0->encap_args.target_port;
+
+                      uh->dst_port = new_port;
+                      u16 *checksum = ip40->protocol == IP_PROTOCOL_TCP ?
+                        &((tcp_header_t *) uh)->checksum : &uh->checksum;
+                      if (ip40->protocol == IP_PROTOCOL_TCP || *checksum)
+                        {
+                          csum = *checksum;
+                          csum = ip_csum_sub_even (csum, old_dst);
+                          csum = ip_csum_add_even (
+                              csum, lbm->ass[asindex0].address.ip4.as_u32);
+                          if (old_port != new_port)
+                            {
+                              csum = ip_csum_sub_even (csum, old_port);
+                              csum = ip_csum_add_even (csum, new_port);
+                            }
+                          *checksum = ip_csum_fold (csum);
+                          if (ip40->protocol == IP_PROTOCOL_UDP && !*checksum)
+                            *checksum = 0xffff;
+                        }
                     }
                   else
                     {
@@ -537,17 +576,33 @@ lb_node_fn (vlib_main_t * vm,
                   ip60->dst_address.as_u64[1] =
                       lbm->ass[asindex0].address.ip6.as_u64[1];
 
-                  if (PREDICT_TRUE(ip60->protocol == IP_PROTOCOL_UDP))
+                  if (PREDICT_TRUE (ip60->protocol == IP_PROTOCOL_TCP
+                                    || ip60->protocol == IP_PROTOCOL_UDP))
                     {
-                      uh->dst_port = vip0->encap_args.target_port;
-                      csum = uh->checksum;
-                      csum = ip_csum_sub_even (csum, old_dst.as_u64[0]);
-                      csum = ip_csum_sub_even (csum, old_dst.as_u64[1]);
-                      csum = ip_csum_add_even (
-                          csum, lbm->ass[asindex0].address.ip6.as_u64[0]);
-                      csum = ip_csum_add_even (
-                          csum, lbm->ass[asindex0].address.ip6.as_u64[1]);
-                      uh->checksum = ip_csum_fold (csum);
+                      u16 old_port = uh->dst_port;
+                      u16 new_port = vip0->encap_args.target_port;
+
+                      uh->dst_port = new_port;
+                      u16 *checksum = ip60->protocol == IP_PROTOCOL_TCP ?
+                        &((tcp_header_t *) uh)->checksum : &uh->checksum;
+                      if (ip60->protocol == IP_PROTOCOL_TCP || *checksum)
+                        {
+                          csum = *checksum;
+                          csum = ip_csum_sub_even (csum, old_dst.as_u64[0]);
+                          csum = ip_csum_sub_even (csum, old_dst.as_u64[1]);
+                          csum = ip_csum_add_even (
+                              csum, lbm->ass[asindex0].address.ip6.as_u64[0]);
+                          csum = ip_csum_add_even (
+                              csum, lbm->ass[asindex0].address.ip6.as_u64[1]);
+                          if (old_port != new_port)
+                            {
+                              csum = ip_csum_sub_even (csum, old_port);
+                              csum = ip_csum_add_even (csum, new_port);
+                            }
+                          *checksum = ip_csum_fold (csum);
+                          if (ip60->protocol == IP_PROTOCOL_UDP && !*checksum)
+                            *checksum = 0xffff;
+                        }
                     }
                   else
                     {
@@ -567,6 +622,7 @@ lb_node_fn (vlib_main_t * vm,
               tr->vip_index = vip_index0;
             }
 
+        enqueue0:
           //Enqueue to next
           vlib_validate_buffer_enqueue_x1(
               vm, node, next_index, to_next, n_left_to_next, pi0, next0);
@@ -823,7 +879,11 @@ lb_nat_in2out_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 
               if (lb_nat44_mapping_match (lbm, &key40, &index40))
                 {
-                  next0 = LB_NAT4_IN2OUT_NEXT_DROP;
+                  /* Not a reply to a load-balanced flow: not ours to rewrite.
+                     Carry on through the ip4-unicast feature arc so normal
+                     processing happens (vip interception or local delivery
+                     and punt to the host stack). */
+                  vnet_feature_next (&next0, b0);
                   goto trace0;
                 }
 
@@ -887,7 +947,7 @@ lb_nat_in2out_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 
               if (lb_nat66_mapping_match (lbm, &key60, &index60))
                 {
-                  next0 = LB_NAT6_IN2OUT_NEXT_DROP;
+                  vnet_feature_next (&next0, b0);
                   goto trace0;
                 }
 
@@ -949,8 +1009,7 @@ lb_nat_in2out_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
       vlib_put_next_frame (vm, node, next_index, n_left_to_next);
     }
 
-  vlib_node_increment_counter (vm, stats_node_index,
-                               LB_NAT_IN2OUT_ERROR_IN2OUT_PACKETS,
+  vlib_node_increment_counter (vm, stats_node_index, LB_ERROR_NONE,
                                pkts_processed);
   return frame->n_vectors;
 }
@@ -1259,6 +1318,8 @@ VNET_FEATURE_INIT (lb_nat4_in2out_node_fn, static) =
   {
     .arc_name = "ip4-unicast",
     .node_name = "lb-nat4-in2out",
+    /* Reverse SNAT first, then restore the backend source to the VIP. */
+    .runs_after = VNET_FEATURES ("nat-pre-out2in"),
     .runs_before =  VNET_FEATURES("ip4-lookup"),
   };
 
@@ -1275,7 +1336,113 @@ VLIB_REGISTER_NODE (lb_nat4_in2out_node) =
       {
           [LB_NAT4_IN2OUT_NEXT_DROP] = "error-drop",
           [LB_NAT4_IN2OUT_NEXT_LOOKUP] = "ip4-lookup",
+          [LB_NAT4_IN2OUT_NEXT_PUNT] = "ip4-punt",
       },
+  };
+
+/**
+ * ip4-local feature: a VIP which is also configured as an interface address
+ * never reaches the lb fib entry, since the interface installs a
+ * local-receive /32 which always beats the lb DPO. Intercept such traffic
+ * (dst address + protocol + dst port of a configured per-port VIP) here and
+ * hand it to the nat4 load balancer. Everything else continues through the
+ * arc untouched, so ssh and the punt path keep working.
+ */
+static uword
+lb4_local_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
+		   vlib_frame_t * frame)
+{
+  lb_main_t *lbm = &lb_main;
+  u32 n_left, *from, next_index, *to_next, n_left_to_next;
+
+  from = vlib_frame_vector_args (frame);
+  n_left = frame->n_vectors;
+  next_index = node->cached_next_index;
+
+  while (n_left > 0)
+    {
+      vlib_get_next_frame (vm, node, next_index, to_next, n_left_to_next);
+
+      while (n_left > 0 && n_left_to_next > 0)
+	{
+	  vlib_buffer_t *b0;
+	  ip4_header_t *ip40;
+	  clib_bihash_kv_8_8_t kv0, value0;
+	  vip_port_key_t key0;
+	  uword *prefix0;
+	  u32 bi0, next0;
+
+	  bi0 = from[0];
+	  to_next[0] = bi0;
+	  from += 1;
+	  to_next += 1;
+	  n_left -= 1;
+	  n_left_to_next -= 1;
+
+	  b0 = vlib_get_buffer (vm, bi0);
+	  ip40 = vlib_buffer_get_current (b0);
+	  next0 = LB4_LOCAL_NEXT_FEATURE;
+
+	  if (PREDICT_TRUE (ip40->protocol == IP_PROTOCOL_TCP
+			    || ip40->protocol == IP_PROTOCOL_UDP))
+	    {
+	      prefix0 = hash_get (lbm->vip_prefix_index_by_addr4,
+				  ip40->dst_address.as_u32);
+
+	      if (PREDICT_TRUE (prefix0 != 0))
+		{
+		  key0.vip_prefix_index = (u32) prefix0[0];
+		  key0.protocol = ip40->protocol;
+		  key0.port = ((udp_header_t *) (ip40 + 1))->dst_port;
+		  key0.rsv = 0;
+		  kv0.key = key0.as_u64;
+
+		  if (clib_bihash_search_8_8 (&lbm->vip_index_per_port, &kv0,
+					      &value0) == 0)
+		    {
+		      /* Tell the lb node which vip prefix it came for, just
+			 like the fib DPO would have. */
+		      vnet_buffer (b0)->ip.adj_index[VLIB_TX] =
+			(u32) prefix0[0];
+		      next0 = LB4_LOCAL_NEXT_LB;
+		      goto enqueue0;
+		    }
+		}
+	    }
+
+	  /* Not ours: keep going in the ip4-local arc. */
+	  vnet_feature_next (&next0, b0);
+
+	enqueue0:
+	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
+					  n_left_to_next, bi0, next0);
+	}
+
+      vlib_put_next_frame (vm, node, next_index, n_left_to_next);
+    }
+
+  return frame->n_vectors;
+}
+
+VLIB_REGISTER_NODE (lb4_local_node) =
+  {
+    .function = lb4_local_node_fn,
+    .name = "lb4-local",
+    .vector_size = sizeof (u32),
+    .n_next_nodes = LB4_LOCAL_N_NEXT,
+    .next_nodes =
+      {
+	[LB4_LOCAL_NEXT_DROP] = "ip4-drop",
+	[LB4_LOCAL_NEXT_FEATURE] = "ip4-local-end-of-arc",
+	[LB4_LOCAL_NEXT_LB] = "lb4-nat4-port",
+      },
+  };
+
+VNET_FEATURE_INIT (lb4_local_feature, static) =
+  {
+    .arc_name = "ip4-local",
+    .node_name = "lb4-local",
+    .runs_before = VNET_FEATURES ("ip4-local-end-of-arc"),
   };
 
 VNET_FEATURE_INIT (lb_nat6_in2out_node_fn, static) =
@@ -1298,5 +1465,6 @@ VLIB_REGISTER_NODE (lb_nat6_in2out_node) =
       {
           [LB_NAT6_IN2OUT_NEXT_DROP] = "error-drop",
           [LB_NAT6_IN2OUT_NEXT_LOOKUP] = "ip6-lookup",
+          [LB_NAT6_IN2OUT_NEXT_PUNT] = "ip6-punt",
       },
   };

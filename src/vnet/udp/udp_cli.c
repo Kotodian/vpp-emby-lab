@@ -156,6 +156,7 @@ udp_config_fn (vlib_main_t * vm, unformat_input_t * input)
 {
   udp_main_t *um = &udp_main;
   u32 tmp;
+  u8 tx_handoff = 0;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
@@ -165,9 +166,19 @@ udp_config_fn (vlib_main_t * vm, unformat_input_t * input)
 	um->icmp_send_unreachable_disabled = 1;
       else if (unformat (input, "no-csum-offload"))
 	um->csum_offload = 0;
+      else if (unformat (input, "tx-handoff"))
+	tx_handoff = 1;
       else
 	return clib_error_return (0, "unknown input `%U'",
 				  format_unformat_error, input);
+    }
+  if (tx_handoff && vlib_num_workers () > 1)
+    {
+      um->tx_handoff_queue[UDP_IP4] = vlib_handoff_alloc_queues (
+	&(vlib_handoff_alloc_queues_args_t) { .node_index = ip4_lookup_node.index });
+      um->tx_handoff_queue[UDP_IP6] = vlib_handoff_alloc_queues (
+	&(vlib_handoff_alloc_queues_args_t) { .node_index = ip6_lookup_node.index });
+      um->tx_handoff = 1;
     }
   return 0;
 }

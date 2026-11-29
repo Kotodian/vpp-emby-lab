@@ -104,6 +104,53 @@ udp_output_handle_packet (udp_connection_t *uc0, vlib_buffer_t *b0,
   vnet_buffer (b0)->sw_if_index[VLIB_RX] = uc0->sw_if_index;
 }
 
+always_inline u32
+udp_output_tx_handoff (vlib_main_t *vm, vlib_node_runtime_t *node, u32 *from, vlib_buffer_t **bufs,
+		       u16 *nexts, u32 n_packets, int is_ip4)
+{
+  const flow_hash_config_t config = IP_FLOW_HASH_SRC_ADDR | IP_FLOW_HASH_DST_ADDR |
+				    IP_FLOW_HASH_SRC_PORT | IP_FLOW_HASH_DST_PORT |
+				    IP_FLOW_HASH_PROTO;
+  u32 remote[VLIB_FRAME_SIZE];
+  u16 workers[VLIB_FRAME_SIZE];
+  u32 n_workers = vlib_num_workers ();
+  u32 n_local = 0, n_remote = 0;
+
+  for (u32 i = 0; i < n_packets; i++)
+    {
+      if (nexts[i] == UDP_OUTPUT_NEXT_IP_LOOKUP &&
+	  (vnet_buffer (bufs[i])->tcp.flags & UDP_CONN_F_LISTEN))
+	{
+	  void *ip = vlib_buffer_get_current (bufs[i]);
+	  u32 hash =
+	    is_ip4 ? ip4_compute_flow_hash (ip, config) : ip6_compute_flow_hash (ip, config);
+	  u32 worker = vlib_get_worker_thread_index (hash % n_workers);
+
+	  if (worker != vm->thread_index)
+	    {
+	      remote[n_remote] = from[i];
+	      workers[n_remote++] = worker;
+	      continue;
+	    }
+	}
+
+      from[n_local] = from[i];
+      nexts[n_local++] = nexts[i];
+    }
+
+  if (n_remote)
+    {
+      u32 queue = udp_main.tx_handoff_queue[is_ip4 ? UDP_IP4 : UDP_IP6];
+      u32 n_enqueued = vlib_buffer_enqueue_to_thread (vm, node, queue, remote, workers, n_remote);
+
+      vlib_node_increment_counter (vm, node->node_index, UDP_ERROR_TX_HANDOFF, n_enqueued);
+      vlib_node_increment_counter (vm, node->node_index, UDP_ERROR_TX_HANDOFF_DROP,
+				   n_remote - n_enqueued);
+    }
+
+  return n_local;
+}
+
 always_inline uword
 udp46_output_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		     vlib_frame_t *frame, int is_ip4)
@@ -193,7 +240,11 @@ udp46_output_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       n_left_from -= 1;
     }
 
-  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
+  u32 n_local = frame->n_vectors;
+  if (PREDICT_FALSE (udp_main.tx_handoff))
+    n_local = udp_output_tx_handoff (vm, node, from, bufs, nexts, n_local, is_ip4);
+  if (n_local)
+    vlib_buffer_enqueue_to_next (vm, node, from, nexts, n_local);
   vlib_node_increment_counter (vm, udp_node_index (output, is_ip4),
 			       UDP_ERROR_PKTS_SENT, frame->n_vectors);
   return frame->n_vectors;

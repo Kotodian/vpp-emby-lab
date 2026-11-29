@@ -157,6 +157,8 @@ typedef struct
   u8 is_init;
 
   u8 icmp_send_unreachable_disabled;
+  u8 tx_handoff;
+  u32 tx_handoff_queue[N_UDP_AF];
 } udp_main_t;
 
 __clib_export extern udp_main_t udp_main;

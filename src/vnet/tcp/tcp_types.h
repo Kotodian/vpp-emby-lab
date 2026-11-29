@@ -52,11 +52,12 @@ typedef enum _tcp_state
 } tcp_state_t;
 
 /** TCP timers */
-#define foreach_tcp_timer               \
-  _(RETRANSMIT, "RETRANSMIT")           \
-  _(PERSIST, "PERSIST")                 \
-  _(WAITCLOSE, "WAIT CLOSE")            \
-  _(RETRANSMIT_SYN, "RETRANSMIT SYN")   \
+#define foreach_tcp_timer                                                                          \
+  _ (RETRANSMIT, "RETRANSMIT")                                                                     \
+  _ (PERSIST, "PERSIST")                                                                           \
+  _ (WAITCLOSE, "WAIT CLOSE")                                                                      \
+  _ (RETRANSMIT_SYN, "RETRANSMIT SYN")                                                             \
+  _ (RETRANSMIT_PACER, "RETRANSMIT PACER")
 
 typedef enum _tcp_timers
 {

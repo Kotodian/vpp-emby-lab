@@ -313,6 +313,7 @@ __clib_export void transport_connection_tx_pacer_update (transport_connection_t 
  * @return		max burst for connection
  */
 __clib_export u32 transport_connection_tx_pacer_burst (transport_connection_t *tc);
+clib_us_time_t transport_connection_tx_pacer_wait (transport_connection_t *tc);
 
 /**
  * Get tx pacer current rate

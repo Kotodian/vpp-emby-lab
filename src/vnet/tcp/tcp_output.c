@@ -1084,6 +1084,9 @@ tcp_program_retransmit (tcp_connection_t * tc)
 {
   if (!(tc->flags & TCP_CONN_RXT_PENDING))
     {
+      if (tcp_rack_enabled (tc) && tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT_PACER))
+	tcp_timer_reset (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc,
+			 TCP_TIMER_RETRANSMIT_PACER);
       session_add_self_custom_tx_evt (&tc->connection, 0);
       tc->flags |= TCP_CONN_RXT_PENDING;
     }
@@ -1864,6 +1867,21 @@ tcp_retransmit_sack_inline (tcp_worker_ctx_t *wrk, tcp_connection_t *tc, u32 bur
   burst_size = clib_min (burst_size, burst_bytes / tc->snd_mss);
   if (!burst_size)
     {
+      if (backend == TCP_RXT_BACKEND_RACK && !burst_bytes)
+	{
+	  clib_us_time_t wait = transport_connection_tx_pacer_wait (&tc->connection);
+	  const u32 tick_us = TCP_TIMER_TICK * CLIB_US_TIME_FREQ;
+
+	  /* Keep sub-tick retries on the scheduler. Longer waits do not need
+	   * to revisit the session on each worker loop. */
+	  if (wait >= tick_us)
+	    {
+	      u32 interval =
+		clib_min ((wait + tick_us - 1) / tick_us, (u64) (TCP_RTO_MAX * TCP_TO_TIMER_TICK));
+	      tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_PACER, interval);
+	      return 0;
+	    }
+	}
       tcp_program_retransmit (tc);
       return 0;
     }

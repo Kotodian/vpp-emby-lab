@@ -10312,6 +10312,17 @@ tcp_test_rack_rto_restart (vlib_main_t *vm)
 	    }
 	  tc->cwnd = flight + tc->snd_mss;
 	  transport_connection_tx_pacer_update_bytes (&tc->connection, tc->snd_mss);
+	  tc->flags |= TCP_CONN_RXT_PENDING;
+	  if (!TCP_TEST_I (transport_custom_tx (TRANSPORT_PROTO_TCP, &tc->connection, &sp) == 0 &&
+			     tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT_PACER) &&
+			     !(tc->flags & TCP_CONN_RXT_PENDING) && rack->rto_deadline == old_rto &&
+			     vec_len (swrk->pending_tx_buffers) == pending_bufs,
+			   "blocked RACK waits for pacing without queuing a retry or changing RTO"))
+	    {
+	      rv = 1;
+	      goto cleanup;
+	    }
+	  tcp_timer_reset (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_PACER);
 	  tcp_fastrecovery_first_on (tc);
 	}
       tc->flags |= TCP_CONN_RXT_PENDING;

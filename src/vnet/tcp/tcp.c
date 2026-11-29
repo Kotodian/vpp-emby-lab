@@ -1305,12 +1305,16 @@ tcp_timer_waitclose_handler (tcp_connection_t * tc)
     }
 }
 
-static timer_expiration_handler *timer_expiration_handlers[TCP_N_TIMERS] =
+static void
+tcp_timer_retransmit_pacer_handler (tcp_connection_t *tc)
 {
-    tcp_timer_retransmit_handler,
-    tcp_timer_persist_handler,
-    tcp_timer_waitclose_handler,
-    tcp_timer_retransmit_syn_handler,
+  if (tc->state != TCP_STATE_CLOSED && tcp_in_cong_recovery (tc))
+    tcp_program_retransmit (tc);
+}
+
+static timer_expiration_handler *timer_expiration_handlers[TCP_N_TIMERS] = {
+  tcp_timer_retransmit_handler,	    tcp_timer_persist_handler,		tcp_timer_waitclose_handler,
+  tcp_timer_retransmit_syn_handler, tcp_timer_retransmit_pacer_handler,
 };
 
 static void

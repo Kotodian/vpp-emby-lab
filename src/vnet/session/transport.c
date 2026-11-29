@@ -982,6 +982,7 @@ format_transport_pacer (u8 * s, va_list * args)
 
 #define SPACER_CATCHUP_RATE_GAIN    1.25
 #define SPACER_CATCHUP_CREDIT_SHARE ((SPACER_CATCHUP_RATE_GAIN - 1.0) / SPACER_CATCHUP_RATE_GAIN)
+#define SPACER_MIN_UPDATE_TOKENS    10.0
 
 static inline void
 spacer_update_time (spacer_t *pacer, clib_us_time_t time_now, u8 force)
@@ -990,7 +991,7 @@ spacer_update_time (spacer_t *pacer, clib_us_time_t time_now, u8 force)
   f64 inc;
 
   inc = n_periods * pacer->tokens_per_period;
-  if (force || inc > 10)
+  if (force || inc > SPACER_MIN_UPDATE_TOKENS)
     {
       pacer->last_update = time_now;
       pacer->bucket += inc;
@@ -1141,6 +1142,20 @@ transport_connection_tx_pacer_burst (transport_connection_t * tc)
 {
   return spacer_max_burst (&tc->pacer,
 			   transport_us_time_now (tc->thread_index));
+}
+
+clib_us_time_t
+transport_connection_tx_pacer_wait (transport_connection_t *tc)
+{
+  spacer_t *pacer = &tc->pacer;
+  f64 remaining;
+
+  if (pacer->bucket >= 0 || pacer->tokens_per_period <= 0)
+    return 0;
+
+  remaining = clib_max (-pacer->bucket, SPACER_MIN_UPDATE_TOKENS) / pacer->tokens_per_period;
+  remaining -= (i64) (transport_us_time_now (tc->thread_index) - pacer->last_update);
+  return remaining > 0 ? (clib_us_time_t) remaining + 1 : 0;
 }
 
 u64

@@ -1094,6 +1094,35 @@ tcp_recovery_can_send_app_data (tcp_connection_t *tc, u32 unsent)
   return tcp_cc_recovery_snd_space (tc) >= seg;
 }
 
+static void
+tcp_defer_paced_tx (tcp_connection_t *tc, transport_send_params_t *sp)
+{
+  const u32 tick_us = TCP_TIMER_TICK * CLIB_US_TIME_FREQ;
+  clib_us_time_t wait = transport_connection_tx_pacer_wait (&tc->connection);
+  session_worker_t *sw;
+  u32 interval;
+
+  sp->snd_space = 0;
+  sp->flags |= TRANSPORT_SND_F_RETRY;
+  if (wait < tick_us)
+    return;
+
+  sw = session_main_get_worker (tc->c_thread_index);
+  /* The TCP wheel advances in session-queue. Keep retries runnable when the
+   * worker can switch to interrupt mode, whose wakeups are less frequent. */
+  if ((sw->flags & SESSION_WRK_F_ADAPTIVE) ||
+      vlib_node_get_state (sw->vm, session_queue_node.index) != VLIB_NODE_STATE_POLLING)
+    return;
+
+  /* Revisit on the tick at or before the deadline. The short retry path
+   * checks the exact budget before preparing a burst. */
+  interval = clib_min (wait / tick_us, (u64) (TCP_RTO_MAX * TCP_TO_TIMER_TICK));
+  tcp_timer_update (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc, TCP_TIMER_TX_PACER,
+		    interval);
+  tc->c_flags |= TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
+  sp->flags = (sp->flags & ~TRANSPORT_SND_F_RETRY) | TRANSPORT_SND_F_DEFERRED;
+}
+
 /* Send new data in up to max_burst segments and use the send params flags
  * to ask the session layer for rescheduling. queued is the tx fifo length
  * custom tx read in recovery, before the retransmit path ran */
@@ -1104,6 +1133,27 @@ tcp_session_send_data (tcp_connection_t *tc, u32 max_burst, transport_send_param
   session_tx_burst_t burst, *b = &burst;
   u32 max_dequeue, n_bytes;
   int n_segs;
+
+  /* An explicit TX event can arrive before a timer owned by this session.
+   * Consume its timer so that only one event resumes regular data. */
+  if (PREDICT_FALSE (tcp_timer_is_active (tc, TCP_TIMER_TX_PACER)))
+    {
+      tc->c_flags &= ~TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
+      tcp_timer_reset (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc, TCP_TIMER_TX_PACER);
+    }
+
+  /* An empty flight starts a new burst and resets pacing in send preparation.
+   * With bytes in flight, check the budget before touching TCP options. */
+  if (transport_connection_is_tx_paced (tconn) &&
+      tc->snd_una != tc->snd_nxt && tc->c_pacer.bucket < 0 &&
+      transport_connection_tx_pacer_burst (tconn) < TRANSPORT_PACER_MIN_BURST)
+    {
+      /* Control events can run with only outstanding data in the FIFO. */
+      sp->tx_offset = tc->snd_nxt - tc->snd_una;
+      if (session_tx_max_dequeue (sp) > sp->tx_offset)
+        tcp_defer_paced_tx (tc, sp);
+      return 0;
+    }
 
   tcp_session_send_params (tc, sp);
 

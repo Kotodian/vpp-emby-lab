@@ -57,7 +57,8 @@ typedef enum _tcp_state
   _ (PERSIST, "PERSIST")                                                                           \
   _ (WAITCLOSE, "WAIT CLOSE")                                                                      \
   _ (RETRANSMIT_SYN, "RETRANSMIT SYN")                                                             \
-  _ (RETRANSMIT_PACER, "RETRANSMIT PACER")
+  _ (RETRANSMIT_PACER, "RETRANSMIT PACER")                                                         \
+  _ (TX_PACER, "TX PACER")
 
 typedef enum _tcp_timers
 {

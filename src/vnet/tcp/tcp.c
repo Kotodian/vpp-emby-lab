@@ -588,6 +588,14 @@ tcp_connection_timers_reset (tcp_connection_t * tc)
   tcp_retransmit_timer_reset (&wrk->timer_wheel, tc);
   for (i = TCP_TIMER_PERSIST; i < TCP_N_TIMERS; i++)
     tcp_timer_reset (&wrk->timer_wheel, tc, i);
+
+  if (PREDICT_FALSE (tc->c_flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT))
+    {
+      session_t *s = session_get_if_valid (tc->c_s_index, tc->c_thread_index);
+      tc->c_flags &= ~TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
+      if (s && s->tx_fifo)
+	svm_fifo_unset_event (s->tx_fifo);
+    }
 }
 
 #if 0
@@ -1295,7 +1303,7 @@ tcp_timer_retransmit_pacer_handler (tcp_connection_t *tc)
 
 static timer_expiration_handler *timer_expiration_handlers[TCP_N_TIMERS] = {
   tcp_timer_retransmit_handler,	    tcp_timer_persist_handler,		tcp_timer_waitclose_handler,
-  tcp_timer_retransmit_syn_handler, tcp_timer_retransmit_pacer_handler,
+  tcp_timer_retransmit_syn_handler, tcp_timer_retransmit_pacer_handler, tcp_resume_paced_tx,
 };
 
 static void
@@ -1436,16 +1444,38 @@ static const transport_proto_vft_t tcp_proto = {
 };
 
 void
+tcp_resume_paced_tx (tcp_connection_t *tc)
+{
+  session_t *s;
+
+  if (!(tc->c_flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT))
+    return;
+
+  tc->c_flags &= ~TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
+  tcp_timer_reset (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc, TCP_TIMER_TX_PACER);
+
+  s = session_get_if_valid (tc->c_s_index, tc->c_thread_index);
+  if (s && s->tx_fifo)
+    {
+      if (s->session_state < SESSION_STATE_TRANSPORT_CLOSED)
+	sesssion_reschedule_tx (&tc->connection);
+      else
+	svm_fifo_unset_event (s->tx_fifo);
+    }
+}
+
+void
 tcp_connection_tx_pacer_update (tcp_connection_t * tc)
 {
   if (!transport_connection_is_tx_paced (&tc->connection))
     return;
 
   f64 srtt = clib_min ((f64) tc->srtt * TCP_TICK, tc->mrtt_us);
-
-  transport_connection_tx_pacer_update (&tc->connection,
-					tcp_cc_get_pacing_rate (tc),
-					srtt * CLIB_US_TIME_FREQ);
+  u64 rate = tcp_cc_get_pacing_rate (tc);
+  u64 old_rate = tc->c_pacer.bytes_per_sec;
+  transport_connection_tx_pacer_update (&tc->connection, rate, srtt * CLIB_US_TIME_FREQ);
+  if (PREDICT_FALSE ((tc->c_flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT) && rate > old_rate))
+    tcp_resume_paced_tx (tc);
 }
 
 void
@@ -1457,6 +1487,7 @@ tcp_connection_tx_pacer_reset (tcp_connection_t * tc, u32 window,
 				       tcp_cc_get_pacing_rate (tc),
 				       start_bucket,
 				       srtt * CLIB_US_TIME_FREQ);
+  tcp_resume_paced_tx (tc);
 }
 
 void

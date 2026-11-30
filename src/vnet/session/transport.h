@@ -36,6 +36,7 @@ typedef enum transport_snd_flags_
   TRANSPORT_SND_F_NO_BUFFERS = 1 << 3, /**< retry, buffer alloc failed */
   TRANSPORT_SND_F_CTRL_ONLY = 1 << 4,  /**< input, no new data allowed */
   TRANSPORT_SND_F_FLUSH = 1 << 5,      /**< input, app asked for a flush */
+  TRANSPORT_SND_F_DEFERRED = 1 << 6, /**< transport timer owns the next TX event */
   TRANSPORT_SND_N_FLAGS
 } __clib_packed transport_snd_flags_t;
 

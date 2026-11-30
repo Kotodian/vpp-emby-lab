@@ -940,10 +940,11 @@ format_session_queue_trace (u8 * s, va_list * args)
   return s;
 }
 
-#define foreach_session_queue_error                                           \
-  _ (TX, tx, INFO, "Packets transmitted")                                     \
-  _ (TIMER, timer, INFO, "Timer events")                                      \
-  _ (NO_BUFFER, no_buffer, ERROR, "Out of buffers")
+#define foreach_session_queue_error                                                                \
+  _ (TX, tx, INFO, "Packets transmitted")                                                          \
+  _ (TIMER, timer, INFO, "Timer events")                                                           \
+  _ (NO_BUFFER, no_buffer, ERROR, "Out of buffers")                                                \
+  _ (TX_PACER_DEFER, tx_pacer_defer, INFO, "TX events deferred by pacer")
 
 typedef enum
 {
@@ -1629,6 +1630,9 @@ session_tx_send (session_worker_t *wrk, vlib_node_runtime_t *node, session_evt_e
       /* Re-evaluate before the sessions that have data to send */
       session_evt_add_head_old (wrk, elt);
     }
+  else if (sp->flags & TRANSPORT_SND_F_DEFERRED)
+    vlib_node_increment_counter (wrk->vm, session_queue_node.index,
+                                 SESSION_QUEUE_ERROR_TX_PACER_DEFER, 1);
   else if (!(sp->flags & TRANSPORT_SND_F_DESCHED))
     {
       /* Check if application enqueued more data and reschedule accordingly */

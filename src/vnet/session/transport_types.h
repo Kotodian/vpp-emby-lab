@@ -45,7 +45,8 @@ typedef enum transport_service_type_
   _ (DESCHED, "descheduled")                                                                       \
   _ (CLESS, "connectionless")                                                                      \
   _ (ERROR, "error")                                                                               \
-  _ (SPLICED, "spliced")
+  _ (SPLICED, "spliced") \
+  _ (TX_PACER_WAIT, "tx-pacer-wait")
 
 typedef enum transport_connection_flags_bits_
 {

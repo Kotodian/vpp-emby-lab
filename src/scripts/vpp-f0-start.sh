@@ -57,7 +57,8 @@ $VCTL set interface mtu 1500 GigabitEthernet2/0/0 >/dev/null 2>&1 || true
 $VCTL ip route add 0.0.0.0/0 via 184.107.84.254 GigabitEthernet2/0/0 >/dev/null 2>&1 || true
 $VCTL ip neighbor GigabitEthernet2/0/0 184.107.84.254 00:1c:73:00:00:02 >/dev/null 2>&1 || true
 
-$VCTL create tap id 10 if-name punt0 host-if-name vpp-punt tun host-mtu-size 1500 gso gro-coalesce csum-offload >/dev/null 2>&1 || true
+# Keep GRO disabled on the kernel punt interface to free DPDK worker time.
+$VCTL create tap id 10 if-name punt0 host-if-name vpp-punt tun host-mtu-size 1500 gso csum-offload >/dev/null 2>&1 || true
 $VCTL set interface state punt0 up >/dev/null 2>&1 || true
 $VCTL set interface ip address punt0 10.30.0.1/30 >/dev/null 2>&1 || true
 $VCTL set interface mtu packet 1500 punt0 >/dev/null 2>&1 || true

@@ -43,7 +43,8 @@ typedef enum transport_service_type_
   _ (NO_LOOKUP, "no_lookup")                                                                       \
   _ (DESCHED, "descheduled")                                                                       \
   _ (CLESS, "connectionless")                                                                      \
-  _ (ERROR, "error")
+  _ (ERROR, "error")                                                                               \
+  _ (TX_PACER_WAIT, "tx-pacer-wait")
 
 typedef enum transport_connection_flags_bits_
 {

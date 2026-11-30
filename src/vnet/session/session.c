@@ -181,11 +181,13 @@ session_add_self_custom_tx_evt (transport_connection_t * tc, u8 has_prio)
       s->flags |= SESSION_F_CUSTOM_TX;
       u8 new_event = svm_fifo_set_event (s->tx_fifo);
       u8 was_descheduled = transport_connection_is_descheduled (tc);
-      if (new_event || was_descheduled)
+      if (new_event || was_descheduled || (tc->flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT))
 	{
 	  session_evt_elt_t *elt;
 	  session_worker_t *wrk;
 
+	  /* Custom TX can run before the regular data pacer wakes up. */
+	  tc->flags &= ~TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
 	  wrk = session_main_get_worker (tc->thread_index);
 	  if (has_prio)
 	    elt = session_evt_alloc_new (wrk);

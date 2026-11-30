@@ -923,10 +923,11 @@ format_session_queue_trace (u8 * s, va_list * args)
   return s;
 }
 
-#define foreach_session_queue_error                                           \
-  _ (TX, tx, INFO, "Packets transmitted")                                     \
-  _ (TIMER, timer, INFO, "Timer events")                                      \
-  _ (NO_BUFFER, no_buffer, ERROR, "Out of buffers")
+#define foreach_session_queue_error                                                                \
+  _ (TX, tx, INFO, "Packets transmitted")                                                          \
+  _ (TIMER, timer, INFO, "Timer events")                                                           \
+  _ (NO_BUFFER, no_buffer, ERROR, "Out of buffers")                                                \
+  _ (TX_PACER_DEFER, tx_pacer_defer, INFO, "TX events deferred by pacer")
 
 typedef enum
 {
@@ -1549,10 +1550,15 @@ session_tx_fifo_read_and_snd_i (session_worker_t * wrk,
   if (transport_connection_is_descheduled (ctx->tc))
     transport_connection_tx_reactivate (ctx->tc);
 
-  transport_connection_snd_params (ctx->tc, &ctx->sp);
+  transport_connection_tx_snd_params (ctx->tc, &ctx->sp);
 
   if (!ctx->sp.snd_space)
     {
+      if (ctx->sp.flags & TRANSPORT_SND_F_DEFERRED)
+	{
+	  vlib_node_increment_counter (vm, node->node_index, SESSION_QUEUE_ERROR_TX_PACER_DEFER, 1);
+	  return SESSION_TX_NO_DATA;
+	}
       /* If the deschedule flag was set, remove session from scheduler.
        * Transport is responsible for rescheduling this session. */
       if (ctx->sp.flags & TRANSPORT_SND_F_DESCHED)

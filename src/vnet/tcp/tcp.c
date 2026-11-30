@@ -552,6 +552,14 @@ tcp_connection_timers_reset (tcp_connection_t * tc)
   tcp_retransmit_timer_reset (&wrk->timer_wheel, tc);
   for (i = TCP_TIMER_PERSIST; i < TCP_N_TIMERS; i++)
     tcp_timer_reset (&wrk->timer_wheel, tc, i);
+
+  if (PREDICT_FALSE (tc->c_flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT))
+    {
+      session_t *s = session_get_if_valid (tc->c_s_index, tc->c_thread_index);
+      tc->c_flags &= ~TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
+      if (s && s->tx_fifo)
+	svm_fifo_unset_event (s->tx_fifo);
+    }
 }
 
 #if 0
@@ -1191,11 +1199,57 @@ tcp_snd_space (tcp_connection_t * tc)
   return tcp_snd_space_inline (tc);
 }
 
+static void
+tcp_defer_paced_tx (tcp_connection_t *tc, transport_send_params_t *sp)
+{
+  const u32 tick_us = TCP_TIMER_TICK * CLIB_US_TIME_FREQ;
+  clib_us_time_t wait = transport_connection_tx_pacer_wait (&tc->connection);
+  session_worker_t *sw;
+  u32 interval;
+
+  sp->snd_space = 0;
+  sp->flags = 0;
+  if (wait < tick_us)
+    return;
+
+  sw = session_main_get_worker (tc->c_thread_index);
+  /* The TCP wheel advances in session-queue. Keep retries runnable when the
+   * worker can switch to interrupt mode, whose wakeups are less frequent. */
+  if ((sw->flags & SESSION_WRK_F_ADAPTIVE) ||
+      vlib_node_get_state (sw->vm, session_queue_node.index) != VLIB_NODE_STATE_POLLING)
+    return;
+
+  /* Revisit on the tick at or before the deadline. The short retry path
+   * checks the exact budget before preparing a burst. */
+  interval = clib_min (wait / tick_us, (u64) (TCP_RTO_MAX * TCP_TO_TIMER_TICK));
+  tcp_timer_update (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc, TCP_TIMER_TX_PACER,
+		    interval);
+  tc->c_flags |= TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
+  sp->flags = TRANSPORT_SND_F_DEFERRED;
+}
+
 static int
-tcp_session_send_params (transport_connection_t * trans_conn,
-			 transport_send_params_t * sp)
+tcp_session_send_params (transport_connection_t *trans_conn, transport_send_params_t *sp)
 {
   tcp_connection_t *tc = (tcp_connection_t *) trans_conn;
+
+  /* An explicit TX event can arrive before a timer owned by this session.
+   * Consume its timer so that only one event resumes regular data. */
+  if (sp->is_tx_event && PREDICT_FALSE (tcp_timer_is_active (tc, TCP_TIMER_TX_PACER)))
+    {
+      tc->c_flags &= ~TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
+      tcp_timer_reset (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc, TCP_TIMER_TX_PACER);
+    }
+
+  /* An empty flight starts a new burst and resets pacing in send preparation.
+   * With bytes in flight, check the budget before touching TCP options. */
+  if (sp->is_tx_event && transport_connection_is_tx_paced (trans_conn) &&
+      tc->snd_una != tc->snd_nxt && tc->c_pacer.bucket < 0 &&
+      transport_connection_tx_pacer_burst (trans_conn) < TRANSPORT_PACER_MIN_BURST)
+    {
+      tcp_defer_paced_tx (tc, sp);
+      return 0;
+    }
 
   /* Ensure snd_mss does accurately reflect the amount of data we can push
    * in a segment. This also makes sure that options are updated according to
@@ -1314,7 +1368,7 @@ tcp_timer_retransmit_pacer_handler (tcp_connection_t *tc)
 
 static timer_expiration_handler *timer_expiration_handlers[TCP_N_TIMERS] = {
   tcp_timer_retransmit_handler,	    tcp_timer_persist_handler,		tcp_timer_waitclose_handler,
-  tcp_timer_retransmit_syn_handler, tcp_timer_retransmit_pacer_handler,
+  tcp_timer_retransmit_syn_handler, tcp_timer_retransmit_pacer_handler, tcp_resume_paced_tx,
 };
 
 static void
@@ -1459,16 +1513,38 @@ static const transport_proto_vft_t tcp_proto = {
 };
 
 void
+tcp_resume_paced_tx (tcp_connection_t *tc)
+{
+  session_t *s;
+
+  if (!(tc->c_flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT))
+    return;
+
+  tc->c_flags &= ~TRANSPORT_CONNECTION_F_TX_PACER_WAIT;
+  tcp_timer_reset (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc, TCP_TIMER_TX_PACER);
+
+  s = session_get_if_valid (tc->c_s_index, tc->c_thread_index);
+  if (s && s->tx_fifo)
+    {
+      if (s->session_state < SESSION_STATE_TRANSPORT_CLOSED)
+	sesssion_reschedule_tx (&tc->connection);
+      else
+	svm_fifo_unset_event (s->tx_fifo);
+    }
+}
+
+void
 tcp_connection_tx_pacer_update (tcp_connection_t * tc)
 {
   if (!transport_connection_is_tx_paced (&tc->connection))
     return;
 
   f64 srtt = clib_min ((f64) tc->srtt * TCP_TICK, tc->mrtt_us);
-
-  transport_connection_tx_pacer_update (&tc->connection,
-					tcp_cc_get_pacing_rate (tc),
-					srtt * CLIB_US_TIME_FREQ);
+  u64 rate = tcp_cc_get_pacing_rate (tc);
+  u64 old_rate = tc->c_pacer.bytes_per_sec;
+  transport_connection_tx_pacer_update (&tc->connection, rate, srtt * CLIB_US_TIME_FREQ);
+  if (PREDICT_FALSE ((tc->c_flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT) && rate > old_rate))
+    tcp_resume_paced_tx (tc);
 }
 
 void
@@ -1480,6 +1556,7 @@ tcp_connection_tx_pacer_reset (tcp_connection_t * tc, u32 window,
 				       tcp_cc_get_pacing_rate (tc),
 				       start_bucket,
 				       srtt * CLIB_US_TIME_FREQ);
+  tcp_resume_paced_tx (tc);
 }
 
 void

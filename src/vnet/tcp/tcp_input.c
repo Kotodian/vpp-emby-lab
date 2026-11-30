@@ -540,6 +540,8 @@ tcp_handle_postponed_dequeues (tcp_worker_ctx_t * wrk)
 
       if (tc->snd_una == tc->snd_nxt)
 	{
+	  if (PREDICT_FALSE (tc->c_flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT))
+	    tcp_resume_paced_tx (tc);
 	  /* Preserve the time at which the local flight drained. */
 	  tc->delivered_time = tcp_time_now_us (tc->c_thread_index);
 	  /* Remember an empty FIFO before a later application write. */

@@ -341,6 +341,7 @@ __clib_export void tcp_connection_timers_reset (tcp_connection_t *tc);
 void tcp_init_snd_vars (tcp_connection_t * tc);
 __clib_export void tcp_connection_init_vars (tcp_connection_t *tc);
 void tcp_connection_tx_pacer_update (tcp_connection_t * tc);
+void tcp_resume_paced_tx (tcp_connection_t *tc);
 void tcp_connection_tx_pacer_reset (tcp_connection_t * tc, u32 window,
 				    u32 start_bucket);
 __clib_export void tcp_program_cleanup (tcp_worker_ctx_t *wrk, tcp_connection_t *tc);

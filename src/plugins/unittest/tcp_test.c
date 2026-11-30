@@ -10190,6 +10190,83 @@ cleanup:
 }
 
 static int
+tcp_test_tx_pacer (vlib_main_t *vm)
+{
+  tcp_e2e_params_t params = {
+    .name = "tx_pacer",
+    .client_addr = 0x0a0a0a01,
+    .server_addr = 0x0b0b0b01,
+    .client_vrf = 0,
+    .server_vrf = 2,
+    .server_port = 2297,
+    .secret = 2296,
+    .rx_fifo_size = 64 << 10,
+    .tx_fifo_size = 64 << 10,
+  };
+  tcp_e2e_ctx_t ctx;
+  tcp_connection_t *tc;
+  transport_connection_t *conn;
+  u32 start, mss;
+  u8 data[4096] = {};
+  int rv = 1;
+
+  if (!TCP_TEST_I (!tcp_e2e_setup (vm, &ctx, &params), "TX pacer connects a session"))
+    goto cleanup;
+  tc = ctx.client_tc;
+  conn = &tc->connection;
+  mss = tc->snd_mss;
+  if (!TCP_TEST_I (mss && 2 * mss <= sizeof (data), "TX pacer fixture has two segments"))
+    goto cleanup;
+
+  /* Leave one segment in flight and one queued for normal session TX. */
+  if (!TCP_TEST_I (svm_fifo_enqueue (ctx.client_s->tx_fifo, 2 * mss, data) == 2 * mss,
+		   "TX pacer queues a data burst"))
+    goto cleanup;
+  if (tc->bt)
+    tcp_bt_track_tx (tc, mss);
+  tc->snd_nxt += mss;
+  start = tc->snd_nxt;
+
+  transport_connection_tx_pacer_init (conn, 20000, 0, mss);
+  transport_connection_tx_pacer_update_bytes (conn, mss);
+  svm_fifo_set_event (ctx.client_s->tx_fifo);
+  if (!TCP_TEST_I (!session_program_tx_io_evt (ctx.client_s->handle, SESSION_IO_EVT_TX),
+		   "TX pacer programs a regular session event"))
+    goto cleanup;
+
+  for (u32 i = 0; i < 25 && !tcp_timer_is_active (tc, TCP_TIMER_TX_PACER); i++)
+    tcp_e2e_pump (vm, 1e-3);
+  if (!TCP_TEST_I (tcp_timer_is_active (tc, TCP_TIMER_TX_PACER) && tc->snd_nxt == start &&
+		     (conn->flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT),
+		   "TX pacer defers the queued burst while in debt"))
+    goto cleanup;
+
+  tcp_connection_timers_reset (tc);
+  if (!TCP_TEST_I (!tcp_timer_is_active (tc, TCP_TIMER_TX_PACER) &&
+		     !(conn->flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT) &&
+		     !ctx.client_s->tx_fifo->signals->has_event,
+		   "TCP timer reset releases deferred TX ownership"))
+    goto cleanup;
+
+  transport_connection_tx_pacer_init (conn, 20000, 0, mss);
+  transport_connection_tx_pacer_update_bytes (conn, mss);
+  svm_fifo_set_event (ctx.client_s->tx_fifo);
+  if (!TCP_TEST_I (!session_program_tx_io_evt (ctx.client_s->handle, SESSION_IO_EVT_TX),
+		   "A new TX event can acquire the FIFO after cancellation"))
+    goto cleanup;
+  for (u32 i = 0; i < 500 && tc->snd_nxt == start; i++)
+    tcp_e2e_pump (vm, 1e-3);
+  if (!TCP_TEST_I (tc->snd_nxt == start + mss && !tcp_timer_is_active (tc, TCP_TIMER_TX_PACER) &&
+		     !(conn->flags & TRANSPORT_CONNECTION_F_TX_PACER_WAIT),
+		   "TX pacer wakes the session and sends the remaining segment"))
+    goto cleanup;
+  rv = 0;
+
+cleanup:
+  return !tcp_e2e_teardown (vm, &ctx) || rv;
+}
+
+static int
 tcp_test_rack_rto_restart (vlib_main_t *vm)
 {
   tcp_e2e_params_t params = {
@@ -12425,6 +12502,8 @@ tcp_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd_arg)
 	}
       else if (unformat (input, "tso"))
 	res = tcp_test_tso (vm);
+      else if (unformat (input, "tx-pacer"))
+	res = tcp_test_tx_pacer (vm);
       else if (unformat (input, "bt"))
 	{
 	  res = tcp_test_bt (vm, input);
@@ -12468,6 +12547,8 @@ tcp_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd_arg)
 	  if ((res = tcp_test_bbr (vm, input)))
 	    goto done;
 	  if ((res = tcp_test_tso (vm)))
+	    goto done;
+	  if ((res = tcp_test_tx_pacer (vm)))
 	    goto done;
 	  if ((res = tcp_test_bt (vm, input)))
 	    goto done;

@@ -32,6 +32,8 @@ typedef enum transport_snd_flags_
 {
   TRANSPORT_SND_F_DESCHED = 1 << 0,
   TRANSPORT_SND_F_POSTPONE = 1 << 1,
+  /** A transport timer owns the next TX event and the FIFO event stays set. */
+  TRANSPORT_SND_F_DEFERRED = 1 << 2,
   TRANSPORT_SND_N_FLAGS
 } __clib_packed transport_snd_flags_t;
 
@@ -54,6 +56,7 @@ typedef struct transport_send_params_
     };
   };
   transport_snd_flags_t flags;
+  u8 is_tx_event; /**< May transfer the running TX event to a transport timer. */
 } transport_send_params_t;
 
 /*
@@ -205,6 +208,14 @@ static inline u32
 transport_connection_snd_params (transport_connection_t * tc,
 				 transport_send_params_t * sp)
 {
+  sp->is_tx_event = 0;
+  return tp_vfts[tc->proto].send_params (tc, sp);
+}
+
+static inline u32
+transport_connection_tx_snd_params (transport_connection_t *tc, transport_send_params_t *sp)
+{
+  sp->is_tx_event = 1;
   return tp_vfts[tc->proto].send_params (tc, sp);
 }
 

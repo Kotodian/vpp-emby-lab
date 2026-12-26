@@ -26,7 +26,7 @@ format_mihomo_group (u8 *s, va_list *args)
 VLIB_NODE_FN (mihomo_group_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return mihomo_forward (vm, node, frame, false);
+  return mihomo_flow_forward (vm, node, frame);
 }
 
 VLIB_REGISTER_NODE (mihomo_group_node) = {
@@ -34,6 +34,8 @@ VLIB_REGISTER_NODE (mihomo_group_node) = {
   .format_trace = format_mihomo_trace,
   .vector_size = sizeof (u32),
   .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_next_nodes = 1,
+  .next_nodes = { [0] = "ip4-drop" },
 };
 
 void

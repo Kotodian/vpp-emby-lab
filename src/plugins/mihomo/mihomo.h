@@ -14,6 +14,7 @@ typedef struct
   u8 *name;
   vl_api_mihomo_action_t action;
   u32 memberships;
+  u32 flow_refs;
   dpo_id_t dpo;
 } mihomo_outbound_t;
 
@@ -36,6 +37,7 @@ typedef struct
 typedef struct
 {
   mihomo_rule_key_t key;
+  u32 generation;
   u32 locks;
   dpo_id_t next;
 } mihomo_rule_t;
@@ -47,6 +49,7 @@ typedef struct
   mihomo_outbound_t *outbounds;
   uword *outbound_by_name;
   mihomo_rule_t *rules;
+  u32 rule_generation;
   uword *rule_by_key;
   fib_source_t source;
   dpo_type_t group_type;
@@ -62,5 +65,6 @@ int mihomo_group_select (const u8 *name, const u8 *outbound);
 int mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name);
 void mihomo_group_dpo_init (void);
 void mihomo_rule_dpo_init (void);
+uword mihomo_flow_forward (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame);
 
 #endif

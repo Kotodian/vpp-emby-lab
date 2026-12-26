@@ -10,6 +10,7 @@ add_vpp_plugin(mihomo
   policy/fib.c
   dpo/group.c
   dpo/rule.c
+  flow/binding.c
 
   API_FILES
   mihomo.api

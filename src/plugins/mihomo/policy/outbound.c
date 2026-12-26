@@ -15,7 +15,7 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, vl_api_mihomo_action_t act
     {
       if (!ob)
 	return 0;
-      if (ob->memberships)
+      if (ob->memberships || ob->flow_refs)
 	return VNET_API_ERROR_RSRC_IN_USE;
       hash_unset_mem (mm->outbound_by_name, ob->name);
       dpo_reset (&ob->dpo);
@@ -28,7 +28,7 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, vl_api_mihomo_action_t act
     return VNET_API_ERROR_UNSUPPORTED;
   if (ob && ob->action == action)
     return 0;
-  if (ob && ob->memberships)
+  if (ob && (ob->memberships || ob->flow_refs))
     return VNET_API_ERROR_RSRC_IN_USE;
 
   if (!ob)
@@ -40,12 +40,16 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, vl_api_mihomo_action_t act
       hash_set_mem (mm->outbound_by_name, ob->name, ob - mm->outbounds);
     }
 
+  /* Stack once from the group node so a pinned outbound stays usable after deselection. */
+  dpo_id_t parent = DPO_INVALID;
   ob->action = action;
   if (action == MIHOMO_ACTION_DIRECT)
     lookup_dpo_add_or_lock_w_fib_index (fib_table_find (FIB_PROTOCOL_IP4, 0), DPO_PROTO_IP4,
 					LOOKUP_UNICAST, LOOKUP_INPUT_DST_ADDR,
-					LOOKUP_TABLE_FROM_CONFIG, &ob->dpo);
+					LOOKUP_TABLE_FROM_CONFIG, &parent);
   else
-    dpo_copy (&ob->dpo, drop_dpo_get (DPO_PROTO_IP4));
+    dpo_copy (&parent, drop_dpo_get (DPO_PROTO_IP4));
+  dpo_stack (mm->group_type, DPO_PROTO_IP4, &ob->dpo, &parent);
+  dpo_reset (&parent);
   return 0;
 }

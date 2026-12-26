@@ -6,6 +6,7 @@ features:
   - List group names and instance-local IDs
   - Select a named DIRECT or REJECT outbound from explicit group members
   - Replace IPv4 policy prefixes in nonzero FIB tables and forward DIRECT via table 0
+  - Pin both directions of IPv4 TCP and UDP flows to an outbound until idle expiry
 description: IPv4 prefix policies and named groups for Mihomo
 state: experimental
 properties: [API, CLI]

@@ -31,7 +31,24 @@ format_mihomo_rule (u8 *s, va_list *args)
 VLIB_NODE_FN (mihomo_rule_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return mihomo_forward (vm, node, frame, true);
+  u32 *from = vlib_frame_vector_args (frame);
+  u16 nexts[VLIB_FRAME_SIZE];
+  vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
+  vlib_get_buffers (vm, from, buffers, frame->n_vectors);
+  for (u32 i = 0; i < frame->n_vectors; i++)
+    {
+      vlib_buffer_t *b = buffers[i];
+      u32 id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+      mihomo_rule_t *rule = &mihomo_main.rules[id];
+      /* A handoff can span a control-plane update and pool index reuse. */
+      vnet_buffer2 (b)->unused[0] = id;
+      vnet_buffer2 (b)->unused[1] = rule->generation;
+      mihomo_trace (vm, node, b, id, rule->next.dpoi_index);
+      vnet_buffer (b)->ip.adj_index[VLIB_TX] = rule->next.dpoi_index;
+      nexts[i] = rule->next.dpoi_next_node;
+    }
+  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
+  return frame->n_vectors;
 }
 
 VLIB_REGISTER_NODE (mihomo_rule_node) = {

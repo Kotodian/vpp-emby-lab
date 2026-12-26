@@ -80,7 +80,7 @@ mihomo_group_select (const u8 *name, const u8 *outbound)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
 
   mihomo_outbound_t *ob = pool_elt_at_index (mm->outbounds, *oid);
-  dpo_stack (mm->group_type, DPO_PROTO_IP4, &group->next, &ob->dpo);
+  dpo_copy (&group->next, &ob->dpo);
   group->selected = *oid;
   return 0;
 }

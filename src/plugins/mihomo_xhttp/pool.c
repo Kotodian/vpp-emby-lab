@@ -4,6 +4,8 @@
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 #include <openssl/rand.h>
+#include <vppinfra/interrupt.h>
+#include <vppinfra/random.h>
 
 xh_worker_t *xh_workers;
 static u32 app_index;
@@ -15,13 +17,17 @@ typedef struct
 {
   xh_open_t request;
   u32 token;
+  u64 command;
   f64 deadline;
   /* Written and consumed exclusively by transport_cl_thread. */
   session_handle_t half_open;
 } xh_dial_t;
 
 static xh_dial_t *dials;
-/* Each worker publishes only its own slots. The connect RPC and the
+static void *dial_pending;
+static vlib_node_registration_t xh_connect_node;
+
+/* Each worker publishes only its own slots. The connect node and the
  * completion worker claim one by token. Zero is free, ~0 is claimed. */
 static xh_dial_t *
 claim (u32 token)
@@ -210,9 +216,8 @@ fail:
 }
 
 static void
-dial (void *arg)
+dial (u32 token)
 {
-  u32 token = pointer_to_uword (arg);
   xh_dial_t *d = claim (token);
   if (!d)
     return;
@@ -243,9 +248,8 @@ dial (void *arg)
 }
 
 static void
-cancel_dial (void *arg)
+cancel_dial (u32 token)
 {
-  u32 token = pointer_to_uword (arg);
   xh_dial_t *d = &dials[token % vec_len (dials)];
   /* Completion may already have retired the HTTP half-open. The handle
    * alone cannot distinguish a new user of the same Session pool slot. */
@@ -258,6 +262,43 @@ cancel_dial (void *arg)
     }
   clib_atomic_store_rel_n (&d->token, 0);
 }
+
+/* A timeout can supersede an unprocessed connect. Publish both the
+ * generation and operation together, then wake the sole consumer. */
+static void
+schedule_dial (u32 token, bool cancel)
+{
+  u32 id = token % vec_len (dials);
+  clib_atomic_store_rel_n (&dials[id].command, ((u64) token << 1) | cancel);
+  clib_interrupt_set_atomic (dial_pending, id);
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (transport_cl_thread ()),
+				   xh_connect_node.index);
+}
+
+VLIB_NODE_FN (xh_connect_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  int id = -1;
+  u32 processed = 0;
+  while (processed < 16 && (id = clib_interrupt_get_next_and_clear (dial_pending, id)) != -1)
+    {
+      u64 command = clib_atomic_swap_acq_n (&dials[id].command, 0);
+      if (command & 1)
+	cancel_dial (command >> 1);
+      else if (command)
+	dial (command >> 1);
+      processed++;
+    }
+  if (processed == 16)
+    vlib_node_set_interrupt_pending (vm, node->node_index);
+  return processed;
+}
+
+VLIB_REGISTER_NODE (xh_connect_node, static) = {
+  .name = "mihomo-xhttp-connect",
+  .type = VLIB_NODE_TYPE_SCHED,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
 
 bool
 xh_scan (f64 now)
@@ -281,8 +322,7 @@ xh_scan (f64 now)
 	  continue;
 	}
       xh_open_t r = d->request;
-      session_send_rpc_evt_to_thread_force (transport_cl_thread (), cancel_dial,
-					    uword_to_pointer (token, void *));
+      schedule_dial (token, true);
       w->stats.timed_out++;
       r.notify (r.cookie, ~0ULL, XHTTP_TIMEOUT);
       pending = true;
@@ -335,8 +375,7 @@ xh_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t no
 	u32 token = w->dial_generation * vec_len (dials) + i;
 	clib_atomic_store_rel_n (&d->token, token);
 	xh_wake ();
-	session_send_rpc_evt_to_thread_force (transport_cl_thread (), dial,
-					      uword_to_pointer (token, void *));
+	schedule_dial (token, false);
 	return 0;
       }
   w->stats.allocation_failures++;
@@ -394,6 +433,7 @@ attach (void)
     return rv;
   app_index = a.app_index;
   vec_validate (dials, vlib_get_n_threads () * XH_FLOWS - 1);
+  clib_interrupt_init (&dial_pending, vec_len (dials));
   xh_dial_t *d;
   vec_foreach (d, dials)
     d->half_open = SESSION_INVALID_HANDLE;
@@ -401,6 +441,7 @@ attach (void)
   xh_worker_t *w;
   vec_foreach (w, xh_workers)
     {
+      w->padding_seed = random_default_seed () ^ (w - xh_workers);
       w->stats.max_parents = XH_PARENTS;
       w->stats.max_streams = 2 * XH_FLOWS;
       for (u32 i = 0; i < XH_PARENTS; i++)

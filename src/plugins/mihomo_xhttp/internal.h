@@ -59,7 +59,7 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   xh_parent_t parents[XH_PARENTS];
   xh_flow_t flows[XH_FLOWS];
-  u32 generation, dial_generation;
+  u32 generation, dial_generation, padding_seed;
   tw_timer_wheel_2t_1w_2048sl_t wheel;
   bool running;
   mihomo_xhttp_stats_t stats;
@@ -83,6 +83,19 @@ xh_lookup (u64 handle)
 {
   xh_flow_t *f = &xh_worker ()->flows[handle % XH_FLOWS];
   return f->notify && !f->cancelled && f->handle == handle ? f : 0;
+}
+
+/* Both child FIFOs live on the current worker. Queue directly on its
+ * Session event list just as session_wrk_handle_mq would after dequeue. */
+static inline void
+xh_io_event (session_t *s, session_evt_type_t type)
+{
+  ASSERT (s->thread_index == vlib_get_thread_index ());
+  session_worker_t *wrk = session_main_get_worker (s->thread_index);
+  session_evt_elt_t *elt = session_evt_alloc_new (wrk);
+  elt->evt = (session_event_t){ .event_type = type, .session_index = s->session_index };
+  if (PREDICT_FALSE (wrk->state == SESSION_WRK_INTERRUPT))
+    vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
 }
 
 void xh_arm (xh_flow_t *f, u32 ms);

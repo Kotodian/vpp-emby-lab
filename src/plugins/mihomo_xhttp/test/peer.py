@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Offline PG peer. Build vpp, dpdk_plugin, http_plugin, tlsopenssl_plugin,
+mihomo_xhttp_plugin and mihomo_xhttp_unittest_plugin. Run with Scapy,
+libnghttp2 and PYTHONPATH=src/vpp-api/python:<scapy-dir>:
+python3 src/plugins/mihomo_xhttp/test/peer.py build-root/build-m151
+"""
+
+import argparse
+import ctypes as ct
+import os
+from pathlib import Path
+import re
+import ssl
+from struct import pack, unpack_from, iter_unpack
+import subprocess
+import tempfile
+import time
+
+from scapy.all import IP, TCP, Ether, wrpcap
+from vpp_papi import VPPApiClient
+
+
+class Header(ct.Structure):
+    _fields_ = [
+        ("name", ct.c_void_p),
+        ("value", ct.c_void_p),
+        ("namelen", ct.c_size_t),
+        ("valuelen", ct.c_size_t),
+        ("flags", ct.c_uint8),
+    ]
+
+
+class Decoder:
+    """Use the system HPACK decoder without network dependencies."""
+
+    lib = ct.CDLL("libnghttp2.so.14")
+
+    def __init__(self):
+        self.ctx = ct.c_void_p()
+        assert self.lib.nghttp2_hd_inflate_new(ct.byref(self.ctx)) == 0
+
+    def __del__(self):
+        self.lib.nghttp2_hd_inflate_del(self.ctx)
+
+    def decode(self, block):
+        fields = {}
+        while True:
+            header, flags = Header(), ct.c_int()
+            n = self.lib.nghttp2_hd_inflate_hd2(
+                self.ctx, ct.byref(header), ct.byref(flags), block, len(block), 1
+            )
+            assert n >= 0, n
+            block = block[n:]
+            if flags.value & 2:
+                name = ct.string_at(header.name, header.namelen)
+                fields[name] = ct.string_at(header.value, header.valuelen)
+            if flags.value & 1:
+                break
+            assert n or flags.value & 2
+        assert not block
+        self.lib.nghttp2_hd_inflate_end_headers(self.ctx)
+        return fields
+
+
+def frame(kind, flags=0, stream=0, payload=b""):
+    return len(payload).to_bytes(3, "big") + pack("!BBI", kind, flags, stream) + payload
+
+
+def pattern(n):
+    return (bytes(range(251)) * (1 + n // 251))[:n]
+
+
+class Peer:
+    def __init__(self, root, mode, cli, worker):
+        self.root = root
+        self.mode = mode
+        self.cli = cli
+        self.worker = worker
+        self.capture = root / "tx.pcap"
+        self.offset = 24
+        self.seq = 100
+        self.ack = None
+        self.buf = b""
+        self.preface = False
+        self.decoder = Decoder()
+        self.gets = {}
+        self.posts = {}
+        self.uploads = {}
+        self.sequences = {}
+        self.limit = 65535
+        self.window = 65535
+        self.chunks = 0
+        self.updates = 0
+        self.alert = False
+        self.sni = []
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(root / "cert.pem", root / "key.pem")
+        ctx.set_servername_callback(lambda obj, name, context: self.sni.append(name))
+        if mode != "alpn":
+            ctx.set_alpn_protocols(["h2"])
+        self.rx, self.tx = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = ctx.wrap_bio(self.rx, self.tx, server_side=True)
+        self.handshake = False
+
+    def segment(self, flags, data=b""):
+        pkt = IP(src="192.0.2.2", dst="192.0.2.1") / TCP(
+            sport=443, dport=self.port, seq=self.seq, ack=self.ack,
+            flags=flags, window=65535
+        ) / data
+        self.seq += len(data) + int("S" in flags) + int("F" in flags)
+        return pkt
+
+    def send(self, packets):
+        path = self.root / "rx.pcap"
+        wrpcap(str(path), packets)
+        self.cli(
+            f"packet-generator new {{ name reply limit {len(packets)} worker {self.worker} "
+            f"node ip4-input interface pg0 pcap {path} }}"
+        )
+        self.cli("packet-generator enable-stream reply")
+        time.sleep(0.005)
+        self.cli("packet-generator delete reply")
+
+    def pump(self):
+        data = self.capture.read_bytes() if self.capture.exists() else b""
+        ack = False
+        fin = False
+        while self.offset + 16 <= len(data):
+            size = unpack_from("<I", data, self.offset + 8)[0]
+            end = self.offset + 16 + size
+            if end > len(data):
+                break
+            packet = Ether(data[self.offset + 16:end])
+            self.offset = end
+            if TCP not in packet:
+                continue
+            t = packet[TCP]
+            if t.flags.S:
+                assert self.ack is None, "unexpected second connection"
+                self.ack = (t.seq + 1) & 0xFFFFFFFF
+                self.port = t.sport
+                self.send([self.segment("SA")])
+                continue
+            payload = bytes(t.payload)[:packet[IP].len - 4 * (packet[IP].ihl + t.dataofs)]
+            if payload or t.flags.F:
+                ack = True
+                if t.seq != self.ack:
+                    continue
+                self.ack = (self.ack + len(payload) + int(t.flags.F)) & 0xFFFFFFFF
+                fin |= bool(t.flags.F)
+                if payload and not self.alert and self.mode != "stall":
+                    self.rx.write(payload)
+                    self.process()
+        packets = []
+        while self.tx.pending:
+            packets.append(self.segment("PA", self.tx.read(1200)))
+        if fin:
+            packets.append(self.segment("FA"))
+        elif ack and not packets:
+            packets.append(self.segment("A"))
+        if packets:
+            self.send(packets)
+
+    def process(self):
+        try:
+            if not self.handshake:
+                self.tls.do_handshake()
+                self.handshake = True
+                if self.mode != "alpn":
+                    assert self.tls.selected_alpn_protocol() == "h2"
+                    slots = 2 if self.mode == "quota" else 5
+                    self.tls.write(frame(4, payload=pack("!HIHI", 3, slots, 4, 8192)))
+            while True:
+                chunk = self.tls.read()
+                if not chunk:
+                    break
+                self.buf += chunk
+                if not self.preface:
+                    if len(self.buf) < 24:
+                        continue
+                    assert self.buf[:24] == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                    self.preface = True
+                    self.buf = self.buf[24:]
+                while len(self.buf) >= 9:
+                    size = int.from_bytes(self.buf[:3], "big")
+                    if len(self.buf) < 9 + size:
+                        break
+                    kind, flags, stream = unpack_from("!BBI", self.buf, 3)
+                    body = self.buf[9:9 + size]
+                    self.buf = self.buf[9 + size:]
+                    self.on_frame(kind, flags, stream, body)
+        except ssl.SSLWantReadError:
+            pass
+        except ssl.SSLError as e:
+            assert self.mode in ("name", "chain"), e
+            self.alert = True
+
+    def on_frame(self, kind, flags, stream, data):
+        if kind == 4 and not flags:
+            for code, value in iter_unpack("!HI", data):
+                if code == 4:
+                    self.limit = value
+            self.tls.write(frame(4, 1))
+        elif kind == 8:
+            credit = int.from_bytes(data, "big")
+            if not stream:
+                self.window += credit
+            elif stream in self.gets:
+                self.gets[stream][1] += credit
+                self.updates += 1
+        elif kind == 1:
+            assert flags & 4
+            h = self.decoder.decode(data)
+            assert h[b":authority"] == b"test.example"
+            assert h[b":scheme"] == b"https"
+            path, _, query = h[b":path"].partition(b"?")
+            assert query == (b"ed=2048" if self.mode == "post-status" else b"")
+            assert re.fullmatch(
+                rb"/lab/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(/\d+)?",
+                path,
+            ), h
+            prefix = b"https://test.example/lab/?x_padding="
+            assert h[b"referer"].startswith(prefix)
+            assert re.fullmatch(b"X{100,1000}", h[b"referer"][len(prefix):])
+            if h[b":method"] == b"GET":
+                assert flags & 1 and path not in self.uploads
+                self.gets[stream] = [path, self.limit, 0]
+                self.uploads[path] = b""
+                self.sequences[path] = 0
+                if self.mode == "status":
+                    self.tls.write(frame(1, 5, stream, b"\x8d"))
+                elif self.mode == "reset":
+                    self.tls.write(frame(3, 0, stream, pack("!I", 8)))
+                elif self.mode != "timeout":
+                    self.tls.write(frame(1, 4, stream, b"\x88"))
+            else:
+                assert h[b":method"] == b"POST"
+                base, seq = path.rsplit(b"/", 1)
+                assert int(seq) == self.sequences[base]
+                self.sequences[base] += 1
+                n = int(h[b"content-length"])
+                assert 0 < n <= 32768
+                self.posts[stream] = [base, n]
+        elif kind == 0:
+            base, left = self.posts[stream]
+            assert len(data) <= left
+            self.posts[stream][1] -= len(data)
+            self.uploads[base] += data
+            self.chunks += 1
+            if data:
+                credit = pack("!I", len(data))
+                self.tls.write(frame(8, payload=credit) + frame(8, 0, stream, credit))
+            if flags & 1:
+                assert left == len(data)
+                del self.posts[stream]
+                status = b"\x8d" if self.mode == "post-status" else b"\x88"
+                if self.mode == "ok" and self.sequences[base] == 2:
+                    self.tls.write(frame(1, 4, stream, status) + frame(0, 1, stream, b"ok"))
+                else:
+                    self.tls.write(frame(1, 5, stream, status))
+        elif kind == 7:
+            assert int.from_bytes(data[4:8], "big") == 0, data
+
+    def until(self, check, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.pump()
+            if check():
+                return
+            time.sleep(0.002)
+        raise AssertionError((self.mode, self.cli("test mihomo xhttp show"),
+                              self.cli("show session verbose"), self.cli("show errors")))
+
+    def download(self, stream, total):
+        state = self.gets[stream]
+        data = pattern(total)
+        while state[2] < total:
+            n = min(8192, total - state[2], self.window, state[1])
+            if not n:
+                return False
+            pos = state[2]
+            state[1] -= n
+            self.window -= n
+            state[2] += n
+            self.tls.write(frame(0, int(state[2] == total), stream, data[pos:pos+n]))
+            if self.tx.pending >= 16000:
+                return False
+        return True
+
+
+def exercise(api, root, mode, worker):
+    def cli(command):
+        result = api.cli_inband(cmd=command)
+        assert result.retval == 0, (command, result)
+        return result.reply
+
+    cli("session enable")
+    cli("create packet-generator interface pg0")
+    cli("set int ip address pg0 192.0.2.1/24")
+    cli("set int state pg0 up")
+    cli("set ip neighbor pg0 192.0.2.2 02:00:00:00:02:02 static")
+    peer = Peer(root, mode, cli, worker)
+    cli(f"packet-generator capture pg0 pcap {peer.capture}")
+    host = "other.example" if mode == "name" else "test.example"
+    size = 100003 if mode == "ok" else 0
+    command = f"test mihomo xhttp open 192.0.2.2 443 {host} /lab {size}"
+    owner = 2 if worker else 0
+
+    def show():
+        return cli(f"test mihomo xhttp show {owner}")
+
+    assert not re.search(r"^\[", cli("show session verbose"), re.M)
+    started = time.monotonic()
+    cli(command + (" pause" if mode == "ok" else ""))
+    if mode == "ok":
+        peer.until(lambda: len(peer.gets) == 1)
+        cli(command + f" on {owner}")
+        peer.until(lambda: len(peer.gets) == 2 and not peer.posts and
+                   all(len(v) == size for v in peer.uploads.values()), 10)
+        assert all(v == pattern(size) for v in peer.uploads.values())
+        assert list(peer.sequences.values()) == [4, 4]
+        first, second = peer.gets
+        peer.until(lambda: peer.download(first, 160000) or not peer.gets[first][1])
+        peer.until(lambda: peer.download(second, 1234))
+        peer.until(lambda: "received 1234 errors 0" in show())
+        assert "received 0 errors 0" in show()
+        cli("test mihomo xhttp resume 0")
+        peer.until(lambda: peer.download(first, 160000))
+        peer.until(lambda: show().count("event 3") == 2)
+        report = show()
+        assert "received 160000 errors 0" in report, report
+        assert report.count(f"owner {owner} ") == 2, report
+        assert "parents 1 streams 0 peak 4" in report and "reused 1" in report, report
+        assert peer.updates and peer.chunks >= 26
+        assert re.search(r"blocked [1-9]", report), report
+        print(report, "data frames", peer.chunks, "window updates", peer.updates)
+        peer.until(lambda: "parents 0 streams 0" in show(), 18)
+    else:
+        event = 5 if mode in ("timeout", "stall") else 4
+        peer.until(lambda: f"event {event} " in show(), 18 if event == 5 else 5)
+        if event == 5:
+            assert 14.9 <= time.monotonic() - started < 18
+        if mode in ("alpn", "chain", "name"):
+            assert not peer.preface and not peer.buf
+        if mode == "alpn":
+            peer.until(lambda: peer.handshake)
+            assert peer.tls.selected_alpn_protocol() is None
+        if mode == "quota":
+            assert peer.preface and not peer.gets
+        if mode in ("timeout", "status", "reset"):
+            assert len(peer.gets) == 1
+    assert peer.sni == ([] if mode == "stall" else [host]), peer.sni
+    if mode == "ok":
+        # HTTP flushes postponed half-open cleanups on the next dial.
+        # Reconnect in this instance and require bounded deferred state.
+        drain(peer, cli, show)
+        cli("packet-generator capture pg0 disable")
+        peer = Peer(root, "post-status", cli, worker)
+        peer.capture = root / "again.pcap"
+        cli(f"packet-generator capture pg0 pcap {peer.capture}")
+        cli("test mihomo xhttp open 192.0.2.2 443 test.example lab?ed=2048 17")
+        peer.until(lambda: "id 2 owner " in show() and "event 4 " in show())
+        assert list(peer.uploads.values()) == [pattern(17)]
+    drain(peer, cli, show)
+
+
+def drain(peer, cli, show):
+    for _ in range(190):
+        peer.pump()
+        time.sleep(.01)
+    sessions = cli("show session verbose")
+    segments = cli("show segment-manager segments")
+    counts = re.findall(r"active fifos: (\d+)", segments)
+    assert counts and all(int(n) == 0 for n in counts), segments
+    print(peer.mode, show(), sessions, "active fifos", counts)
+    assert "parents 0 streams 0" in show()
+    if peer.mode in ("alpn", "name", "chain"):
+        assert not peer.preface and not peer.buf and "sent 0 received 0" in show()
+    rows = [line for line in sessions.splitlines() if line.startswith("[")]
+    assert len(rows) <= 1 and all("[H] half-open" in line and "CLOSED" in line for line in rows), rows
+
+
+def run(build, mode, worker):
+    plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_xhttp_plugin.so")).parent
+    with tempfile.TemporaryDirectory(dir=build, prefix="xh-") as tmp:
+        root = Path(tmp)
+        for stem in ("cert", "other"):
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(root / ("key.pem" if stem == "cert" else "other.key")),
+                "-out", str(root / f"{stem}.pem"), "-days", "1", "-subj", f"/CN={stem}",
+                "-addext", "subjectAltName=DNS:test.example",
+            ], check=True, stderr=subprocess.DEVNULL)
+        ca = root / ("other.pem" if mode == "chain" else "cert.pem")
+        sock = root / "api.sock"
+        config = f"""
+unix {{ nodaemon runtime-dir {root} }}
+api-segment {{ prefix {root.name} }}
+socksvr {{ socket-name {sock} }}
+statseg {{ socket-name {root}/stats.sock }}
+buffers {{ page-size 4K }}
+plugins {{ path {plugins} plugin default {{ disable }}
+          plugin dpdk_plugin.so {{ enable }} plugin http_plugin.so {{ enable }}
+          plugin tlsopenssl_plugin.so {{ enable }} plugin mihomo_xhttp_plugin.so {{ enable }}
+          plugin mihomo_xhttp_unittest_plugin.so {{ enable }} }}
+dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {root.name} }}
+tls {{ ca-cert-path {ca} }}
+tcp {{ timewait-time 1 }}
+"""
+        if worker:
+            main, first, second = sorted(os.sched_getaffinity(0))[:3]
+            config += f"cpu {{ main-core {main} corelist-workers {first},{second} }}"
+        with subprocess.Popen([build / "bin/vpp", *config.split()], cwd=root) as proc:
+            try:
+                deadline = time.monotonic() + 10
+                while not sock.exists():
+                    assert proc.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.05)
+                files = (build / "CMakeFiles").rglob("*.api.json")
+                client = VPPApiClient(apifiles=[str(f) for f in files], server_address=str(sock))
+                client.connect("xhttp-test")
+                try:
+                    exercise(client.api, root, mode, worker)
+                finally:
+                    client.disconnect()
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("build", type=Path)
+    modes = ["ok", "name", "chain", "alpn", "quota", "status", "reset", "timeout", "stall"]
+    parser.add_argument("--case", choices=modes)
+    parser.add_argument("--workers", type=int, choices=[0, 2], default=0)
+    args = parser.parse_args()
+    for case in [args.case] if args.case else modes:
+        run(args.build.resolve(), case, int(args.workers > 0))

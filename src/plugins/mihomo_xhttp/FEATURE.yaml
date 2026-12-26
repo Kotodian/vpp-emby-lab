@@ -1,0 +1,9 @@
+---
+name: Mihomo XHTTP packet-up transport
+maintainer: QianKaiLin <417350372@qq.com>
+features:
+  - Multiplex packet-up byte streams over authenticated HTTP/2 connections
+  - Bound per-worker connections, stream reservations and upload buffering
+description: Internal transport for Mihomo protocol plugins
+state: experimental
+properties: [MULTITHREAD]

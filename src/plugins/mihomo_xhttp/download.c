@@ -96,6 +96,7 @@ xh_read (u64 handle, u8 *dst, u32 size)
       f->get.remaining -= rv;
       f->get.eof = f->get.remaining == 0;
     }
+  xh_publish_activity (f);
   if (f->get.eof)
     xh_arm (f, 1);
   return rv;
@@ -110,7 +111,7 @@ closed (session_t *s, bool reset)
     {
       xh_parent_t *p = &xh_worker ()->parents[s->opaque & ~XH_PARENT_BIT];
       if (p->session == s->handle)
-	p->closing = true;
+	xh_parent_closed (p);
       return;
     }
   xh_flow_t *f = flow_for (s);
@@ -151,7 +152,7 @@ xh_cleanup (session_t *s, session_cleanup_ntf_t ntf)
       xh_parent_t *p = &xh_worker ()->parents[s->opaque & ~XH_PARENT_BIT];
       if (p->session == s->handle)
 	{
-	  p->closing = true;
+	  xh_parent_closed (p);
 	  p->session = SESSION_INVALID_HANDLE;
 	}
       return;

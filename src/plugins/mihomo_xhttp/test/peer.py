@@ -254,6 +254,8 @@ class Peer:
             if flags & 1:
                 assert left == len(data)
                 del self.posts[stream]
+                if self.mode == "post-timeout":
+                    return
                 status = b"\x8d" if self.mode == "post-status" else b"\x88"
                 if self.mode == "ok" and self.sequences[base] == 2:
                     self.tls.write(frame(1, 4, stream, status) + frame(0, 1, stream, b"ok"))
@@ -300,10 +302,37 @@ def exercise(api, root, mode, worker):
     cli("set int ip address pg0 192.0.2.1/24")
     cli("set int state pg0 up")
     cli("set ip neighbor pg0 192.0.2.2 02:00:00:00:02:02 static")
+    if mode == "burst":
+        # Submit more than one connect-node batch without answering SYNs.
+        commands = root / "burst.cli"
+        commands.write_text("test mihomo xhttp open 192.0.2.2 443 test.example /lab 0\n" * 32)
+        cli(f"exec {commands}")
+        time.sleep(1)
+        runtime = cli("show runtime")
+        print("\n".join(line for line in runtime.splitlines() if "mihomo-xhttp" in line))
+        assert "mihomo-xhttp-manager" in runtime and "mihomo-xhttp-connect" in runtime
+        assert "mihomo-xhttp-timer" not in runtime
+        deadline = time.monotonic() + 17
+        while True:
+            report = cli("test mihomo xhttp show")
+            if report.count("event 5 ") == 32:
+                break
+            assert time.monotonic() < deadline, report
+            time.sleep(.1)
+        time.sleep(.5)
+        sessions = cli("show session verbose")
+        assert not re.search(r"^\[", sessions, re.M), sessions
+        cli("clear runtime")
+        time.sleep(.35)
+        runtime = cli("show runtime")
+        assert "mihomo-xhttp" not in runtime, runtime
+        print("burst 32 timeouts, idle nodes stopped", sessions)
+        return
+
     peer = Peer(root, mode, cli, worker)
     cli(f"packet-generator capture pg0 pcap {peer.capture}")
     host = "other.example" if mode == "name" else "test.example"
-    size = 100003 if mode == "ok" else 0
+    size = {"ok": 100003, "post-timeout": 17}.get(mode, 0)
     command = f"test mihomo xhttp open 192.0.2.2 443 {host} /lab {size}"
     owner = 2 if worker else 0
 
@@ -337,10 +366,13 @@ def exercise(api, root, mode, worker):
         print(report, "data frames", peer.chunks, "window updates", peer.updates)
         peer.until(lambda: "parents 0 streams 0" in show(), 18)
     else:
-        event = 5 if mode in ("timeout", "stall") else 4
-        peer.until(lambda: f"event {event} " in show(), 18 if event == 5 else 5)
-        if event == 5:
-            assert 14.9 <= time.monotonic() - started < 18
+        timeout = {"timeout": 15, "stall": 15, "post-timeout": 15, "idle": 60}.get(mode)
+        event = 5 if timeout else 4
+        peer.until(lambda: f"event {event} " in show(), timeout + 3 if timeout else 5)
+        if timeout:
+            assert timeout - .1 <= time.monotonic() - started < timeout + 3
+        if mode == "post-timeout":
+            assert list(peer.uploads.values()) == [pattern(17)]
         if mode in ("alpn", "chain", "name"):
             assert not peer.preface and not peer.buf
         if mode == "alpn":
@@ -348,7 +380,7 @@ def exercise(api, root, mode, worker):
             assert peer.tls.selected_alpn_protocol() is None
         if mode == "quota":
             assert peer.preface and not peer.gets
-        if mode in ("timeout", "status", "reset"):
+        if mode in ("timeout", "status", "reset", "idle", "post-timeout"):
             assert len(peer.gets) == 1
     assert peer.sni == ([] if mode == "stall" else [host]), peer.sni
     if mode == "ok":
@@ -435,7 +467,10 @@ tcp {{ timewait-time 1 }}
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("build", type=Path)
-    modes = ["ok", "name", "chain", "alpn", "quota", "status", "reset", "timeout", "stall"]
+    modes = [
+        "ok", "name", "chain", "alpn", "quota", "status", "reset",
+        "timeout", "stall", "burst", "post-timeout", "idle",
+    ]
     parser.add_argument("--case", choices=modes)
     parser.add_argument("--workers", type=int, choices=[0, 2], default=0)
     args = parser.parse_args()

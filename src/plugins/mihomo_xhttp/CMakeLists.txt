@@ -8,6 +8,7 @@ endif()
 add_vpp_plugin(mihomo_xhttp
   SOURCES
   pool.c
+  manager.c
   download.c
   upload.c
   timer.c

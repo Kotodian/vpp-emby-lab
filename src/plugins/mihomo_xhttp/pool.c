@@ -3,37 +3,25 @@
 #include <mihomo_xhttp/internal.h>
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
-#include <openssl/rand.h>
 #include <vppinfra/interrupt.h>
 #include <vppinfra/random.h>
 
 xh_worker_t *xh_workers;
 static u32 app_index;
 
-/* TCP completion may migrate from transport_cl_thread to any RX worker.
- * Only the immutable dial request crosses that boundary. A generation
- * distinguishes late completions from a reallocated slot after timeout. */
-typedef struct
-{
-  xh_open_t request;
-  u32 token;
-  u64 command;
-  f64 deadline;
-  /* Written and consumed exclusively by transport_cl_thread. */
-  session_handle_t half_open;
-} xh_dial_t;
-
-static xh_dial_t *dials;
+xh_dial_t *xh_dials;
+static vlib_node_registration_t xh_owner_node;
 static void *dial_pending;
 static vlib_node_registration_t xh_connect_node;
 
 /* Each worker publishes only its own slots. The connect node and the
- * completion worker claim one by token. Zero is free, ~0 is claimed. */
+ * completion worker claim one by token. A claimed slot stays busy until completion or cancellation.
+ */
 static xh_dial_t *
 claim (u32 token)
 {
-  xh_dial_t *d = &dials[token % vec_len (dials)];
-  return clib_atomic_cmp_and_swap (&d->token, token, ~0U) == token ? d : 0;
+  xh_dial_t *d = &xh_dials[token % vec_len (xh_dials)];
+  return clib_atomic_cmp_and_swap (&d->token, token, XH_BUSY) == token ? d : 0;
 }
 
 void
@@ -76,17 +64,25 @@ xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
   mihomo_xhttp_notify_t notify = f->notify;
   if (f->timer != ~0U)
     tw_timer_stop_2t_1w_2048sl (&w->wheel, f->timer);
+  u32 slot = f - w->flows;
+  w->armed &= ~(1ULL << slot);
+  w->pending &= ~(1ULL << slot);
+  clib_atomic_store_rel_n (&w->watches[slot].activity, 0);
+  clib_atomic_store_rel_n (&w->watches[slot].request, 0);
   f->notify = 0;
-  if (event != XHTTP_EOF && f->parent->count == 1)
-    f->parent->closing = true;
+  xh_parent_t *p = f->parent;
+  p->members &= ~(1ULL << slot);
+  if (event != XHTTP_EOF && !p->members)
+    xh_parent_closed (p);
   xh_drop (f->post.session);
   xh_drop (f->get.session);
   vec_free (f->target);
   vec_free (f->query);
   vec_free (f->pending);
   w->stats.streams -= 2;
-  if (!--f->parent->count)
-    f->parent->idle_since = xh_now ();
+  if (!p->members)
+    clib_atomic_store_rel_n (&p->idle_ms, (u64) (xh_now () * 1000));
+  clib_atomic_fetch_sub_rel (&p->count, 1);
   if (f->cancelled)
     return;
   w->stats.failed += event == XHTTP_FAILED;
@@ -117,36 +113,21 @@ start_flow (xh_parent_t *p, const xh_open_t *r)
   f->activity = f->opened;
   f->handle =
     ((u64) vlib_get_thread_index () << 32) | (u32) (++w->generation * XH_FLOWS + (f - w->flows));
-  u8 id[16];
-  int rv = SESSION_E_INVALID;
-  if (RAND_bytes (id, sizeof (id)) != 1)
-    goto fail;
-  id[6] = (id[6] & 15) | 0x40;
-  id[8] = (id[8] & 63) | 0x80;
-  const char *path = r->endpoint.path;
-  const char *query = strchr (path, '?');
-  u32 len = query ? query - path : strlen (path);
-  if (*path != '/')
-    vec_add1 (f->target, '/');
-  if (len)
-    vec_add (f->target, (u8 *) path, len);
-  if (query && query[1])
-    f->query = format (0, "%s", query);
-  if (f->target[vec_len (f->target) - 1] != '/')
-    vec_add1 (f->target, '/');
-  f->base_len = vec_len (f->target);
-  for (u32 i = 0; i < sizeof (id); i++)
+  int rv;
+  f->base_len = r->base_len;
+  vec_add (f->target, (u8 *) r->target, r->target_len);
+  if (r->query_offset)
     {
-      if (i == 4 || i == 6 || i == 8 || i == 10)
-	vec_add1 (f->target, '-');
-      f->target = format (f->target, "%02x", id[i]);
+      const char *query = r->endpoint.path + r->query_offset - 1;
+      vec_add (f->query, (u8 *) query, strlen (query));
     }
 
   /* Reserve both slots before emitting GET. Otherwise long downloads
    * could occupy every peer slot and permanently starve uploads. */
   if ((rv = xh_child (f, &f->get)) || (rv = xh_child (f, &f->post)) || (rv = xh_request (f, false)))
     goto fail;
-  p->count++;
+  p->members |= 1ULL << (f - w->flows);
+  clib_atomic_fetch_add_rel (&p->count, 1);
   w->stats.streams += 2;
   w->stats.peak_streams = clib_max (w->stats.streams, w->stats.peak_streams);
   xh_arm (f, 1);
@@ -161,14 +142,40 @@ fail:
   return rv;
 }
 
+void
+xh_parent_closed (xh_parent_t *p)
+{
+  if (p->closing)
+    return;
+  p->closing = true;
+  clib_atomic_cmp_and_swap (&p->state, XH_LIVE, XH_CLOSING);
+  for (u64 bits = p->members; bits; bits &= bits - 1)
+    xh_arm (&xh_worker ()->flows[count_trailing_zeros (bits)], 1);
+  xh_signal_manager ();
+}
+
 static void
 retire (xh_parent_t *p)
 {
-  ASSERT (!p->count);
+  ASSERT (!p->members);
   xh_drop (p->session);
   p->session = SESSION_INVALID_HANDLE;
   p->closing = false;
   xh_worker ()->stats.parents--;
+  clib_atomic_store_rel_n (&p->state, XH_FREE);
+}
+
+static void
+finish_open (xh_dial_t *d, mihomo_xhttp_event_t event)
+{
+  mihomo_xhttp_notify_t notify = d->request.notify;
+  u64 cookie = d->request.cookie;
+  clib_atomic_store_rel_n (&d->token, 0);
+  if (event == XHTTP_READY)
+    return;
+  xh_worker ()->stats.failed += event == XHTTP_FAILED;
+  xh_worker ()->stats.timed_out += event == XHTTP_TIMEOUT;
+  notify (cookie, ~0ULL, event);
 }
 
 static int
@@ -176,42 +183,42 @@ connected (u32 app, u32 token, session_t *s, session_error_t error)
 {
   xh_worker_t *w = xh_worker ();
   xh_dial_t *d = claim (token);
-  xh_open_t r = {};
-  if (d)
-    {
-      r = d->request;
-      clib_atomic_store_rel_n (&d->token, 0);
-    }
-  if (!r.notify || error || !s || http_session_get_version (s) != HTTP_VERSION_2)
+  if (!d || error || !s || http_session_get_version (s) != HTTP_VERSION_2)
     {
       if (!error && s)
 	xh_drop (session_handle (s));
-      goto fail;
+      if (d)
+	finish_open (d, XHTTP_FAILED);
+      return 0;
     }
 
+  /* The RX thread becomes known only at completion. Bind its local
+   * Session slot before publishing the immutable endpoint to main. */
   xh_parent_t *p;
   for (p = w->parents; p < w->parents + XH_PARENTS; p++)
-    if (p->session == SESSION_INVALID_HANDLE && !p->closing)
+    if (clib_atomic_load_acq_n (&p->state) == XH_FREE)
       break;
   if (p == w->parents + XH_PARENTS)
     {
       w->stats.allocation_failures++;
       xh_drop (session_handle (s));
-      goto fail;
+      finish_open (d, XHTTP_FAILED);
+      return 0;
     }
-  *p = (xh_parent_t){ .session = session_handle (s), .endpoint = r.endpoint };
+  p->session = session_handle (s);
+  p->endpoint = d->request.endpoint;
   s->opaque = XH_PARENT_BIT | (p - w->parents);
   w->stats.parents++;
   w->stats.peak_parents = clib_max (w->stats.parents, w->stats.peak_parents);
-  if (!start_flow (p, &r))
-    return 0;
-  retire (p);
-fail:
-  if (r.notify)
+  if (start_flow (p, &d->request))
     {
-      w->stats.failed++;
-      r.notify (r.cookie, ~0ULL, XHTTP_FAILED);
+      retire (p);
+      finish_open (d, XHTTP_FAILED);
+      return 0;
     }
+  clib_atomic_store_rel_n (&p->state, XH_LIVE);
+  finish_open (d, XHTTP_READY);
+  xh_signal_manager ();
   return 0;
 }
 
@@ -250,7 +257,7 @@ dial (u32 token)
 static void
 cancel_dial (u32 token)
 {
-  xh_dial_t *d = &dials[token % vec_len (dials)];
+  xh_dial_t *d = &xh_dials[token % vec_len (xh_dials)];
   /* Completion may already have retired the HTTP half-open. The handle
    * alone cannot distinguish a new user of the same Session pool slot. */
   if (d->half_open != SESSION_INVALID_HANDLE)
@@ -260,16 +267,16 @@ cancel_dial (u32 token)
 	  session_get_transport_proto (s) == TRANSPORT_PROTO_HTTP)
 	session_cleanup_half_open (d->half_open);
     }
-  clib_atomic_store_rel_n (&d->token, 0);
+  finish_open (d, XHTTP_TIMEOUT);
 }
 
 /* A timeout can supersede an unprocessed connect. Publish both the
  * generation and operation together, then wake the sole consumer. */
-static void
-schedule_dial (u32 token, bool cancel)
+void
+xh_schedule_dial (u32 token, bool cancel)
 {
-  u32 id = token % vec_len (dials);
-  clib_atomic_store_rel_n (&dials[id].command, ((u64) token << 1) | cancel);
+  u32 id = token % vec_len (xh_dials);
+  clib_atomic_store_rel_n (&xh_dials[id].command, ((u64) token << 1) | cancel);
   clib_interrupt_set_atomic (dial_pending, id);
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (transport_cl_thread ()),
 				   xh_connect_node.index);
@@ -280,16 +287,16 @@ VLIB_NODE_FN (xh_connect_node)
 {
   int id = -1;
   u32 processed = 0;
-  while (processed < 16 && (id = clib_interrupt_get_next_and_clear (dial_pending, id)) != -1)
+  while (processed < XH_BATCH && (id = clib_interrupt_get_next_and_clear (dial_pending, id)) != -1)
     {
-      u64 command = clib_atomic_swap_acq_n (&dials[id].command, 0);
+      u64 command = clib_atomic_swap_acq_n (&xh_dials[id].command, 0);
       if (command & 1)
 	cancel_dial (command >> 1);
       else if (command)
 	dial (command >> 1);
       processed++;
     }
-  if (processed == 16)
+  if (processed == XH_BATCH)
     vlib_node_set_interrupt_pending (vm, node->node_index);
   return processed;
 }
@@ -300,35 +307,76 @@ VLIB_REGISTER_NODE (xh_connect_node, static) = {
   .state = VLIB_NODE_STATE_INTERRUPT,
 };
 
-bool
-xh_scan (f64 now)
+void
+xh_dispatch (u32 owner, u32 id)
+{
+  clib_interrupt_set_atomic (xh_workers[owner].commands, id);
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (owner), xh_owner_node.index);
+}
+
+static void
+open_reserved (xh_dial_t *d)
 {
   xh_worker_t *w = xh_worker ();
-  for (xh_parent_t *p = w->parents; p < w->parents + XH_PARENTS; p++)
-    if ((p->closing || p->session != SESSION_INVALID_HANDLE) && !p->count &&
-	(p->closing || now - p->idle_since >= XH_TIMEOUT))
-      retire (p);
-
-  bool pending = false;
-  xh_dial_t *base = dials + vlib_get_thread_index () * XH_FLOWS;
-  for (xh_dial_t *d = base; d < base + XH_FLOWS; d++)
+  if (d->parent == XH_PARENTS)
     {
-      u32 token = clib_atomic_load_acq_n (&d->token);
-      if (!token)
-	continue;
-      if (token == ~0U || now < d->deadline || !claim (token))
-	{
-	  pending = true;
-	  continue;
-	}
-      xh_open_t r = d->request;
-      schedule_dial (token, true);
-      w->stats.timed_out++;
-      r.notify (r.cookie, ~0ULL, XHTTP_TIMEOUT);
-      pending = true;
+      w->stats.allocation_failures++;
+      finish_open (d, XHTTP_FAILED);
+      return;
     }
-  return pending || w->stats.parents;
+  xh_parent_t *p = &w->parents[d->parent];
+  int rv = p->closing ? SESSION_E_MAX_STREAMS_HIT : start_flow (p, &d->request);
+  clib_atomic_fetch_sub_rel (&p->reservations, 1);
+  if (rv == SESSION_E_MAX_STREAMS_HIT)
+    {
+      clib_atomic_store_rel_n (&d->token, XH_RETRY);
+      xh_signal_manager ();
+      return;
+    }
+  w->stats.reused += !rv;
+  finish_open (d, rv ? XHTTP_FAILED : XHTTP_READY);
 }
+
+VLIB_NODE_FN (xh_owner_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  xh_worker_t *w = xh_worker ();
+  int id = -1;
+  u32 processed = 0;
+  while (processed < XH_BATCH && (id = clib_interrupt_get_next_and_clear (w->commands, id)) != -1)
+    {
+      if (id >= XH_RETIRE_CMD)
+	{
+	  xh_parent_t *p = &w->parents[id - XH_RETIRE_CMD];
+	  if (clib_atomic_load_acq_n (&p->state) == XH_RETIRING)
+	    retire (p);
+	}
+      else if (id >= XH_OPEN_CMD)
+	{
+	  xh_dial_t *d = &xh_dials[vm->thread_index * XH_FLOWS + id - XH_OPEN_CMD];
+	  if (clib_atomic_load_acq_n (&d->token) == XH_BUSY)
+	    open_reserved (d);
+	}
+      else
+	{
+	  xh_watch_t *watch = &w->watches[id];
+	  u64 stamp = clib_atomic_load_acq_n (&watch->expired);
+	  if (stamp && (stamp == clib_atomic_load_acq_n (&watch->activity) ||
+			stamp == clib_atomic_load_acq_n (&watch->request)))
+	    xh_release (&w->flows[id], XHTTP_TIMEOUT);
+	}
+      processed++;
+    }
+  if (processed == XH_BATCH)
+    vlib_node_set_interrupt_pending (vm, node->node_index);
+  return processed;
+}
+
+VLIB_REGISTER_NODE (xh_owner_node, static) = {
+  .name = "mihomo-xhttp-owner",
+  .type = VLIB_NODE_TYPE_SCHED,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
 
 static int
 xh_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify)
@@ -340,42 +388,16 @@ xh_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t no
       strpbrk (ep->hostname, "/?# \r\n\t"))
     return SESSION_E_INVALID;
   xh_worker_t *w = xh_worker ();
-  xh_open_t r = { .endpoint = *ep, .cookie = cookie, .notify = notify };
-  for (xh_parent_t *p = w->parents; p < w->parents + XH_PARENTS; p++)
-    {
-      if (p->session == SESSION_INVALID_HANDLE || p->closing || p->count >= XH_PER_PARENT ||
-	  p->endpoint.port != ep->port || p->endpoint.is_ip4 != ep->is_ip4 ||
-	  p->endpoint.ip.ip4.as_u32 != ep->ip.ip4.as_u32 ||
-	  strcmp (p->endpoint.hostname, ep->hostname))
-	continue;
-      int rv = start_flow (p, &r);
-      if (!rv)
-	{
-	  w->stats.reused++;
-	  return 0;
-	}
-      if (rv != SESSION_E_MAX_STREAMS_HIT)
-	return rv;
-    }
-
-  if (w->stats.parents == XH_PARENTS)
-    {
-      w->stats.allocation_failures++;
-      return SESSION_E_ALLOC;
-    }
   u32 base = vlib_get_thread_index () * XH_FLOWS;
   for (u32 i = base; i < base + XH_FLOWS; i++)
-    if (!clib_atomic_load_acq_n (&dials[i].token))
+    if (!clib_atomic_load_acq_n (&xh_dials[i].token))
       {
-	xh_dial_t *d = &dials[i];
-	d->request = r;
-	d->deadline = xh_now () + XH_TIMEOUT;
-	if (++w->dial_generation >= (~0U / vec_len (dials)))
-	  w->dial_generation = 1;
-	u32 token = w->dial_generation * vec_len (dials) + i;
-	clib_atomic_store_rel_n (&d->token, token);
-	xh_wake ();
-	schedule_dial (token, false);
+	xh_dial_t *d = &xh_dials[i];
+	d->request.endpoint = *ep;
+	d->request.cookie = cookie;
+	d->request.notify = notify;
+	clib_atomic_store_rel_n (&d->token, XH_NEW);
+	xh_signal_manager ();
 	return 0;
       }
   w->stats.allocation_failures++;
@@ -432,15 +454,16 @@ attach (void)
   if (rv)
     return rv;
   app_index = a.app_index;
-  vec_validate (dials, vlib_get_n_threads () * XH_FLOWS - 1);
-  clib_interrupt_init (&dial_pending, vec_len (dials));
+  vec_validate (xh_dials, vlib_get_n_threads () * XH_FLOWS - 1);
+  clib_interrupt_init (&dial_pending, vec_len (xh_dials));
   xh_dial_t *d;
-  vec_foreach (d, dials)
+  vec_foreach (d, xh_dials)
     d->half_open = SESSION_INVALID_HANDLE;
   vec_validate_aligned (xh_workers, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   xh_worker_t *w;
   vec_foreach (w, xh_workers)
     {
+      clib_interrupt_init (&w->commands, XH_RETIRE_CMD + XH_PARENTS);
       w->padding_seed = random_default_seed () ^ (w - xh_workers);
       w->stats.max_parents = XH_PARENTS;
       w->stats.max_streams = 2 * XH_FLOWS;

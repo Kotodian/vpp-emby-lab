@@ -1,0 +1,80 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+option version = "0.1.0";
+import "vnet/ip/ip_types.api";
+
+/** Enable with a unicast IPv4 server (UDP/53, table 0), 1..4096 names
+    and 1..60000 ms timeout. Changing configuration flushes all entries.
+    Disable to release cache and buffered replies. Peak is per configuration,
+    event counters are cumulative. Queued counts buffers awaiting the process. */
+autoreply define mihomo_dns_config
+{
+  u32 client_index;
+  u32 context;
+  bool enable;
+  vl_api_ip4_address_t server;
+  u32 capacity;
+  u32 timeout_ms;
+};
+
+enum mihomo_dns_state : u8
+{
+  MIHOMO_DNS_MISSING = 0,
+  MIHOMO_DNS_PENDING = 1,
+  MIHOMO_DNS_READY = 2,
+};
+
+/** Start or join a lookup. With lookup_only set, poll without sending
+    or extending the deadline. Missing after failure, timeout or expiry.
+    Names are ASCII hostnames. Only READY carries an address. Return the
+    first IN A following in-order aliases in a single UDP reply (max 512
+    bytes). Truncation, DNS errors and zero cache lifetime increment failed. */
+define mihomo_dns_resolve
+{
+  u32 client_index;
+  u32 context;
+  bool lookup_only;
+  string name[254];
+};
+
+define mihomo_dns_resolve_reply
+{
+  u32 context;
+  i32 retval;
+  vl_api_mihomo_dns_state_t state;
+  vl_api_ip4_address_t address;
+  u64 remaining_ms;
+};
+
+define mihomo_dns_stats
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_dns_stats_reply
+{
+  u32 context;
+  i32 retval;
+  bool enabled;
+  vl_api_ip4_address_t server;
+  u32 capacity;
+  u32 timeout_ms;
+  u32 in_use;
+  u32 pending;
+  u32 peak;
+  u64 queries;
+  u64 joined;
+  u64 hits;
+  u64 resolved;
+  u64 expired;
+  u64 timeouts;
+  u64 late;
+  u64 invalid;
+  u64 failed;
+  u64 full;
+  u64 send_errors;
+  u32 queued;
+  u64 handoff_drops;
+  u64 queue_drops;
+};

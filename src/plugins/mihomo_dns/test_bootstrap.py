@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise bootstrap DNS against a local packet-generator peer with DPDK no-pci.
+
+PYTHONPATH=src/vpp-api/python python3 src/plugins/mihomo_dns/test_bootstrap.py \
+    build-root/build-m121a [--workers 2]
+"""
+
+import argparse
+import os
+from pathlib import Path
+from socket import inet_aton
+from struct import pack, unpack, unpack_from
+import subprocess
+import tempfile
+import time
+
+from vpp_papi import VPPApiClient
+
+
+def wait_for(predicate):
+    deadline = time.monotonic() + 3
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for VPP")
+        time.sleep(0.01)
+
+
+def check_dns(api, runtime, workers):
+    def cli(command):
+        result = api.cli_inband(cmd=command)
+        assert result.retval == 0, (command, result)
+
+    def stats():
+        reply = api.mihomo_dns_stats()
+        assert reply.retval == 0, reply
+        return reply
+
+    def resolve(name="node.example", poll=False):
+        reply = api.mihomo_dns_resolve(name=name, lookup_only=poll)
+        assert reply.retval == 0, reply
+        return reply
+
+    def configure(server="192.0.2.53", capacity=1):
+        return api.mihomo_dns_config(
+            enable=True, server=server, capacity=capacity, timeout_ms=750
+        )
+
+    capture = runtime / "queries.pcap"
+
+    def query(number, label="Node"):
+        assert resolve(f"{label}.EXAMPLE.").state == 1
+
+        def queries():
+            data = capture.read_bytes() if capture.exists() else b""
+            offset = 24
+            packets = []
+            while offset + 16 <= len(data):
+                size = unpack_from("<I", data, offset + 8)[0]
+                packet = data[offset + 16 : offset + 16 + size]
+                offset += 16 + size
+                # A reply to a disabled listener can elicit ICMP unreachable.
+                if len(packet) == size and packet[23] == 17:
+                    packets.append(packet)
+            return packets
+
+        wait_for(lambda: len(queries()) >= number)
+        packets = queries()
+        assert len(packets) == number, "unexpected extra DNS queries"
+        packet = packets[-1]
+        assert packet[26:34] == inet_aton("192.0.2.1") + inet_aton("192.0.2.53")
+        assert packet[36:38] == pack("!H", 53)
+        assert packet[44:54] == pack("!5H", 256, 1, 0, 0, 0)
+        assert packet[54:59] == b"\x04" + label.lower().encode()
+        assert packet[59:] == b"\x07example\0\0\1\0\1"
+        return packet
+
+    responses = 0
+
+    def respond(
+        packet,
+        ttl=1,
+        flags=0x8180,
+        owner=b"\xc0\x0c",
+        alias=False,
+        source="192.0.2.53",
+        worker=0,
+        copies=1,
+        start=True,
+    ):
+        nonlocal responses
+        responses += 1
+        name = f"reply{responses}"
+        path = runtime / f"{name}.pcap"
+        count = 0 if flags != 0x8180 else 1 + int(alias)
+        dns = packet[42:44] + pack("!5H", flags, 1, count, 0, 0) + packet[54:]
+        if alias:
+            target = b"\x03cdn\xc0\x11"
+            dns += owner + pack("!HHIH", 5, 1, 1, len(target)) + target
+            owner = target
+        if count:
+            dns += owner + pack("!HHIH", 1, 1, ttl, 4) + inet_aton("203.0.113.9")
+        udp = packet[36:38] + packet[34:36] + pack("!HH", 8 + len(dns), 0) + dns
+        ip = pack("!BBHHHBBH", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0)
+        ip += inet_aton(source) + packet[26:30]
+        total = sum(unpack("!10H", ip))
+        while total >> 16:
+            total = (total & 65535) + (total >> 16)
+        ip = ip[:10] + pack("!H", 65535 - total) + ip[12:]
+        frame = packet[6:12] + packet[:6] + b"\x08\x00" + ip + udp
+        path.write_bytes(
+            pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+            + pack("<IIII", 0, 0, len(frame), len(frame))
+            + frame
+        )
+        cli(
+            f"packet-generator new {{ name {name} limit {copies} worker {worker} "
+            f"interface pg0 pcap {path} }}"
+        )
+        if start:
+            cli(f"packet-generator enable-stream {name}")
+
+    assert not stats().enabled
+    assert api.mihomo_dns_resolve(name="node.example").retval < 0
+    assert configure("0.0.0.0").retval < 0
+    assert configure().retval == 0
+    assert api.mihomo_dns_resolve(name="node.example").retval < 0
+    assert stats().send_errors == 1 and stats().in_use == 0
+    cli("create packet-generator interface pg0")
+    cli("set int ip address pg0 192.0.2.1/24")
+    cli("set int state pg0 up")
+    cli("set ip neighbor pg0 192.0.2.53 02:00:00:00:00:53 static")
+    cli(f"packet-generator capture pg0 pcap {capture} count 20")
+    for invalid in ("bad..name", "-host", "a" * 64):
+        assert api.mihomo_dns_resolve(name=invalid).retval < 0
+    first = query(1)
+    assert resolve().state == 1
+    assert configure().retval == 0
+    assert api.mihomo_dns_resolve(name="other.example").retval < 0
+    assert stats().joined == stats().full == stats().pending == 1
+    respond(first, owner=b"\xc0\x1e")
+    wait_for(lambda: stats().invalid == 1)
+    respond(first, ttl=60, alias=True)
+    wait_for(lambda: resolve(poll=True).state == 2)
+    hit = resolve()
+    assert str(hit.address) == "203.0.113.9" and 0 < hit.remaining_ms <= 1000
+    assert stats().queries == stats().hits == stats().peak == 1
+    wait_for(lambda: stats().expired == 1)
+    assert resolve(poll=True).state == 0
+    old = query(2)
+    wait_for(lambda: stats().timeouts == 1)
+    new = query(3)
+    respond(old)
+    wait_for(lambda: stats().late == 1)
+    assert resolve(poll=True).state == 1
+    respond(new)
+    wait_for(lambda: stats().resolved == 2)
+    assert resolve(poll=True).state == 2
+    assert configure("192.0.2.54").retval == 0
+    assert stats().in_use == 0
+    assert configure().retval == 0
+    respond(query(4), flags=0x8183)
+    wait_for(lambda: stats().failed == 1)
+    respond(query(5), ttl=0)
+    wait_for(lambda: stats().failed == 2)
+    assert stats().in_use == 0
+    stale = query(6)
+    assert configure("192.0.2.54").retval == 0
+    respond(stale)
+    wait_for(lambda: stats().invalid == 2)
+    assert configure().retval == 0
+    retired = query(7)
+    assert api.mihomo_dns_config(enable=False).retval == 0
+    respond(retired)
+    assert stats().queued == stats().in_use == 0
+    assert configure(capacity=2).retval == 0
+    node = query(8)
+    peer = query(9, "Peer")
+    respond(retired)
+    wait_for(lambda: stats().late >= 2)
+    respond(node, source="192.0.2.54")
+    wait_for(lambda: stats().invalid == 3)
+    assert stats().pending == 2
+
+    # Start both streams together and account for every duplicate or drop.
+    for i in range(1, responses + 1):
+        cli(f"packet-generator delete reply{i}")
+    respond(node, ttl=30, start=False)
+    respond(peer, ttl=30, worker=int(workers > 0), start=False)
+    cli("packet-generator enable-stream")
+    wait_for(lambda: stats().resolved == 4)
+    assert resolve(poll=True).state == resolve("peer.example", poll=True).state == 2
+    assert stats().peak == stats().in_use == 2
+    cli(f"packet-generator delete reply{responses - 1}")
+    cli(f"packet-generator delete reply{responses}")
+    before = stats()
+    respond(node, copies=2048, start=False)
+    respond(peer, copies=2048, worker=int(workers > 0), start=False)
+    cli("packet-generator enable-stream")
+
+    def accounted():
+        current = stats()
+        late = current.late - before.late
+        handoff = current.handoff_drops - before.handoff_drops
+        dropped = current.queue_drops - before.queue_drops
+        return late + handoff + dropped == 4096
+
+    wait_for(accounted)
+    assert stats().queued == 0
+    cli("packet-generator enable-stream")
+    assert api.mihomo_dns_config(enable=False).retval == 0
+    cli("packet-generator disable-stream")
+    assert configure().retval == 0
+    fresh = query(10)
+    respond(fresh)
+    wait_for(lambda: stats().resolved == 5)
+    assert api.mihomo_dns_config(enable=False).retval == 0
+    final = stats()
+    assert final.queued == 0
+    assert not final.enabled and final.capacity == final.in_use == final.pending == 0
+    print(final)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--workers", type=int, choices=(0, 2), default=0)
+    args = parser.parse_args()
+    build = args.build.resolve()
+    plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_dns_plugin.so")).parent
+    with tempfile.TemporaryDirectory(prefix="mihomo-") as runtime:
+        tag = Path(runtime).name
+        config = f"""
+unix {{ nodaemon runtime-dir {runtime} }}
+api-segment {{ prefix {tag} }}
+socksvr {{ socket-name {runtime}/api.sock }}
+statseg {{ socket-name {runtime}/stats.sock }}
+buffers {{ page-size 4K }}
+plugins {{ path {plugins} plugin default {{ disable }}
+          plugin dpdk_plugin.so {{ enable }} plugin mihomo_dns_plugin.so {{ enable }} }}
+dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {tag} }}
+"""
+        if args.workers:
+            main_cpu, first, second = sorted(os.sched_getaffinity(0))[:3]
+            config += f"cpu {{ main-core {main_cpu} corelist-workers {first},{second} }}"
+        sock = Path(runtime) / "api.sock"
+        with subprocess.Popen([build / "bin/vpp", *config.split()]) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while not sock.exists():
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("VPP failed to start")
+                    time.sleep(0.05)
+                files = (build / "CMakeFiles").rglob("*.api.json")
+                client = VPPApiClient(
+                    apifiles=[str(f) for f in files], server_address=str(sock)
+                )
+                client.connect("mihomo-dns-test")
+                try:
+                    check_dns(client.api, Path(runtime), args.workers)
+                finally:
+                    client.disconnect()
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
+if __name__ == "__main__":
+    main()

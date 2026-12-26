@@ -1,0 +1,10 @@
+---
+name: Mihomo bootstrap DNS
+maintainer: QianKaiLin <417350372@qq.com>
+features:
+  - Resolve IPv4 A records through an explicit UDP upstream in table 0
+  - Coalesce pending names and cache answers with bounded capacity and TTL
+  - Read resolver state, timeouts and queue drops through the binary API
+description: Main-thread bootstrap resolver for Mihomo outbound hostnames
+state: experimental
+properties: [API]

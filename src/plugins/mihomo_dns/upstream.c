@@ -201,7 +201,7 @@ receive (vlib_main_t *vm, bootstrap_worker_t *worker, vlib_buffer_t *b)
   f64 now = vlib_time_now (vm);
   if (entry->deadline <= now)
     {
-      bootstrap_expire (worker, now);
+      bootstrap_timeout (worker, entry);
       goto late;
     }
   ip4_address_t address = {};

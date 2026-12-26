@@ -78,7 +78,12 @@ reset_worker (u32 thread, u32 capacity)
     {
       hash_free (worker->by_name);
       hash_free (worker->by_id);
-      rb_tree_free_nodes (&worker->deadlines);
+      /* The template's wheel_free clears the pointers after returning
+	 individual timers to the pool. Release both allocations directly. */
+      pool_free (worker->wheel->timers);
+      vec_free (worker->wheel->expired_timer_handles);
+      clib_mem_free (worker->wheel);
+      worker->wheel = 0;
       pool_free (worker->entries);
       /* Interrupt dispatch cancels the old timer on its owning VM. */
       vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread),
@@ -91,7 +96,8 @@ reset_worker (u32 thread, u32 capacity)
       pool_init_fixed (worker->entries, capacity);
       worker->by_name = hash_create_string (capacity, sizeof (uword));
       worker->by_id = hash_create (capacity, sizeof (uword));
-      rb_tree_init (&worker->deadlines);
+      worker->wheel = clib_mem_alloc (sizeof (*worker->wheel));
+      tw_timer_wheel_init_4t_3w_256sl (worker->wheel, 0, BOOTSTRAP_TICK, ~0);
       vec_alloc (worker->commands, VLIB_FRAME_SIZE);
     }
 }

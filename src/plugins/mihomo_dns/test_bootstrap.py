@@ -44,6 +44,12 @@ def check_dns(client, runtime, workers):
             )
         }
 
+    def timer_calls():
+        output = cli("show node mihomo-dns-sched verbose")
+        rows = re.findall(r"^\s*(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s*$", output, re.M)
+        assert len(rows) == workers + 1, output
+        return sum(int(calls) for _, calls in rows)
+
     def stats():
         reply = api.mihomo_dns_stats()
         assert reply.retval == 0, reply
@@ -54,9 +60,9 @@ def check_dns(client, runtime, workers):
         assert reply.retval == 0, reply
         return reply
 
-    def configure(server="192.0.2.53", capacity=1):
+    def configure(server="192.0.2.53", capacity=1, timeout_ms=750):
         return api.mihomo_dns_config(
-            enable=True, server=server, capacity=capacity, timeout_ms=750
+            enable=True, server=server, capacity=capacity, timeout_ms=timeout_ms
         )
 
     capture = runtime / "queries.pcap"
@@ -255,13 +261,19 @@ def check_dns(client, runtime, workers):
     # A short request deadline preempts a longer cache TTL on the same owner.
     assert configure(capacity=4).retval == 0
     cached = query(11)
-    respond(cached, ttl=30)
+    respond(cached, ttl=0x7FFFFFFF)
     wait_for(lambda: stats().resolved == 6)
+    calls = timer_calls()
     query(12, "Host")
     time.sleep(0.85)
     state = stats()
     assert state.timeouts == 2 and state.pending == 0 and state.in_use == 1
-    assert resolve(poll=True).state == 2
+    # A live long TTL should wake only for ring cascades and commands.
+    wakes = timer_calls() - calls
+    assert 0 < wakes < 32, wakes
+    hit = resolve(poll=True)
+    assert hit.state == 2 and hit.remaining_ms > 2_147_483_640_000
+
     # Pipeline diagnostics across disable. Each context must receive one
     # snapshot or an explicit EAGAIN if the barrier canceled the command.
     def asynchronous(name):
@@ -291,7 +303,35 @@ def check_dns(client, runtime, workers):
     final = stats()
     assert final.queued == 0
     assert not final.enabled and final.capacity == final.in_use == final.pending == 0
-    print(final)
+
+    # Resume after an empty wheel has been idle. Reuse the same slot with
+    # a 1 ms request, including after the prior timer was canceled.
+    assert configure(timeout_ms=1).retval == 0
+    query(13)
+    time.sleep(0.02)
+    assert stats().timeouts == 3 and stats().in_use == 0
+    calls = timer_calls()
+    time.sleep(1.1)
+    assert timer_calls() == calls
+    query(14)
+    time.sleep(0.02)
+    assert stats().timeouts == 4 and stats().in_use == 0
+
+    # Change configuration while the old owner still has a live timer.
+    assert configure(timeout_ms=100).retval == 0
+    stale = query(15)
+    assert configure(timeout_ms=60000).retval == 0
+    current = query(16)
+    respond(stale)
+    time.sleep(0.15)
+    assert stats().pending == 1 and stats().timeouts == 4
+    respond(current, ttl=1)
+    wait_for(lambda: stats().resolved == 7)
+    time.sleep(1.1)
+    assert stats().expired == 2 and stats().in_use == 0
+    assert api.mihomo_dns_config(enable=False).retval == 0
+    print(f"long TTL and pending timeout: {wakes} scheduler calls in 850 ms")
+    print(stats())
 
 
 def main():

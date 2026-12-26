@@ -3,7 +3,9 @@
 
 #include <vnet/vnet.h>
 #include <mihomo_dns/mihomo_dns.h>
-#include <vppinfra/rbtree.h>
+#include <vppinfra/tw_timer_4t_3w_256sl.h>
+
+#define BOOTSTRAP_TICK 0.0005
 
 typedef struct
 {
@@ -11,7 +13,7 @@ typedef struct
   u16 id;
   ip4_address_t source, address;
   f64 deadline;
-  rb_node_index_t timer;
+  u32 timer;
   vl_api_mihomo_dns_state_t state;
 } bootstrap_entry_t;
 
@@ -29,7 +31,7 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   bootstrap_entry_t *entries;
   uword *by_name, *by_id;
-  rb_tree_t deadlines;
+  tw_timer_wheel_4t_3w_256sl_t *wheel;
   bootstrap_command_t *commands;
   u32 completed;
   u32 capacity, pending, peak;
@@ -55,7 +57,7 @@ bool bootstrap_encode_name (const char *name, u8 *wire);
 int bootstrap_send (vlib_main_t *vm, bootstrap_worker_t *worker, bootstrap_entry_t *entry);
 void bootstrap_complete (vlib_main_t *vm, bootstrap_worker_t *worker, bootstrap_entry_t *entry,
 			 ip4_address_t address, u32 ttl);
-void bootstrap_expire (bootstrap_worker_t *worker, f64 now);
+void bootstrap_timeout (bootstrap_worker_t *worker, bootstrap_entry_t *entry);
 void bootstrap_run_commands (vlib_main_t *vm, bootstrap_worker_t *worker);
 int bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only,
 		      mihomo_dns_result_t *result);

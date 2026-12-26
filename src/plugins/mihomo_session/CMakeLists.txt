@@ -3,4 +3,5 @@
 add_vpp_plugin(mihomo_session
   SOURCES
   session.c
+  relay.c
 )

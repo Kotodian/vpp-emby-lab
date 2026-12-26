@@ -51,7 +51,8 @@ typedef enum udp_conn_flags_
 
 #define foreach_udp_cfg_flag                                                                       \
   _ (NO_CSUM_OFFLOAD, "no-csum-offload")                                                           \
-  _ (TRACKED, "tracked")
+  _ (TRACKED, "tracked")                                                                           \
+  _ (TRANSPARENT, "transparent")
 
 typedef enum udp_cfg_flag_bits_
 {
@@ -257,6 +258,7 @@ udp_connection_from_transport (transport_connection_t * tc)
   return ((udp_connection_t *) tc);
 }
 
+__clib_export udp_connection_t *udp_accept_transparent_ip4 (u32 listener_index, ip4_header_t *ip);
 __clib_export void udp_connection_free (udp_connection_t *uc);
 __clib_export udp_connection_t *udp_connection_alloc (clib_thread_index_t thread_index);
 __clib_export void udp_connection_share_port (u16 lcl_port, u8 is_ip4);

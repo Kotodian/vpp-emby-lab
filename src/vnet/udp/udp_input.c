@@ -91,7 +91,7 @@ udp_trace_buffer (vlib_main_t * vm, vlib_node_runtime_t * node,
 
 static udp_connection_t *
 udp_connection_accept (udp_connection_t *listener, session_dgram_hdr_t *hdr,
-		       clib_thread_index_t thread_index)
+		       clib_thread_index_t thread_index, bool transparent)
 {
   udp_connection_t *uc;
 
@@ -120,8 +120,31 @@ udp_connection_accept (udp_connection_t *listener, session_dgram_hdr_t *hdr,
       return 0;
     }
 
-  udp_connection_share_port (uc->c_lcl_port, uc->c_is_ip4);
+  /* A wildcard intercept listener owns port zero only. The original
+     destination belongs to neither the listener nor its accepted child. */
+  if (!transparent)
+    udp_connection_share_port (uc->c_lcl_port, uc->c_is_ip4);
+  else
+    uc->cfg_flags |= UDP_CFG_F_TRANSPARENT;
   return uc;
+}
+
+udp_connection_t *
+udp_accept_transparent_ip4 (u32 listener_index, ip4_header_t *ip)
+{
+  udp_connection_t *listener = udp_listener_get (listener_index);
+  udp_header_t *udp = ip4_next_header (ip);
+  session_dgram_hdr_t hdr = {
+    .lcl_ip.ip4 = ip->dst_address,
+    .rmt_ip.ip4 = ip->src_address,
+    .lcl_port = udp->dst_port,
+    .rmt_port = udp->src_port,
+    .is_ip4 = 1,
+  };
+  if (!listener || !listener->c_is_ip4 || listener->c_lcl_port ||
+      !(listener->flags & UDP_CONN_F_LISTEN) || !(listener->flags & UDP_CONN_F_CONNECTED))
+    return 0;
+  return udp_connection_accept (listener, &hdr, vlib_get_thread_index (), true);
 }
 
 static void
@@ -357,7 +380,7 @@ udp46_input_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      goto done;
 		    }
 		}
-	      uc0 = udp_connection_accept (uc0, &hdr0, thread_index);
+	      uc0 = udp_connection_accept (uc0, &hdr0, thread_index, false);
 	      if (!uc0)
 		{
 		  error0 = UDP_ERROR_CREATE_SESSION;

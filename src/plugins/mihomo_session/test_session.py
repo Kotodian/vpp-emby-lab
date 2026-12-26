@@ -6,6 +6,7 @@ Pass the build directory and optionally --workers 2. All packets stay in PG.
 """
 
 from pathlib import Path
+import re
 import tempfile
 import time
 
@@ -14,7 +15,7 @@ from scapy.all import IP, TCP, rdpcap, wrpcap
 from test_flow import main
 
 
-def check_sessions(api, workers, capacity):
+def setup_policy(api):
     def cli(command):
         result = api.cli_inband(cmd=command)
         assert result.retval == 0, (command, result)
@@ -55,6 +56,12 @@ def check_sessions(api, workers, capacity):
             is_add=True, table_id=101, group="media", prefix="198.51.100.0/24"
         )
     )
+
+    return cli, check
+
+
+def check_sessions(api, workers, capacity):
+    cli, check = setup_policy(api)
 
     def send(i, flags, ack=0, seq=101):
         packet = IP(src="192.0.2.2", dst=f"198.51.100.{i+1}") / TCP(
@@ -113,16 +120,17 @@ def check_sessions(api, workers, capacity):
         while True:
             state = cli("show mihomo session")
             expected = "accepted 1 released 1" if workers else "accepted 2 released 2"
-            if state.count(expected) == (2 if workers else 1):
+            if (
+                state.count(expected) == (2 if workers else 1)
+                and not re.search(r"pairs [1-9]", state)
+                and not list(api.sfdp_session_dump())
+                and "192.0.2.2:" not in cli("show session verbose")
+            ):
                 break
             assert time.monotonic() < deadline, (state, cli("show session verbose"))
             time.sleep(0.05)
         print(state)
         assert "target" not in state
-    deadline = time.monotonic() + 5
-    while list(api.sfdp_session_dump()):
-        assert time.monotonic() < deadline, cli("show mihomo flows")
-        time.sleep(0.05)
     assert "outbound local refs 0" in cli("show mihomo flows")
     check(api.mihomo_session_outbound_add_del(is_add=False, name="local"))
     assert not list(api.mihomo_session_outbound_dump())

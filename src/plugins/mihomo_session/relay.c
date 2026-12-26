@@ -1,0 +1,696 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <mihomo_session/relay.h>
+#include <vnet/sfdp/timer/timer.h>
+#include <vnet/tcp/tcp.h>
+#include <vnet/udp/udp.h>
+#include <vppinfra/interrupt.h>
+
+/* Each endpoint consumes only its own RX FIFO and writes only its own TX
+   FIFO. At most one block per direction can be in flight. A nonzero length
+   transfers ownership to the consumer until it publishes zero again. */
+typedef struct
+{
+  u8 *data;
+  u32 length;
+  u32 capacity;
+  u32 offset;
+  bool eof;
+  bool shutdown;
+  bool fin;
+} relay_side_t;
+
+#define UP_IDLE	      SESSION_INVALID_HANDLE
+#define UP_REQUEST    (SESSION_INVALID_HANDLE - 1)
+#define UP_CONNECTING (SESSION_INVALID_HANDLE - 2)
+#define UP_DONE	      (SESSION_INVALID_HANDLE - 3)
+
+typedef struct
+{
+  /* A live handle routes work to its transport worker. Only the connect
+     thread processes requests and cancels half-opens. */
+  session_handle_t upstream;
+  session_handle_t half_open;
+  bool cancelled;
+  session_handle_t client;
+  u32 flow_index;
+  ip4_address_t src, dst;
+  u16 sport, dport;
+  bool udp;
+  bool accepted;
+  bool connecting;
+  bool cleanup_pending;
+  bool relay;
+  bool used;
+  relay_side_t sides[2];
+} relay_pair_t;
+
+static relay_pair_t *pairs;
+static u32 *pair_by_flow;
+static bool relay_enabled;
+static vlib_node_registration_t relay_node;
+
+static inline u32
+owner (u32 id)
+{
+  return (id - 1) / PAIRS_PER_WORKER;
+}
+
+/* A bit coalesces repeated FIFO notifications. Dispatch always reads
+   the current route, never an endpoint pointer saved by another worker. */
+static void
+wake (u32 thread, u32 id)
+{
+  ASSERT (id && id < vec_len (pairs));
+  if (thread == vlib_get_thread_index ())
+    clib_interrupt_set (workers[thread].pending, id);
+  else
+    clib_interrupt_set_atomic (workers[thread].pending, id);
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread), relay_node.index);
+}
+
+static void
+wake_upstream (u32 id)
+{
+  session_handle_t sh = clib_atomic_load_acq_n (&pairs[id].upstream);
+  if (sh == UP_REQUEST || sh == UP_CONNECTING)
+    wake (transport_cl_thread (), id);
+  else if (sh < UP_DONE)
+    wake (session_thread_from_handle (sh), id);
+}
+
+void
+relay_init (void)
+{
+  u32 n = vlib_get_n_threads ();
+  vec_validate_aligned (workers, n - 1, CLIB_CACHE_LINE_BYTES);
+  vec_validate (pairs, n * PAIRS_PER_WORKER);
+  vec_validate (pair_by_flow, sfdp_num_sessions () - 1);
+  for (u32 i = 0; i < n; i++)
+    {
+      clib_interrupt_init (&workers[i].pending, vec_len (pairs));
+      for (u32 j = 1; j <= PAIRS_PER_WORKER; j++)
+	{
+	  u32 id = i * PAIRS_PER_WORKER + j;
+	  pairs[id].upstream = UP_IDLE;
+	  vec_add1 (workers[i].free_slots, id);
+	}
+    }
+}
+
+static void
+set_timeout (relay_pair_t *p, u32 timeout)
+{
+  if (p->flow_index == ~0)
+    return;
+  sfdp_session_t *flow = sfdp_session_at_index (p->flow_index);
+  ASSERT (flow->owning_thread_index == vlib_get_thread_index ());
+  sfdp_timer_per_thread_data_t *ptd = sfdp_timer_get_per_thread_data (flow->owning_thread_index);
+  sfdp_tenant_t *tenant = sfdp_tenant_at_index (&sfdp_main, flow->tenant_idx);
+  sfdp_session_timer_update_maybe_past (&ptd->wheel, SFDP_SESSION_TIMER (flow), ptd->current_time,
+					timeout == ~0 ? 0 : tenant->timeouts[timeout]);
+}
+
+/* SFDP supplies the only flow key and timer. Keep one association per
+   slot until its deletion callback, even while a connect is outstanding. */
+u32
+relay_reserve (u32 index, ip4_header_t *ip)
+{
+  ingress_worker_t *w = &workers[vlib_get_thread_index ()];
+  if (pair_by_flow[index])
+    {
+      /* A listener may reject a SYN before it creates the child. Retry
+	 within the same SFDP lifetime without consuming another slot. */
+      u32 id = pair_by_flow[index];
+      relay_pair_t *p = &pairs[id];
+      if (p->accepted || clib_atomic_load_acq_n (&p->cancelled))
+	return 0;
+      if (!p->udp)
+	set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
+      p->client = SESSION_INVALID_HANDLE;
+      return id;
+    }
+  if (!vec_len (w->free_slots))
+    {
+      w->full++;
+      return 0;
+    }
+  u32 id = vec_pop (w->free_slots);
+  relay_pair_t *p = &pairs[id];
+  udp_header_t *ports = ip4_next_header (ip);
+  p->flow_index = index;
+  p->src = ip->src_address;
+  p->dst = ip->dst_address;
+  p->sport = ports->src_port;
+  p->dport = ports->dst_port;
+  p->udp = ip->protocol == IP_PROTOCOL_UDP;
+  p->client = SESSION_INVALID_HANDLE;
+  clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
+  p->relay = relay_enabled;
+  p->used = true;
+  pair_by_flow[index] = id;
+  return id;
+}
+
+void
+relay_unreserve (u32 index)
+{
+  u32 id = pair_by_flow[index];
+  ASSERT (id && owner (id) == vlib_get_thread_index () && !pairs[id].accepted);
+  pairs[id].used = false;
+  pair_by_flow[index] = 0;
+  vec_add1 (workers[owner (id)].free_slots, id);
+}
+
+bool
+relay_bind (u32 index, session_t *s)
+{
+  u32 id = pair_by_flow[index];
+  if (!id || (s->opaque && s->opaque != id))
+    return false;
+  relay_pair_t *p = &pairs[id];
+  if (clib_atomic_load_acq_n (&p->cancelled) ||
+      (p->client != SESSION_INVALID_HANDLE && p->client != s->handle))
+    return false;
+  /* SFDP observes only the client half of this connection. A repeated
+     SYN or a half-close must not discard the binding before TCP finishes. */
+  if (!p->udp && (!p->accepted || p->connecting))
+    set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
+  else if (!p->udp && p->relay && p->sides[0].fin)
+    set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
+  p->client = s->handle;
+  s->opaque = id;
+  return true;
+}
+
+static void
+cancel_pair (u32 id)
+{
+  clib_atomic_store_rel_n (&pairs[id].cancelled, true);
+  wake_upstream (id);
+  wake (owner (id), id);
+}
+
+static u32
+flows_deleted (const u32 *indices, u32 count)
+{
+  if (!pair_by_flow)
+    return count;
+  for (u32 i = 0; i < count; i++)
+    {
+      u32 id = pair_by_flow[indices[i]];
+      if (!id)
+	continue;
+      ASSERT (owner (id) == vlib_get_thread_index ());
+      relay_pair_t *p = &pairs[id];
+      pair_by_flow[indices[i]] = 0;
+      p->flow_index = ~0;
+      /* The accept notification is queued separately from ingress. Keep
+	 its binding alive if expiry wins the race with that callback. */
+      if (!p->accepted && p->client != SESSION_INVALID_HANDLE)
+	{
+	  session_t *s = session_get_from_handle_if_valid (p->client);
+	  if (s && s->opaque == id && s->session_state == SESSION_STATE_ACCEPTING &&
+	      s->listener_handle == (p->udp ? udp_listener : listener))
+	    p->cleanup_pending = true;
+	}
+      /* tcp4-listen can have created a child before the first ACK. */
+      if (!p->udp && !p->accepted)
+	{
+	  u8 result = SESSION_LOOKUP_RESULT_NONE;
+	  transport_connection_t *tc = session_lookup_connection_wt4 (
+	    0, &p->dst, &p->src, p->dport, p->sport, TRANSPORT_PROTO_TCP, owner (id), &result);
+	  if (tc && tcp_get_connection_from_transport (tc)->state == TCP_STATE_SYN_RCVD)
+	    {
+	      session_t *s = session_get (tc->s_index, owner (id));
+	      if (s->listener_handle == listener && (!s->opaque || s->opaque == id))
+		{
+		  /* Reset posts a deferred transport cleanup. Hold this slot
+		     until SESSION_CLEANUP_SESSION even before accept. */
+		  s->opaque = id;
+		  p->client = s->handle;
+		  p->cleanup_pending = true;
+		  session_reset (s);
+		}
+	    }
+	}
+      cancel_pair (id);
+    }
+  return count;
+}
+
+SFDP_REGISTER_DELETED_SESSIONS_CALLBACK (mihomo_relay) = { .fun = flows_deleted };
+
+static int
+accept_session (session_t *s)
+{
+  u32 id = s->opaque;
+  if (!id || id >= vec_len (pairs) || owner (id) != s->thread_index)
+    return -1;
+  relay_pair_t *p = &pairs[id];
+  if (!p->used || p->client != s->handle)
+    return -1;
+  p->cleanup_pending = true;
+  if (p->flow_index == ~0 || clib_atomic_load_acq_n (&p->cancelled) ||
+      (!p->udp && local_accept (p->flow_index)))
+    {
+      cancel_pair (id);
+      session_close (s);
+      return 0;
+    }
+  if (p->udp)
+    {
+      sfdp_session_at_index (p->flow_index)->state = SFDP_SESSION_STATE_ESTABLISHED;
+      set_timeout (p, SFDP_TIMEOUT_INDEX (ESTABLISHED));
+    }
+  workers[s->thread_index].accepted++;
+  p->accepted = true;
+  s->session_state = SESSION_STATE_READY;
+  if (p->relay)
+    {
+      if (!p->udp)
+	{
+	  p->connecting = true;
+	  set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
+	}
+      clib_atomic_store_rel_n (&p->upstream, UP_REQUEST);
+      wake (transport_cl_thread (), id);
+    }
+  return 0;
+}
+
+static void
+upstream_done (u32 id)
+{
+  clib_atomic_store_rel_n (&pairs[id].upstream, UP_DONE);
+  wake (owner (id), id);
+}
+
+static void
+connect_upstream (u32 id)
+{
+  relay_pair_t *p = &pairs[id];
+  if (clib_atomic_load_acq_n (&p->cancelled))
+    {
+      upstream_done (id);
+      return;
+    }
+  vnet_connect_args_t a = { .app_index = app_index,
+			    .api_context = id,
+			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
+  a.sep.is_ip4 = 1;
+  a.sep.transport_proto = p->udp ? TRANSPORT_PROTO_UDP : TRANSPORT_PROTO_TCP;
+  a.sep.ip.ip4 = p->dst;
+  a.sep.port = p->dport;
+  clib_atomic_store_rel_n (&p->upstream, UP_CONNECTING);
+  if (!p->udp)
+    clib_atomic_store_rel_n (&p->half_open, UP_CONNECTING);
+  if (vnet_connect (&a))
+    {
+      clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
+      upstream_done (id);
+    }
+  else if (a.sep.transport_proto == TRANSPORT_PROTO_TCP)
+    clib_atomic_store_rel_n (&p->half_open, a.sh);
+}
+
+static int
+connected (u32 wrk, u32 id, session_t *s, session_error_t error)
+{
+  if (error || !s)
+    {
+      upstream_done (id);
+      return 0;
+    }
+  s->opaque = id;
+  clib_atomic_store_rel_n (&pairs[id].upstream, s->handle);
+  wake (owner (id), id);
+  wake (s->thread_index, id);
+  return 0;
+}
+
+static void
+half_cleanup (session_t *s)
+{
+  u32 id = s->opaque;
+  /* Aborted half-opens do not receive a connected callback. */
+  if (s->flags & SESSION_F_APP_CLOSED)
+    upstream_done (id);
+  clib_atomic_store_rel_n (&pairs[id].half_open, SESSION_INVALID_HANDLE);
+  wake (owner (id), id);
+}
+
+static void
+migrated (session_t *s, session_handle_t handle)
+{
+  u32 id = s->opaque;
+  clib_atomic_store_rel_n (&pairs[id].upstream, handle);
+  wake (session_thread_from_handle (handle), id);
+}
+
+static int
+notify_io (session_t *s)
+{
+  wake (s->thread_index, s->opaque);
+  return 0;
+}
+
+static void
+disconnected (session_t *s)
+{
+  u32 id = s->opaque;
+  relay_pair_t *p = &pairs[id];
+  if (!id || !p->relay || p->udp)
+    {
+      session_close (s);
+      return;
+    }
+  if (s->listener_handle == listener && !p->connecting)
+    set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
+  p->sides[s->listener_handle != listener].fin = true;
+  wake (s->thread_index, id);
+}
+
+static void
+reset_session (session_t *s)
+{
+  if (s->opaque)
+    cancel_pair (s->opaque);
+  session_close (s);
+}
+
+static void
+cleanup (session_t *s, session_cleanup_ntf_t ntf)
+{
+  if (!s->opaque)
+    return;
+  u32 id = s->opaque;
+  if (ntf == SESSION_CLEANUP_TRANSPORT)
+    {
+      /* A timed-out transport may still be waiting for the app close. */
+      if (s->session_state == SESSION_STATE_TRANSPORT_DELETED && !(s->flags & SESSION_F_APP_CLOSED))
+	{
+	  cancel_pair (id);
+	  session_close (s);
+	}
+      return;
+    }
+  relay_pair_t *p = &pairs[id];
+  if (s->listener_handle == listener || s->listener_handle == udp_listener)
+    {
+      if (p->client != s->handle)
+	return;
+      p->client = SESSION_INVALID_HANDLE;
+      p->cleanup_pending = false;
+      if (p->accepted)
+	workers[s->thread_index].released++;
+      wake (owner (id), id);
+    }
+  else
+    upstream_done (id);
+}
+
+static int
+segment_event (u32 wrk, u64 handle)
+{
+  return 0;
+}
+
+session_cb_vft_t callbacks = {
+  .add_segment_callback = segment_event,
+  .del_segment_callback = segment_event,
+  .session_accept_callback = accept_session,
+  .session_connected_callback = connected,
+  .session_disconnect_callback = disconnected,
+  .session_reset_callback = reset_session,
+  .session_cleanup_callback = cleanup,
+  .half_open_cleanup_callback = half_cleanup,
+  .session_migrate_callback = migrated,
+  .builtin_app_rx_callback = notify_io,
+  .builtin_app_tx_callback = notify_io,
+};
+
+static void
+wake_peer (u32 id, bool active)
+{
+  if (active)
+    wake (owner (id), id);
+  else
+    wake_upstream (id);
+}
+
+static void
+read_block (session_t *s, u32 id, bool active)
+{
+  relay_pair_t *p = &pairs[id];
+  relay_side_t *out = &p->sides[active];
+  if (clib_atomic_load_acq_n (&out->length) || out->eof)
+    return;
+
+  svm_fifo_t *rx = s->rx_fifo;
+  svm_fifo_unset_event (rx);
+  u32 available = svm_fifo_max_dequeue_cons (rx);
+  if (!available)
+    {
+      if (out->fin)
+	{
+	  clib_atomic_store_rel_n (&out->eof, true);
+	  wake_peer (id, active);
+	}
+      return;
+    }
+
+  u32 n = clib_min (available, 16384);
+  if (p->udp)
+    {
+      session_dgram_pre_hdr_t hdr;
+      if (svm_fifo_peek (rx, 0, sizeof (hdr), (u8 *) &hdr) != sizeof (hdr) ||
+	  available < sizeof (session_dgram_hdr_t) ||
+	  hdr.data_length > available - sizeof (session_dgram_hdr_t))
+	return;
+      n = sizeof (session_dgram_hdr_t) + hdr.data_length;
+    }
+  if (n > 65536)
+    {
+      cancel_pair (id);
+      return;
+    }
+  if (n > out->capacity)
+    {
+      if (out->data)
+	clib_mem_free (out->data);
+      out->capacity = max_pow2 (n);
+      out->data = clib_mem_alloc (out->capacity);
+    }
+  if (svm_fifo_dequeue (rx, n, out->data) != n)
+    {
+      cancel_pair (id);
+      return;
+    }
+  if (svm_fifo_needs_deq_ntf (rx, n))
+    {
+      svm_fifo_clear_deq_ntf (rx);
+      if (session_program_transport_io_evt (s->handle, SESSION_IO_EVT_RX))
+	{
+	  cancel_pair (id);
+	  return;
+	}
+    }
+  clib_atomic_store_rel_n (&out->length, n);
+  wake_peer (id, active);
+}
+
+static void
+write_block (session_t *s, u32 id, bool active)
+{
+  relay_pair_t *p = &pairs[id];
+  relay_side_t *in = &p->sides[!active];
+  relay_side_t *side = &p->sides[active];
+  ingress_worker_t *w = &workers[s->thread_index];
+  svm_fifo_t *tx = s->tx_fifo;
+  u32 length = clib_atomic_load_acq_n (&in->length);
+  if (length)
+    {
+      u32 remaining = length - side->offset;
+      u32 space = svm_fifo_max_enqueue_prod (tx);
+      if (!space || (p->udp && space < remaining))
+	{
+	  w->blocked++;
+	  svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
+	  return;
+	}
+      u32 n = clib_min (space, remaining);
+      svm_fifo_seg_t seg = { .data = in->data + side->offset, .len = n };
+      if (svm_fifo_enqueue_segments (tx, &seg, 1, 0) != n)
+	{
+	  cancel_pair (id);
+	  return;
+	}
+      side->offset += n;
+      w->forwarded += n - (p->udp ? sizeof (session_dgram_hdr_t) : 0);
+      if (!active)
+	set_timeout (p, p->udp ? SFDP_TIMEOUT_INDEX (ESTABLISHED) :
+				 SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
+      if (svm_fifo_set_event (tx) && session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX))
+	{
+	  svm_fifo_unset_event (tx);
+	  cancel_pair (id);
+	  return;
+	}
+      if (side->offset < length)
+	{
+	  w->blocked++;
+	  svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
+	  return;
+	}
+      side->offset = 0;
+      clib_atomic_store_rel_n (&in->length, 0);
+      wake_peer (id, active);
+    }
+
+  /* The producer publishes EOF only after its final block was consumed.
+     TCP sends FIN behind data still queued in the destination TX FIFO. */
+  if (!side->shutdown && clib_atomic_load_acq_n (&in->eof))
+    {
+      side->shutdown = true;
+      if (!side->fin)
+	session_half_close (s, 0);
+    }
+  if (side->shutdown && side->eof)
+    session_close (s);
+}
+
+static void
+service_side (u32 id, session_handle_t sh, bool active)
+{
+  relay_pair_t *p = &pairs[id];
+  session_t *s = session_get_from_handle_if_valid (sh);
+  if (!s || s->opaque != id || (s->flags & SESSION_F_APP_CLOSED))
+    return;
+  if (active && p->udp && s->session_state == SESSION_STATE_OPENED)
+    {
+      udp_connection_t *uc = udp_connection_get (s->connection_index, s->thread_index);
+      if (!uc || (uc->flags & UDP_CONN_F_MIGRATED))
+	return; /* The migrate callback will wake the new owner. */
+    }
+  if (s->flags & SESSION_F_IS_MIGRATING)
+    session_migrate_accept (s);
+  if (clib_atomic_load_acq_n (&p->cancelled))
+    {
+      if (p->udp)
+	session_close (s);
+      else
+	session_reset (s);
+      return;
+    }
+  if (!p->relay || s->session_state == SESSION_STATE_TRANSPORT_DELETED)
+    return;
+  read_block (s, id, active);
+  write_block (s, id, active);
+}
+
+static void
+service_owner (u32 id)
+{
+  relay_pair_t *p = &pairs[id];
+  if (!p->used)
+    return;
+  session_handle_t up = clib_atomic_load_acq_n (&p->upstream);
+  if (p->accepted && p->client != SESSION_INVALID_HANDLE)
+    {
+      if (p->connecting && up < UP_DONE)
+	{
+	  p->connecting = false;
+	  set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
+	}
+      if (up == UP_DONE && !p->sides[0].shutdown)
+	clib_atomic_store_rel_n (&p->cancelled, true);
+      service_side (id, p->client, false);
+    }
+  if (p->accepted && p->client == SESSION_INVALID_HANDLE && up != UP_IDLE && up != UP_DONE)
+    {
+      if (!p->sides[0].shutdown)
+	clib_atomic_store_rel_n (&p->cancelled, true);
+      wake_upstream (id);
+    }
+  if (clib_atomic_load_acq_n (&p->cancelled) ||
+      (p->accepted && p->client == SESSION_INVALID_HANDLE))
+    set_timeout (p, ~0);
+
+  if (p->flow_index != ~0 || p->cleanup_pending || (up != UP_IDLE && up != UP_DONE) ||
+      clib_atomic_load_acq_n (&p->half_open) != SESSION_INVALID_HANDLE)
+    return;
+  for (int i = 0; i < 2; i++)
+    if (p->sides[i].data)
+      clib_mem_free (p->sides[i].data);
+  clib_atomic_store_rel_n (&p->upstream, UP_IDLE);
+  clib_atomic_store_rel_n (&p->cancelled, false);
+  clib_memset (&p->client, 0, sizeof (*p) - STRUCT_OFFSET_OF (relay_pair_t, client));
+  vec_add1 (workers[owner (id)].free_slots, id);
+}
+
+VLIB_NODE_FN (relay_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  ingress_worker_t *w = &workers[vm->thread_index];
+  int id = -1;
+  u32 processed = 0;
+  while ((id = clib_interrupt_get_next_and_clear (w->pending, id)) != -1)
+    {
+      relay_pair_t *p = &pairs[id];
+      session_handle_t sh = clib_atomic_load_acq_n (&p->upstream);
+      if (sh == UP_REQUEST && vm->thread_index == transport_cl_thread ())
+	connect_upstream (id);
+      else if (sh == UP_CONNECTING && vm->thread_index == transport_cl_thread () &&
+	       clib_atomic_load_acq_n (&p->cancelled))
+	{
+	  session_handle_t ho = clib_atomic_load_acq_n (&p->half_open);
+	  if (ho != SESSION_INVALID_HANDLE)
+	    {
+	      session_t *s = session_get_from_handle_if_valid (ho);
+	      if (s && s->opaque == id && s->session_state == SESSION_STATE_CONNECTING)
+		session_close (s);
+	    }
+	}
+      else if (sh < UP_DONE && session_thread_from_handle (sh) == vm->thread_index)
+	service_side (id, sh, true);
+      if (owner (id) == vm->thread_index)
+	service_owner (id);
+      processed++;
+    }
+  return processed;
+}
+
+VLIB_REGISTER_NODE (relay_node, static) = {
+  .name = "mihomo-session-relay",
+  .type = VLIB_NODE_TYPE_SCHED,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
+
+/* Explicit integration mode for exercising the transport pair before a
+   protocol adapter selects an upstream. Never infer DIRECT from SESSION. */
+static clib_error_t *
+relay_command (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (unformat (input, "enable"))
+    relay_enabled = true;
+  else if (unformat (input, "disable"))
+    relay_enabled = false;
+  else
+    return clib_error_return (0, "expected enable or disable");
+  return 0;
+}
+
+VLIB_CLI_COMMAND (relay_cli, static) = {
+  .path = "mihomo session relay",
+  .short_help = "mihomo session relay enable|disable (new flows to original destination)",
+  .function = relay_command,
+};
+
+void
+relay_show (vlib_main_t *vm, u32 thread)
+{
+  ingress_worker_t *w = &workers[thread];
+  vlib_cli_output (vm, "thread %u pairs %u blocked %llu forwarded %llu full %llu", thread,
+		   PAIRS_PER_WORKER - vec_len (w->free_slots), w->blocked, w->forwarded, w->full);
+}

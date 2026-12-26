@@ -2,96 +2,18 @@
 
 #include <vnet/plugin/plugin.h>
 #include <vlib/unix/plugin.h>
-#include <vnet/sfdp/sfdp.h>
 #include <vpp/app/version.h>
-#include <vnet/session/application.h>
-#include <vnet/session/application_interface.h>
+#include <mihomo_session/relay.h>
 #include <vnet/tcp/tcp_types.h>
 #include <vnet/tcp/tcp_inlines.h>
+#include <vnet/udp/udp.h>
 
-typedef struct
-{
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  u64 accepted;
-  u64 released;
-} ingress_worker_t;
-
-static ingress_worker_t *workers;
-static session_handle_t listener = SESSION_INVALID_HANDLE;
-static u32 app_index;
+ingress_worker_t *workers;
+session_handle_t listener = SESSION_INVALID_HANDLE;
+session_handle_t udp_listener = SESSION_INVALID_HANDLE;
+u32 app_index;
 static dpo_type_t ingress_type;
-static int (*local_accept) (u32 index);
-
-/* The Session opaque word carries the SFDP slot and low generation bits
-   across the asynchronous accept callback. Reserve the top bit for cleanup. */
-#define INGRESS_ACCEPTED (1u << 31)
-
-static_always_inline u32
-ingress_binding (u32 index, sfdp_session_t *flow)
-{
-  return (index | ((u64) flow->session_version << sfdp_main.log2_sessions)) & ~INGRESS_ACCEPTED;
-}
-
-static int
-ingress_accept (session_t *s)
-{
-  ingress_worker_t *w = &workers[s->thread_index];
-  ASSERT (s->thread_index == vlib_get_thread_index ());
-  u32 index = s->opaque & (sfdp_num_sessions () - 1);
-  sfdp_session_t *flow = sfdp_session_at_index_if_valid (index);
-  if (!flow || flow->owning_thread_index != s->thread_index ||
-      s->opaque != ingress_binding (index, flow) || local_accept (index))
-    return -1;
-  w->accepted++;
-  s->opaque |= INGRESS_ACCEPTED;
-  s->session_state = SESSION_STATE_READY;
-  return 0;
-}
-
-static void
-ingress_close (session_t *s)
-{
-  vnet_disconnect_args_t args = { .handle = session_handle (s), .app_index = app_index };
-  vnet_disconnect_session (&args);
-}
-
-static void
-ingress_cleanup (session_t *s, session_cleanup_ntf_t ntf)
-{
-  if (ntf == SESSION_CLEANUP_SESSION && (s->opaque & INGRESS_ACCEPTED))
-    workers[s->thread_index].released++;
-}
-
-static int
-ingress_rx (session_t *s)
-{
-  /* Keep the original bytes in the bounded receive FIFO for inspection. */
-  svm_fifo_unset_event (s->rx_fifo);
-  return 0;
-}
-
-static int
-ingress_connected (u32 wrk, u32 opaque, session_t *s, session_error_t error)
-{
-  return -1; /* Passive opens only. */
-}
-
-static int
-ingress_segment (u32 wrk, u64 handle)
-{
-  return 0;
-}
-
-static session_cb_vft_t callbacks = {
-  .add_segment_callback = ingress_segment,
-  .del_segment_callback = ingress_segment,
-  .session_accept_callback = ingress_accept,
-  .session_connected_callback = ingress_connected,
-  .session_disconnect_callback = ingress_close,
-  .session_reset_callback = ingress_close,
-  .session_cleanup_callback = ingress_cleanup,
-  .builtin_app_rx_callback = ingress_rx,
-};
+int (*local_accept) (u32 index);
 
 static int
 ingress_attach (void)
@@ -114,21 +36,28 @@ ingress_attach (void)
   if (rv)
     return rv;
 
-  /* A port-zero listener supplies the parent for explicit tcp4-listen
-     delivery. No global interception feature is enabled. */
+  /* Only the policy node delivers packets to these port-zero listeners. */
   vnet_listen_args_t args = { .app_index = attach.app_index, .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   args.sep.is_ip4 = 1;
-  args.sep.transport_proto = TRANSPORT_PROTO_TCP;
-  if ((rv = vnet_listen (&args)))
+  session_handle_t handles[2];
+  for (u32 proto = TRANSPORT_PROTO_TCP; proto <= TRANSPORT_PROTO_UDP; proto++)
     {
-      vnet_app_detach_args_t detach = { .app_index = attach.app_index, .api_client_index = ~0 };
-      vnet_application_detach (&detach);
-      return rv;
+      args.sep.transport_proto = proto;
+      args.sep_ext.transport_flags = proto == TRANSPORT_PROTO_UDP ? TRANSPORT_CFG_F_CONNECTED : 0;
+      if ((rv = vnet_listen (&args)))
+	{
+	  vnet_app_detach_args_t detach = { .app_index = attach.app_index, .api_client_index = ~0 };
+	  vnet_application_detach (&detach);
+	  return rv;
+	}
+      handles[proto] =
+	session_handle (app_listener_get_session (app_listener_get_w_handle (args.handle)));
     }
 
   app_index = attach.app_index;
-  listener = session_handle (app_listener_get_session (app_listener_get_w_handle (args.handle)));
-  vec_validate_aligned (workers, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
+  listener = handles[TRANSPORT_PROTO_TCP];
+  udp_listener = handles[TRANSPORT_PROTO_UDP];
+  relay_init ();
   return 0;
 }
 
@@ -163,21 +92,62 @@ enum
   NEXT_DROP,
   NEXT_LISTEN,
   NEXT_TCP,
+  NEXT_UDP,
 };
+
+static_always_inline u16
+ingress_udp (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip, u32 index)
+{
+  udp_header_t *udp = ip4_next_header (ip);
+  if (udp->checksum && ip4_tcp_udp_compute_checksum (vm, b, ip))
+    return NEXT_DROP;
+  u8 result = SESSION_LOOKUP_RESULT_NONE;
+  transport_connection_t *tc =
+    session_lookup_connection_wt4 (0, &ip->dst_address, &ip->src_address, udp->dst_port,
+				   udp->src_port, TRANSPORT_PROTO_UDP, vm->thread_index, &result);
+  if (result != SESSION_LOOKUP_RESULT_NONE)
+    return NEXT_DROP;
+  if (!tc)
+    {
+      session_t *ls = session_get_from_handle_if_valid (udp_listener);
+      if (!ls || !relay_reserve (index, ip))
+	return NEXT_DROP;
+      udp_connection_t *uc = udp_accept_transparent_ip4 (ls->connection_index, ip);
+      if (!uc)
+	{
+	  relay_unreserve (index);
+	  return NEXT_DROP;
+	}
+      tc = &uc->connection;
+    }
+  if (tc->thread_index != vm->thread_index ||
+      !(udp_connection_from_transport (tc)->cfg_flags & UDP_CFG_F_TRANSPARENT))
+    return NEXT_DROP;
+  session_t *s = session_get (tc->s_index, vm->thread_index);
+  if (s->listener_handle != udp_listener || !relay_bind (index, s))
+    return NEXT_DROP;
+  vlib_buffer_advance (b, sizeof (*ip) + sizeof (*udp));
+  vnet_buffer (b)->udp.session_handle = session_handle (s);
+  return NEXT_UDP;
+}
 
 static_always_inline u16
 ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
 {
   ip4_header_t *ip = vlib_buffer_get_current (b);
-  if (ip->protocol != IP_PROTOCOL_TCP || !session_main_is_enabled () ||
-      sfdp_direction_from_flow_index (b->flow_id) != SFDP_FLOW_FORWARD ||
-      ip4_tcp_udp_compute_checksum (vm, b, ip))
+  if (!session_main_is_enabled () ||
+      sfdp_direction_from_flow_index (b->flow_id) != SFDP_FLOW_FORWARD)
     return NEXT_DROP;
 
   /* The group validated the headers before SFDP. Restore the Session
      lookup context after SFDP's use of the buffer opaque union. */
   vnet_buffer (b)->ip.fib_index = 0;
   vnet_buffer (b)->ip.rx_sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
+  u32 index = sfdp_session_from_flow_index (b->flow_id);
+  if (ip->protocol == IP_PROTOCOL_UDP)
+    return ingress_udp (vm, b, ip, index);
+  if (ip->protocol != IP_PROTOCOL_TCP || ip4_tcp_udp_compute_checksum (vm, b, ip))
+    return NEXT_DROP;
   u32 error = 0;
   tcp_connection_t *tc = tcp_input_lookup_buffer (b, vm->thread_index, &error, 1, 0);
   if (error)
@@ -188,13 +158,7 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
 	  tc->c_thread_index != vm->thread_index || tc->c_s_index == SESSION_INVALID_INDEX)
 	return NEXT_DROP;
       session_t *s = session_get (tc->c_s_index, vm->thread_index);
-      if (s->listener_handle != listener)
-	return NEXT_DROP;
-      u32 index = sfdp_session_from_flow_index (b->flow_id);
-      u32 binding = ingress_binding (index, sfdp_session_at_index (index));
-      if (tc->state == TCP_STATE_SYN_RCVD && s->session_state == SESSION_STATE_CREATED)
-	s->opaque = binding;
-      else if ((s->opaque & ~INGRESS_ACCEPTED) != binding)
+      if (s->listener_handle != listener || !relay_bind (index, s))
 	return NEXT_DROP;
       vnet_buffer (b)->tcp.connection_index = tc->c_c_index;
       return NEXT_TCP;
@@ -204,7 +168,7 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
   if ((tcp->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_FIN | TCP_FLAG_RST)) != TCP_FLAG_SYN)
     return NEXT_DROP;
   session_t *ls = session_get_from_handle_if_valid (listener);
-  if (!ls || ls->session_state != SESSION_STATE_LISTENING)
+  if (!ls || ls->session_state != SESSION_STATE_LISTENING || !relay_reserve (index, ip))
     return NEXT_DROP;
   vnet_buffer (b)->tcp.connection_index = ls->connection_index;
   vnet_buffer (b)->tcp.flags = TCP_STATE_LISTEN;
@@ -228,7 +192,7 @@ VLIB_NODE_FN (mihomo_session_node)
   return frame->n_vectors;
 }
 
-static char *errors[] = { "Invalid TCP packet or unavailable session" };
+static char *errors[] = { "Invalid transport packet or unavailable session" };
 
 VLIB_REGISTER_NODE (mihomo_session_node) = {
   .name = "mihomo-session-ip4",
@@ -236,11 +200,12 @@ VLIB_REGISTER_NODE (mihomo_session_node) = {
   .type = VLIB_NODE_TYPE_INTERNAL,
   .n_errors = ARRAY_LEN (errors),
   .error_strings = errors,
-  .n_next_nodes = 3,
+  .n_next_nodes = 4,
   .next_nodes = {
     [NEXT_DROP] = "error-drop",
     [NEXT_LISTEN] = "tcp4-listen",
     [NEXT_TCP] = "tcp4-input-nolookup",
+    [NEXT_UDP] = "udp4-input-nolookup",
   },
 };
 
@@ -252,11 +217,12 @@ show_ingress (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     {
       ingress_worker_t *w = &workers[i];
       vlib_cli_output (vm, "thread %u accepted %llu released %llu", i, w->accepted, w->released);
+      relay_show (vm, i);
       session_t *s;
       pool_foreach (s, session_main_get_worker (i)->sessions)
 	{
-	  if (s->session_state != SESSION_STATE_READY || s->listener_handle != listener ||
-	      s->session_type != session_type_from_proto_and_ip (TRANSPORT_PROTO_TCP, 1))
+	  if (s->session_state != SESSION_STATE_READY ||
+	      (s->listener_handle != listener && s->listener_handle != udp_listener))
 	    continue;
 	  transport_connection_t *tc = session_get_transport (s);
 	  vlib_cli_output (vm, "thread %u session %u client %U:%u target %U:%u", i,
@@ -295,5 +261,5 @@ VLIB_INIT_FUNCTION (ingress_init) = {
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
-  .description = "Mihomo transparent TCP ingress",
+  .description = "Mihomo transparent IPv4 ingress",
 };

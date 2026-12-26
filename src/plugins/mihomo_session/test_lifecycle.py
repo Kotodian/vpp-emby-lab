@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise both sides of the relay in an isolated no-pci VPP.
+
+Use the same Scapy and PYTHONPATH settings as test_session.py.
+"""
+
+from pathlib import Path
+import re
+import tempfile
+import time
+
+from scapy.all import IP, TCP, UDP, rdpcap, wrpcap
+from test_session import main, setup_policy
+
+
+def lifecycle(api, workers, capacity):
+    cli, check = setup_policy(api)
+    cli("create packet-generator interface pg2")
+    cli("set int ip address pg2 198.51.100.2/24")
+    cli("set int state pg2 up")
+    cli("set ip neighbor pg2 198.51.100.1 02:00:00:00:01:01 static")
+    cli("set sfdp timeout tenant 101 established 1")
+    cli("mihomo session relay enable")
+    client = IP(src="192.0.2.2", dst="198.51.100.1")
+    backend = IP(src="198.51.100.1", dst="198.51.100.2")
+    serial = 0
+
+    def diagnostics():
+        commands = ("show mihomo session", "show session verbose", "show errors")
+        return tuple(cli(c) for c in commands)
+
+    def send(packets, upstream=False, worker=0):
+        nonlocal serial
+        serial += 1
+        name = f"pkt{serial}"
+        path = root / f"{name}.pcap"
+        wrpcap(str(path), packets)
+        cli(
+            f"packet-generator new {{ name {name} worker {worker if workers else 0} "
+            f"limit {len(packets)} node ip4-input "
+            f"interface pg{2 if upstream else 0} pcap {path} }}"
+        )
+        cli(f"packet-generator enable-stream {name}")
+        time.sleep(0.06)
+
+    def capture(interface):
+        path = root / f"pg{interface}-{serial}.pcap"
+        cli(f"packet-generator capture pg{interface} pcap {path}")
+        return path
+
+    def read(interface, path):
+        cli(f"packet-generator capture pg{interface} disable")
+        assert path.exists(), diagnostics()
+        return list(rdpcap(str(path)))
+
+    def wait_empty():
+        deadline = time.monotonic() + 15
+        while True:
+            status = cli("show mihomo session")
+            sessions = cli("show session verbose")
+            if (
+                not re.search(r"pairs [1-9]", status)
+                and not list(api.sfdp_session_dump())
+                and "198.51.100." not in sessions
+                and "192.0.2.2:" not in sessions
+            ):
+                break
+            assert time.monotonic() < deadline, diagnostics()
+            time.sleep(0.05)
+        for accepted, released in re.findall(r"accepted (\d+) released (\d+)", status):
+            assert accepted == released, status
+        assert "outbound local refs 0" in cli("show mihomo flows")
+        print(status)
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        outgoing = capture(2)
+        payloads = [b"abc", bytes(range(256)) * 5, b"last"]
+        for i, payload in enumerate(payloads):
+            send([client / UDP(sport=5000, dport=5353) / payload], worker=1 - i % 2)
+        datagrams = read(2, outgoing)
+        assert [bytes(p[UDP].payload) for p in datagrams] == payloads, diagnostics()
+        (flow,) = api.sfdp_session_dump()
+        assert flow.thread_index == (2 if workers else 0)
+        assert "target 198.51.100.1:5353" in cli("show mihomo session")
+        port = datagrams[0][UDP].sport
+        assert all(p[UDP].sport == port and p[UDP].dport == 5353 for p in datagrams)
+        incoming = capture(1)
+        answer = backend / UDP(sport=5353, dport=port) / b"answer"
+        send([answer], upstream=True, worker=1)
+        (reply,) = read(1, incoming)
+        assert reply[IP].src == client.dst and reply[IP].dst == client.src
+        assert reply[UDP].sport == 5353 and reply[UDP].dport == 5000
+        assert bytes(reply[UDP].payload) == b"answer"
+        wait_empty()
+
+        # Cancel both live endpoints and reuse the previous tuple.
+        send([client / UDP(sport=5000, dport=5353) / b"reuse"], worker=1)
+        assert "target 198.51.100.1:5353" in cli("show mihomo session")
+        check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
+        wait_empty()
+
+        if workers:
+            cli("mihomo session relay disable")
+            send(
+                [
+                    client / UDP(sport=6000 + i, dport=5353) / b"full"
+                    for i in range(140)
+                ],
+                worker=1,
+            )
+            status = cli("show mihomo session")
+            assert "pairs 128 " in status and "full 12" in status, status
+            check(api.sfdp_kill_session(is_all=True))
+            wait_empty()
+            cli("mihomo session relay enable")
+
+        def handshake(sport):
+            incoming = capture(1)
+            send([client / TCP(sport=sport, dport=443, seq=100, flags="S")], worker=1)
+            (synack,) = read(1, incoming)
+            assert synack[TCP].flags == "SA" and synack[TCP].ack == 101
+            ack = (synack[TCP].seq + 1) & 0xFFFFFFFF
+            outgoing = capture(2)
+            send([client / TCP(sport=sport, dport=443, seq=101, ack=ack, flags="A")])
+            (syn,) = read(2, outgoing)
+            assert syn[TCP].flags == "S"
+            return ack, syn[TCP].sport, (syn[TCP].seq + 1) & 0xFFFFFFFF
+
+        send([client / TCP(sport=5099, dport=443, seq=100, flags="S")], worker=1)
+        assert "SYN_RCVD" in cli("show session verbose").replace("SYN-RCVD", "SYN_RCVD")
+        wait_empty()
+        # A rejected TCP option leaves no child. A valid SYN with the
+        # same tuple must be able to retry the reserved SFDP slot.
+        malformed = TCP(sport=5100, dport=443, seq=100, flags="S", dataofs=6)
+        send([client / malformed / b"\x02\x01\x00\x00"], worker=1)
+        (pending,) = api.sfdp_session_dump()
+        assert "192.0.2.2:5100" not in cli("show session verbose")
+        handshake(5100)
+        (retried,) = api.sfdp_session_dump()
+        assert retried.session_id == pending.session_id and retried.state == 1
+        check(api.sfdp_kill_session(is_all=True))
+        wait_empty()
+        # The client handshake succeeded but the upstream never answers.
+        handshake(5101)
+        wait_empty()
+        ack, port, start = handshake(5200)
+
+        def upload(seq, flags="A", data=b"", reply=ack):
+            tcp = TCP(sport=5200, dport=443, seq=seq, ack=reply, flags=flags)
+            return client / tcp / data
+
+        def response(seq, received, flags="A", data=b"", window=65535):
+            tcp = TCP(
+                sport=443, dport=port, seq=seq, ack=(start + received) & 0xFFFFFFFF,
+                flags=flags, window=window,
+            )
+            return backend / tcp / data
+
+        send([response(500, 0, "SA", window=0)], upstream=True)
+        # Fill the upstream TX FIFO while its peer advertises a zero window.
+        data = bytes(range(256)) * 384
+        for first in range(0, len(data), 32768):
+            send(
+                [
+                    upload(101 + offset, "PA", data[offset : offset + 1024])
+                    for offset in range(first, first + 32768, 1024)
+                ]
+            )
+        assert re.search(r"blocked [1-9]", cli("show mihomo session")), diagnostics()
+        received = bytearray()
+        for _ in range(32):
+            outgoing = capture(2)
+            send([response(501, len(received))], upstream=True)
+            for packet in read(2, outgoing):
+                segment = packet[TCP]
+                offset = (segment.seq - start) & 0xFFFFFFFF
+                assert offset <= len(received), (offset, len(received))
+                received.extend(bytes(segment.payload)[len(received) - offset :])
+            if len(received) >= len(data):
+                break
+        assert received == data, (len(received), diagnostics())
+        send([response(501, len(received))], upstream=True)
+        start += len(data)
+        base = 101 + len(data)
+        outgoing = capture(2)
+        send([upload(base, "PA", b"upload")])
+        packets = read(2, outgoing)
+        payload = b"".join(bytes(p[TCP].payload) for p in packets)
+        assert payload == b"upload", diagnostics()
+        send([response(501, 6)], upstream=True)
+        outgoing = capture(2)
+        send([upload(base + 6, "FA")])
+        assert any(p[TCP].flags.F for p in read(2, outgoing)), diagnostics()
+        # The upstream may answer beyond the embryonic timeout.
+        time.sleep(1.2)
+        incoming = capture(1)
+        send([response(501, 7, "PA", b"download")], upstream=True)
+        packets = read(1, incoming)
+        payload = b"".join(bytes(p[TCP].payload) for p in packets)
+        assert payload == b"download", diagnostics()
+        send([upload(base + 7, reply=(ack + 8) & 0xFFFFFFFF)])
+        incoming = capture(1)
+        send([response(509, 7, "FA")], upstream=True)
+        assert any(p[TCP].flags.F for p in read(1, incoming)), diagnostics()
+        send([upload(base + 7, reply=(ack + 9) & 0xFFFFFFFF)])
+        wait_empty()
+
+
+if __name__ == "__main__":
+    main(
+        lifecycle,
+        extra_plugins="plugin mihomo_session_plugin.so { enable }",
+        description=__doc__,
+    )

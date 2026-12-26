@@ -83,9 +83,12 @@ udp_connection_free (udp_connection_t * uc)
 static void
 udp_connection_cleanup (udp_connection_t * uc)
 {
-  transport_release_local_endpoint (TRANSPORT_PROTO_UDP, uc->c_fib_index,
-				    &uc->c_lcl_ip, uc->c_lcl_port);
-  udp_connection_unregister_port (uc->c_lcl_port, uc->c_is_ip4);
+  if (!(uc->cfg_flags & UDP_CFG_F_TRANSPARENT))
+    {
+      transport_release_local_endpoint (TRANSPORT_PROTO_UDP, uc->c_fib_index, &uc->c_lcl_ip,
+					uc->c_lcl_port);
+      udp_connection_unregister_port (uc->c_lcl_port, uc->c_is_ip4);
+    }
   udp_connection_free (uc);
 }
 

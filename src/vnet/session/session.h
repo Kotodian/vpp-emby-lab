@@ -478,31 +478,7 @@ session_evt_alloc_old (session_worker_t * wrk)
   return elt;
 }
 
-/* Pool indices survive relocation. A queued element cannot be recycled until
- * the CL thread has consumed it. Zero ends a batch, ~0 is not linked yet.
- * The consumer yields if a producer was preempted after the exchange. */
-typedef struct
-{
-  u32 head, batch;
-} session_cleanup_queue_t;
-
-static_always_inline void
-session_cleanup_push (session_cleanup_queue_t *q, u32 index, u32 *link, u32 node)
-{
-  clib_atomic_store_relax_n (link, ~0U);
-  u32 prev = __atomic_exchange_n (&q->head, index + 1, __ATOMIC_ACQ_REL);
-  clib_atomic_store_rel_n (link, prev);
-  clib_atomic_fence_rel ();
-  vlib_node_set_interrupt_pending (vlib_get_main_by_index (session_main.transport_cl_thread), node);
-}
-
-static_always_inline void
-session_cleanup_batch (session_cleanup_queue_t *q)
-{
-  if (!q->batch)
-    q->batch = clib_atomic_swap_acq_n (&q->head, 0);
-}
-
+void session_program_cleanup_rpc (void (*fp) (void *), void *arg);
 void session_program_local_evt (session_event_t *evt);
 int session_wrk_handle_mq (session_worker_t *wrk, svm_msg_q_t *mq);
 
@@ -1061,7 +1037,9 @@ ho_session_alloc (void)
 always_inline session_t *
 ho_session_get (u32 ho_index)
 {
-  return session_get (ho_index, transport_cl_thread ());
+  session_handle_tu_t handle = { .thread_index = transport_cl_thread (),
+				 .session_index = ho_index };
+  return session_get_from_handle_safe (handle);
 }
 
 always_inline void
@@ -1166,7 +1144,6 @@ void session_wrk_program_app_wrk_evts (session_worker_t *wrk,
 				       u32 app_wrk_index);
 
 session_t *session_alloc_for_connection (transport_connection_t * tc);
-session_t *session_alloc_for_half_open (transport_connection_t *tc);
 void session_get_original_dst (transport_endpoint_t *i2o_src,
 			       transport_endpoint_t *i2o_dst,
 			       transport_proto_t transport_proto,
@@ -1192,8 +1169,8 @@ session_pool_reserve (void **pool, u32 count, uword size, uword align)
   count += POOL_REALLOC_SAFE_ELT_THRESH;
   if (_pool_free_elts (*pool, size) >= count)
     return true;
-  /* Outside attach the owner only probes its own available space. */
-  if (!vlib_thread_is_main_w_barrier () || (*pool && pool_header (*pool)->max_elts))
+  ASSERT (vlib_thread_is_main_w_barrier ());
+  if (*pool && pool_header (*pool)->max_elts)
     return false;
   _pool_alloc (pool, count, align, 0, size);
   return true;

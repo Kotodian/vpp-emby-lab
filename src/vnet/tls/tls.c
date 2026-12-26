@@ -168,11 +168,6 @@ tls_listener_ctx_get (u32 ctx_index)
 u32
 tls_ctx_half_open_alloc (crypto_engine_type_t engine_type)
 {
-  tls_main_t *tm = &tls_main;
-
-  if (vec_len (tm->postponed_ho_free))
-    tls_flush_postponed_ho_cleanups ();
-
   ASSERT (vlib_get_thread_index () == transport_cl_thread ());
   return tls_ctx_alloc (engine_type);
 }
@@ -307,8 +302,9 @@ tls_notify_app_connected (tls_ctx_t * ctx, session_error_t err)
   if (ctx->c_s_index != SESSION_INVALID_INDEX)
     session_half_open_delete_notify (&ctx->connection);
 
-  if (!err && ctx->connect_deadline &&
-      pool_needs_realloc (session_main_get_worker (ctx->c_thread_index)->sessions))
+  u32 inherited =
+    err ? 0 : session_get_from_handle (ctx->tls_session_handle)->flags & SESSION_F_BOUNDED_CONNECT;
+  if (inherited && pool_needs_realloc (session_main_get_worker (ctx->c_thread_index)->sessions))
     err = SESSION_E_ALLOC;
   if (err)
     {
@@ -333,8 +329,7 @@ tls_notify_app_connected (tls_ctx_t * ctx, session_error_t err)
 
   app_session->app_wrk_index = ctx->parent_app_wrk_index;
   app_session->opaque = ctx->parent_app_api_context;
-  app_session->flags |=
-    session_get_from_handle (ctx->tls_session_handle)->flags & SESSION_F_BOUNDED_CONNECT;
+  app_session->flags |= inherited;
   ctx->c_s_index = app_session->session_index;
 
   if ((err = app_worker_init_connected (app_wrk, app_session)))
@@ -813,6 +808,11 @@ tls_connect (transport_endpoint_cfg_t * tep)
       return SESSION_E_NOCRYPTOENG;
     }
 
+  if (vec_len (tm->postponed_ho_free))
+    tls_flush_postponed_ho_cleanups ();
+  if ((tep->transport_flags & TRANSPORT_CFG_F_BOUNDED_CONNECT) &&
+      (!tls_vfts[engine_type].ctx_available || !tls_vfts[engine_type].ctx_available ()))
+    return SESSION_E_ALLOC;
   ctx_index = tls_ctx_half_open_alloc (engine_type);
   ctx = tls_ctx_half_open_get (ctx_index);
   ctx->tls_ctx_handle = ctx_index;
@@ -1407,7 +1407,19 @@ tls_session_attribute (u32 ctx_handle, clib_thread_index_t thread_index,
   return 0;
 }
 
+static bool
+tls_reserve_client (u32 thread, const transport_client_capacity_t *capacity, u32 *sessions)
+{
+  u8 engine = capacity->crypto_engine;
+  u32 count = capacity->connections + capacity->half_opens;
+  *sessions += count;
+  return engine < vec_len (tls_vfts) && tls_vfts[engine].ctx_reserve &&
+	 tls_vfts[engine].ctx_reserve (thread, count) &&
+	 tp_vfts[TRANSPORT_PROTO_TCP].reserve_client (thread, capacity, sessions);
+}
+
 static const transport_proto_vft_t tls_proto = {
+  .reserve_client = tls_reserve_client,
   .enable = tls_enable,
   .connect = tls_connect,
   .half_close = tls_shutdown,

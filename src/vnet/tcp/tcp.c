@@ -338,8 +338,9 @@ tcp_connection_alloc_w_base (u8 thread_index, tcp_connection_t **base)
   tcp_connection_t *tc;
 
   pool_get_aligned_safe (wrk->connections, tc, CLIB_CACHE_LINE_BYTES);
-  *base = tcp_connection_get (base_index, base_thread);
-  clib_memcpy_fast (tc, *base, sizeof (*tc));
+  if (thread_index == base_thread)
+    *base = tcp_connection_get (base_index, base_thread);
+  tcp_copy_connection (tc, *base);
   tc->c_c_index = tc - wrk->connections;
   tc->c_thread_index = thread_index;
   if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_PROTECTED))
@@ -530,6 +531,8 @@ tcp_session_cleanup_ho (u32 conn_index)
   tc = tcp_ho_connection_get (conn_index);
   wrk = tcp_get_worker (tc->c_thread_index);
   tcp_timer_reset (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN);
+  if (tc->flags & TCP_CONN_BOUNDED)
+    clib_atomic_store_rel_n (&tcp_main.syn_available[conn_index], 0);
   /* The app detached before the connect completed, so the half-open still holds the local port.
    * Once done, the new connection holds it or tcp_connection_cleanup released it */
   if (!(tc->flags & TCP_CONN_HALF_OPEN_DONE))
@@ -899,6 +902,10 @@ tcp_session_open (transport_endpoint_cfg_t * rmt)
   u16 lcl_port;
   int rv;
 
+  if ((rmt->transport_flags & TRANSPORT_CFG_F_BOUNDED_CONNECT) &&
+      pool_needs_realloc (tcp_get_worker (transport_cl_thread ())->connections))
+    return SESSION_E_ALLOC;
+
   /*
    * Allocate local endpoint
    */
@@ -916,6 +923,17 @@ tcp_session_open (transport_endpoint_cfg_t * rmt)
    * Create connection and send SYN
    */
   tc = tcp_half_open_connection_alloc ();
+  if (rmt->transport_flags & TRANSPORT_CFG_F_BOUNDED_CONNECT)
+    {
+      if (!rmt->is_ip4 || tc->c_c_index >= vec_len (tcp_main.syn_available))
+	{
+	  transport_release_local_endpoint (TRANSPORT_PROTO_TCP, rmt->fib_index, &lcl_addr,
+					    lcl_port);
+	  tcp_half_open_connection_free (tc);
+	  return SESSION_E_ALLOC;
+	}
+      tc->flags |= TCP_CONN_BOUNDED;
+    }
   ip_copy (&tc->c_rmt_ip, &rmt->ip, rmt->is_ip4);
   ip_copy (&tc->c_lcl_ip, &lcl_addr, rmt->is_ip4);
   tc->c_rmt_port = rmt->port;
@@ -954,6 +972,7 @@ tcp_session_open (transport_endpoint_cfg_t * rmt)
   tc->syn_deadline = session_connect_deadline (rmt);
   tcp_init_snd_vars (tc);
   tcp_send_syn (tc);
+  tcp_half_open_unclaim (tc);
 
   return tc->c_c_index;
 }
@@ -1415,7 +1434,21 @@ tcp_session_app_rx_evt (transport_connection_t *conn)
   return 0;
 }
 
+static bool
+tcp_reserve_client (u32 thread, const transport_client_capacity_t *capacity, u32 *sessions)
+{
+  u32 count = capacity->connections + capacity->half_opens;
+  *sessions += count;
+  tcp_worker_ctx_t *wrk = tcp_get_worker (thread);
+  if (!session_pool_reserve_aligned (wrk->connections, count, CLIB_CACHE_LINE_BYTES))
+    return false;
+  if (thread == transport_cl_thread ())
+    vec_validate (tcp_main.syn_available, pool_max_len (wrk->connections) - 1);
+  return true;
+}
+
 static const transport_proto_vft_t tcp_proto = {
+  .reserve_client = tcp_reserve_client,
   .enable = vnet_tcp_enable_disable,
   .start_listen = tcp_session_bind,
   .stop_listen = tcp_session_unbind,

@@ -2017,14 +2017,15 @@ tcp_timer_retransmit_syn_handler (tcp_connection_t * tc)
   /* Half-open connection actually moved to established but we were
    * waiting for syn retransmit to pop to call cleanup from the right
    * thread. */
-  if (clib_atomic_load_acq_n (&tc->flags) & TCP_CONN_HALF_OPEN_DONE)
+  u16 flags = clib_atomic_load_acq_n (&tc->flags);
+  if (flags & TCP_CONN_HALF_OPEN_DONE)
     {
       if (tcp_half_open_connection_cleanup (tc))
 	TCP_DBG ("could not remove half-open connection");
       return;
     }
 
-  if (!tcp_half_open_try_claim (tc))
+  if ((flags & TCP_CONN_BOUNDED) && !tcp_syn_try_claim (tc->c_c_index))
     {
       tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN, 1);
       return;

@@ -1444,8 +1444,7 @@ tcp_set_rx_trace_data (tcp_rx_trace_t * t0, tcp_connection_t * tc0,
 {
   if (tc0)
     {
-      clib_memcpy_fast (&t0->tcp_connection, tc0,
-			sizeof (t0->tcp_connection));
+      tcp_copy_connection (&t0->tcp_connection, tc0);
     }
   else
     {
@@ -1869,6 +1868,10 @@ tcp_lookup_listener (vlib_buffer_t * b, u32 fib_index, int is_ip4)
     return 0;
 }
 
+/* tcp.flags normally carries the receive state. This sentinel also
+ * records that input holds a live CL slot until SYN processing ends. */
+#define TCP_SYN_CLAIMED ((u8) ~0)
+
 static void
 tcp46_syn_sent_trace_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
 			    u32 *from, u32 n_bufs)
@@ -1955,7 +1958,7 @@ tcp_input_trace_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 	  if (flags == TCP_STATE_LISTEN)
 	    tc = tcp_listener_get (vnet_buffer (bs[i])->tcp.connection_index);
-	  else if (flags == TCP_STATE_SYN_SENT)
+	  else if (flags == TCP_STATE_SYN_SENT || flags == TCP_SYN_CLAIMED)
 	    tc = tcp_ho_connection_get (vnet_buffer (bs[i])->tcp.connection_index);
 	  else
 	    tc = tcp_worker_connection_get (wrk, vnet_buffer (bs[i])->tcp.connection_index);
@@ -1988,7 +1991,10 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       tcp_connection_t *tc, *new_tc;
       tcp_header_t *tcp;
 
-      tc = tcp_ho_connection_get_if_valid (vnet_buffer (b[0])->tcp.connection_index);
+      u32 index = vnet_buffer (b[0])->tcp.connection_index;
+      tc = vnet_buffer (b[0])->tcp.flags == TCP_SYN_CLAIMED ?
+	     tcp_ho_connection_get (index) :
+	     tcp_ho_connection_get_if_valid (index);
       if (PREDICT_FALSE (tc == 0))
 	{
 	  error = TCP_ERROR_INVALID_CONNECTION;
@@ -2013,13 +2019,13 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			 tcp->src_port != tc->c_rmt_port))
 	{
 	  error = TCP_ERROR_INVALID_CONNECTION;
-	  goto drop;
+	  goto retry;
 	}
 
       if (PREDICT_FALSE (!tcp_ack (tcp) && !tcp_rst (tcp) && !tcp_syn (tcp)))
 	{
 	  error = TCP_ERROR_SEGMENT_INVALID;
-	  goto drop;
+	  goto retry;
 	}
 
       /* SYNs consume sequence numbers */
@@ -2044,14 +2050,14 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      if (!tcp_rst (tcp))
 		tcp_send_reset_w_pkt (tc, b[0], thread_index, is_ip4);
 	      error = TCP_ERROR_RCV_WND;
-	      goto drop;
+	      goto retry;
 	    }
 
 	  /* Make sure ACK is valid */
 	  if (seq_gt (tc->snd_una, ack))
 	    {
 	      error = TCP_ERROR_ACK_INVALID;
-	      goto drop;
+	      goto retry;
 	    }
 	}
 
@@ -2063,9 +2069,10 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	{
 	  /* If ACK is acceptable, signal client that peer is not
 	   * willing to accept connection and drop connection*/
-	  if (tcp_ack (tcp) && tcp_half_open_try_claim (tc))
-	    tcp_rcv_rst (wrk, tc);
 	  error = TCP_ERROR_RST_RCVD;
+	  if (!tcp_ack (tcp))
+	    goto retry;
+	  tcp_rcv_rst (wrk, tc);
 	  goto drop;
 	}
 
@@ -2081,35 +2088,29 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       if (!tcp_syn (tcp))
 	{
 	  error = TCP_ERROR_SEGMENT_INVALID;
-	  goto drop;
+	  goto retry;
 	}
 
       /* Leave a bounded open on its SYN timer if this RX owner cannot
        * accept it without growing its shared pools. */
-      if (PREDICT_FALSE (tc->syn_deadline &&
+      if (PREDICT_FALSE ((tc->flags & TCP_CONN_BOUNDED) &&
 			 (pool_needs_realloc (wrk->connections) ||
 			  pool_needs_realloc (session_main_get_worker (thread_index)->sessions))))
 	{
 	  error = TCP_ERROR_CREATE_SESSION_FAIL;
-	  goto drop;
+	  goto retry;
 	}
 
-      if (!tcp_half_open_try_claim (tc))
-	{
-	  error = TCP_ERROR_SPURIOUS_SYN_ACK;
-	  goto drop;
-	}
       if (tcp_options_parse (tcp, &tc->rcv_opts, 1))
 	{
-	  tcp_half_open_unclaim (tc);
 	  error = TCP_ERROR_OPTIONS;
-	  goto drop;
+	  goto retry;
 	}
 
       /* Valid SYN or SYN-ACK. Move connection from half-open pool to
        * current thread pool. */
       new_tc = tcp_connection_alloc_w_base (thread_index, &tc);
-      new_tc->flags &= ~TCP_CONN_HALF_OPEN_CLAIMED;
+      new_tc->flags &= ~TCP_CONN_BOUNDED;
       new_tc->syn_deadline = 0;
       /* Only the SYN is received here. Data on a SYN-ACK is read below, from
        * rcv_nxt, data on a SYN is left for the peer to retransmit */
@@ -2221,7 +2222,10 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
        * expire and cleanup then */
       if (tcp_half_open_connection_cleanup (tc))
 	__atomic_fetch_or (&tc->flags, TCP_CONN_HALF_OPEN_DONE, __ATOMIC_RELEASE);
+      goto drop;
 
+    retry:
+      tcp_half_open_unclaim (tc);
     drop:
 
       b += 1;
@@ -3125,6 +3129,39 @@ tcp_input_dispatch_buffer (tcp_main_t *tm, tcp_connection_t *tc, vlib_buffer_t *
 
   if (PREDICT_FALSE (error | (tc->cfg_flags & TCP_CFG_F_PROTECTED)))
     tcp_input_dispatch_exception (tc, b, next, error, flags, err_counters);
+  if (PREDICT_FALSE (tc->state == TCP_STATE_SYN_SENT && (tc->flags & TCP_CONN_BOUNDED)))
+    {
+      if (*next == TCP_INPUT_NEXT_SYN_SENT)
+	vnet_buffer (b)->tcp.flags = TCP_SYN_CLAIMED;
+      else
+	tcp_half_open_unclaim (tc);
+    }
+}
+
+static inline transport_connection_t *
+tcp_input_lookup4 (u32 fib_index, ip4_address_t *lcl, ip4_address_t *rmt, u16 lcl_port,
+		   u16 rmt_port, u8 proto, clib_thread_index_t thread, u8 *result)
+{
+  u32 index = SESSION_INVALID_INDEX;
+  transport_connection_t *tc =
+    session_lookup_tcp4 (fib_index, lcl, rmt, lcl_port, rmt_port, thread, result, &index);
+  if (PREDICT_TRUE (index == SESSION_INVALID_INDEX))
+    return tc;
+
+  if (tcp_syn_try_claim (index))
+    {
+      /* A timeout may have recycled this index since the first lookup.
+       * Revalidate publication after acquiring ownership, before using s_index. */
+      tcp_connection_t *ho = tcp_ho_connection_get (index);
+      if (ho->c_fib_index == fib_index && ho->c_lcl_ip4.as_u32 == lcl->as_u32 &&
+	  ho->c_rmt_ip4.as_u32 == rmt->as_u32 && ho->c_lcl_port == lcl_port &&
+	  ho->c_rmt_port == rmt_port &&
+	  session_lookup_half_open_handle (&ho->connection) == (HALF_OPEN_LOOKUP_F_BOUNDED | index))
+	return &ho->connection;
+      tcp_half_open_unclaim (ho);
+    }
+  *result = SESSION_LOOKUP_RESULT_FILTERED;
+  return 0;
 }
 
 always_inline uword
@@ -3159,10 +3196,10 @@ tcp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	CLIB_PREFETCH (b[3]->data, 2 * CLIB_CACHE_LINE_BYTES, LOAD);
       }
 
-      tc0 = tcp_input_lookup_buffer (b[0], thread_index, &error0, is_ip4,
-				     is_nolookup);
-      tc1 = tcp_input_lookup_buffer (b[1], thread_index, &error1, is_ip4,
-				     is_nolookup);
+      tc0 = tcp_input_lookup_buffer_inline (b[0], thread_index, &error0, is_ip4, is_nolookup,
+					    tcp_input_lookup4);
+      tc1 = tcp_input_lookup_buffer_inline (b[1], thread_index, &error1, is_ip4, is_nolookup,
+					    tcp_input_lookup4);
 
       if (PREDICT_TRUE (!tc0 + !tc1 == 0))
 	{
@@ -3217,8 +3254,8 @@ tcp46_input_inline (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  CLIB_PREFETCH (b[1]->data, 2 * CLIB_CACHE_LINE_BYTES, LOAD);
 	}
 
-      tc0 = tcp_input_lookup_buffer (b[0], thread_index, &error0, is_ip4,
-				     is_nolookup);
+      tc0 = tcp_input_lookup_buffer_inline (b[0], thread_index, &error0, is_ip4, is_nolookup,
+					    tcp_input_lookup4);
       if (PREDICT_TRUE (tc0 != 0))
 	{
 	  ASSERT (tcp_lookup_is_valid (tc0, b[0], tcp_buffer_hdr (b[0])));

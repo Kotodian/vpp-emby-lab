@@ -20,14 +20,12 @@ typedef struct local_endpoint_
   transport_endpoint_t ep;
   transport_proto_t proto;
   u32 refcnt;
-  u32 cleanup_next, releases;
 } local_endpoint_t;
 
 typedef struct transport_main_
 {
   transport_endpoint_table_t local_endpoints_table;
   local_endpoint_t *local_endpoints;
-  session_cleanup_queue_t cleanup;
   u32 pending;
   u32 port_allocator_seed;
   u16 port_alloc_max_tries;
@@ -625,10 +623,28 @@ transport_endpoint_free (u32 tepi)
   pool_put_index (tm->local_endpoints, tepi);
 }
 
-bool
-transport_reserve_local_endpoints (u32 count)
+int
+transport_reserve_client (transport_proto_t proto, const transport_client_capacity_t *capacity)
 {
-  return session_pool_reserve_aligned (tp_main.local_endpoints, count, 0);
+  ASSERT (vlib_thread_is_main_w_barrier ());
+  if (proto >= vec_len (tp_vfts) || !tp_vfts[proto].reserve_client)
+    return SESSION_E_NOSUPPORT;
+  u32 ports = capacity->half_opens + capacity->connections * clib_max (1, vlib_num_workers ());
+  if (!session_pool_reserve_aligned (tp_main.local_endpoints, ports, 0))
+    return SESSION_E_ALLOC;
+  /* All pending connections can complete on one RX thread. */
+  transport_client_capacity_t local = *capacity;
+  local.connections += capacity->half_opens;
+  for (u32 i = transport_cl_thread (); i < vlib_get_n_threads (); i++)
+    {
+      local.half_opens = i == transport_cl_thread () ? capacity->half_opens : 0;
+      u32 sessions = 0;
+      if (!tp_vfts[proto].reserve_client (i, &local, &sessions) ||
+	  !session_pool_reserve_aligned (session_main_get_worker (i)->sessions, sessions,
+					 CLIB_CACHE_LINE_BYTES))
+	return SESSION_E_ALLOC;
+    }
+  return 0;
 }
 
 always_inline local_endpoint_t *
@@ -640,67 +656,39 @@ transport_endpoint_alloc (void)
   ASSERT (vlib_get_thread_index () <= transport_cl_thread ());
 
   pool_get_aligned_safe (tm->local_endpoints, lep, 0);
-  lep->releases = 0;
   return lep;
 }
 
 /* Only the control thread mutates the table and the reference count.
  * Each pending release still owns its reference until consumed. */
 static int
-transport_endpoint_put (u32 index, u32 count)
+transport_endpoint_put (u32 index)
 {
   transport_main_t *tm = &tp_main;
   local_endpoint_t *lep = pool_elt_at_index (tm->local_endpoints, index);
-  ASSERT (count && lep->refcnt >= count);
-  lep->refcnt -= count;
-  if (lep->refcnt)
+  ASSERT (lep->refcnt);
+  if (--lep->refcnt)
     return -1;
   transport_endpoint_table_del (&tm->local_endpoints_table, lep->proto, &lep->ep);
   transport_endpoint_free (index);
   return 0;
 }
 
-static vlib_node_registration_t endpoint_cleanup_node;
-
-VLIB_NODE_FN (endpoint_cleanup_node)
-(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+static void
+transport_endpoint_put_rpc (void *arg)
 {
-  transport_main_t *tm = &tp_main;
-  session_cleanup_queue_t *q = &tm->cleanup;
-  ASSERT (vm->thread_index == transport_cl_thread ());
-  session_cleanup_batch (q);
-  u32 n = 0;
-  while (q->batch && n < 32)
-    {
-      u32 index = q->batch - 1;
-      local_endpoint_t *lep = pool_elt_at_index (tm->local_endpoints, index);
-      u32 next = clib_atomic_load_acq_n (&lep->cleanup_next);
-      if (next == ~0U)
-	return n; /* The producer will signal after linking. */
-      q->batch = next;
-      clib_atomic_fetch_sub_relax (&tm->pending, 1);
-      /* Read the link before allowing the next producer to enqueue it. */
-      u32 count = __atomic_exchange_n (&lep->releases, 0, __ATOMIC_ACQ_REL);
-      transport_endpoint_put (index, count);
-      n++;
-    }
-  if (q->batch || clib_atomic_load_acq_n (&q->head))
-    vlib_node_set_interrupt_pending (vm, node->node_index);
-  return n;
-}
+  if (vlib_get_thread_index () != transport_cl_thread ())
+    return session_program_cleanup_rpc (transport_endpoint_put_rpc, arg);
 
-VLIB_REGISTER_NODE (endpoint_cleanup_node, static) = {
-  .name = "transport-endpoint-cleanup",
-  .type = VLIB_NODE_TYPE_SCHED,
-  .state = VLIB_NODE_STATE_INTERRUPT,
-};
+  transport_endpoint_put (pointer_to_uword (arg));
+  clib_atomic_fetch_sub_relax (&tp_main.pending, 1);
+}
 
 int
 transport_release_local_endpoint (u8 proto, u32 fib_index,
 				  ip46_address_t *lcl_ip, u16 port)
 {
   transport_main_t *tm = &tp_main;
-  local_endpoint_t *lep;
   u32 lepi;
 
   lepi = transport_endpoint_lookup (&tm->local_endpoints_table, proto,
@@ -709,14 +697,10 @@ transport_release_local_endpoint (u8 proto, u32 fib_index,
     return -1;
 
   if (vlib_get_thread_index () == transport_cl_thread () || vlib_thread_is_main_w_barrier ())
-    return transport_endpoint_put (lepi, 1);
+    return transport_endpoint_put (lepi);
 
-  lep = &tm->local_endpoints[lepi];
-  if (!clib_atomic_fetch_add (&lep->releases, 1))
-    {
-      clib_atomic_fetch_add_relax (&tm->pending, 1);
-      session_cleanup_push (&tm->cleanup, lepi, &lep->cleanup_next, endpoint_cleanup_node.index);
-    }
+  clib_atomic_fetch_add_relax (&tm->pending, 1);
+  session_program_cleanup_rpc (transport_endpoint_put_rpc, uword_to_pointer (lepi, void *));
   return -1;
 }
 
@@ -905,6 +889,9 @@ transport_alloc_local_endpoint (u8 proto, transport_endpoint_cfg_t * rmt_cfg,
 				ip46_address_t * lcl_addr, u16 * lcl_port)
 {
   transport_endpoint_t *rmt = (transport_endpoint_t *) rmt_cfg;
+  if ((rmt_cfg->transport_flags & TRANSPORT_CFG_F_BOUNDED_CONNECT) &&
+      pool_needs_realloc (tp_main.local_endpoints))
+    return SESSION_E_ALLOC;
   session_error_t error;
   int port;
 

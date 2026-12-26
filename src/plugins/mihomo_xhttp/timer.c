@@ -8,13 +8,11 @@ void
 xh_publish_activity (xh_flow_t *f)
 {
   xh_worker_t *w = xh_worker ();
-  xh_watch_t *watch = &w->watches[f - w->flows];
-  u64 activity = (u64) (f->activity * 1000) + 1;
-  /* A pending GET always predates the first POST. */
-  f64 start = f->get.headers ? f->post_started : f->opened;
-  u64 request = start ? (1ULL << 63) | ((u64) (start * 1000) + 1) : 0;
-  clib_atomic_store_rel_n (&watch->activity, activity);
-  clib_atomic_store_rel_n (&watch->request, request);
+  f64 due = f->activity + XH_IDLE;
+  f64 request = f->get.headers ? f->post_started : f->opened;
+  if (request)
+    due = clib_min (due, request + XH_TIMEOUT);
+  clib_atomic_store_rel_n (&w->deadline_ms[f - w->flows], (u64) (due * 1000) + 1);
 }
 
 void
@@ -115,12 +113,17 @@ VLIB_NODE_FN (xh_timer_node)
   /* VLIB schedules this node on the owner's timing wheel. Consume each
    * bit before calling the client so a reentrant arm survives this pass. */
   w->running = true;
-  foreach_set_bit_index (slot, w->armed)
+  u64 pending = w->armed;
+  while (pending)
     {
+      u64 rest = pending & (~0ULL << w->next_timer);
+      slot = count_trailing_zeros (rest ? rest : pending);
+      pending &= ~(1ULL << slot);
       xh_flow_t *f = &w->flows[slot];
       if (f->due > now)
 	continue;
       w->armed &= ~(1ULL << slot);
+      w->next_timer = (slot + 1) % XH_FLOWS;
       tick (f);
       if (++processed == XH_BATCH)
 	break;

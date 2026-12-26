@@ -21,6 +21,7 @@ session_main_t session_main;
 typedef enum
 {
   SESSION_EVT_RPC,
+  SESSION_EVT_RPC_TRY,
   SESSION_EVT_IO,
   SESSION_EVT_SESSION,
 } session_evt_family_t;
@@ -35,7 +36,7 @@ session_send_evt_to_thread (void *data, u64 args, clib_thread_index_t thread_ind
   svm_msg_q_t *mq;
 
   mq = wrk->vpp_event_queue;
-  if (PREDICT_FALSE (svm_msg_q_lock (mq)))
+  if (PREDICT_FALSE (family == SESSION_EVT_RPC_TRY ? svm_msg_q_try_lock (mq) : svm_msg_q_lock (mq)))
     return -1;
   if (PREDICT_FALSE (svm_msg_q_or_ring_is_full (mq, SESSION_MQ_IO_EVT_RING)))
     {
@@ -44,6 +45,7 @@ session_send_evt_to_thread (void *data, u64 args, clib_thread_index_t thread_ind
     }
   switch (family)
     {
+    case SESSION_EVT_RPC_TRY:
     case SESSION_EVT_RPC:
       ASSERT (evt_type == SESSION_CTRL_EVT_RPC);
       msg = svm_msg_q_alloc_msg_w_ring (mq, SESSION_MQ_IO_EVT_RING);
@@ -78,10 +80,26 @@ session_send_evt_to_thread (void *data, u64 args, clib_thread_index_t thread_ind
 
   svm_msg_q_add_and_unlock (mq, &msg);
 
-  if (PREDICT_FALSE (wrk->state == SESSION_WRK_INTERRUPT))
+  if (PREDICT_FALSE (wrk->state == SESSION_WRK_INTERRUPT ||
+		     (family == SESSION_EVT_RPC_TRY && wrk->state == SESSION_WRK_IDLE)))
     vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
 
   return 0;
+}
+
+/* A cleanup holds its object until the CL worker consumes the RPC. On
+ * contention keep it on the sender's local control list for the next
+ * dispatch. Session snapshots the control tail before invoking callbacks. */
+void
+session_program_cleanup_rpc (void (*fp) (void *), void *arg)
+{
+  if (session_send_evt_to_thread (fp, pointer_to_uword (arg), transport_cl_thread (),
+				  SESSION_CTRL_EVT_RPC, SESSION_EVT_RPC_TRY))
+    {
+      session_event_t evt = { .event_type = SESSION_CTRL_EVT_RPC,
+			      .rpc_args = { .fp = fp, .arg = arg } };
+      session_program_local_evt (&evt);
+    }
 }
 
 /* Deprecated, use session_program_* functions */
@@ -445,46 +463,23 @@ session_half_open_cleanup_notify_custom (session_t *ho, transport_cleanup_cb_fn 
   app_worker_cleanup_ho_notify (app_wrk, ho, cb_fn);
 }
 
-/* A half-open stays allocated until its cleanup notification is consumed.
- * Use that storage as an intrusive mailbox, so cleanup never waits for a
- * shared MQ lock or loses the notification on a full ring. Links are
- * one-based, zero means end and ~0 means the producer is still linking. */
-static session_cleanup_queue_t ho_cleanup;
-static vlib_node_registration_t ho_cleanup_node;
-
-VLIB_NODE_FN (ho_cleanup_node)
-(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+static void
+session_half_open_cleanup_notify_rpc (void *args)
 {
-  ASSERT (vm->thread_index == transport_cl_thread ());
-  session_cleanup_batch (&ho_cleanup);
-  u32 n = 0;
-  while (ho_cleanup.batch && n < 32)
-    {
-      session_t *ho = ho_session_get (ho_cleanup.batch - 1);
-      u32 next = clib_atomic_load_acq_n (&ho->ho_cleanup_next);
-      if (next == ~0U)
-	return n; /* The producer will signal after linking. */
-      ho_cleanup.batch = next;
-      transport_cleanup_cb_fn cb_fn = 0;
-      if (ho->flags & SESSION_F_TPT_INIT_CLOSE)
-	{
-	  transport_connection_t *tc =
-	    transport_get_half_open (session_get_transport_proto (ho), ho->connection_index);
-	  cb_fn = transport_get_cleanup_cb_fn (tc);
-	}
-      session_half_open_cleanup_notify_custom (ho, cb_fn);
-      n++;
-    }
-  if (ho_cleanup.batch || clib_atomic_load_acq_n (&ho_cleanup.head))
-    vlib_node_set_interrupt_pending (vm, node->node_index);
-  return n;
-}
+  if (vlib_get_thread_index () != transport_cl_thread ())
+    return session_program_cleanup_rpc (session_half_open_cleanup_notify_rpc, args);
 
-VLIB_REGISTER_NODE (ho_cleanup_node, static) = {
-  .name = "session-half-open-cleanup",
-  .type = VLIB_NODE_TYPE_SCHED,
-  .state = VLIB_NODE_STATE_INTERRUPT,
-};
+  session_t *ho = ho_session_get (pointer_to_uword (args));
+  transport_cleanup_cb_fn cb_fn = 0;
+  transport_connection_t *tc;
+
+  if (ho->flags & SESSION_F_TPT_INIT_CLOSE)
+    {
+      tc = transport_get_half_open (session_get_transport_proto (ho), ho->connection_index);
+      cb_fn = transport_get_cleanup_cb_fn (tc);
+    }
+  session_half_open_cleanup_notify_custom (ho, cb_fn);
+}
 
 void
 session_half_open_delete_request (transport_connection_t *tc, transport_cleanup_cb_fn cb_fn)
@@ -500,20 +495,22 @@ session_half_open_delete_request (transport_connection_t *tc, transport_cleanup_
     }
   session_set_state (ho, SESSION_STATE_TRANSPORT_DELETED);
 
-  /* The control thread can consume its own notification inline. */
-  if (tc->thread_index == transport_cl_thread ())
+  /* A migrated transport still requires deferred notification, even when
+   * its deletion is initiated on CL (e.g. during application detach). */
+  if (tc->thread_index == transport_cl_thread () &&
+      vlib_get_thread_index () == transport_cl_thread ())
     {
       session_half_open_cleanup_notify_custom (ho, cb_fn);
     }
   else
     {
+      void *args = uword_to_pointer ((uword) tc->s_index, void *);
       if (cb_fn)
 	{
 	  transport_set_cleanup_cb_fn (tc, cb_fn);
 	  ho->flags |= SESSION_F_TPT_INIT_CLOSE;
 	}
-      session_cleanup_push (&ho_cleanup, ho->session_index, &ho->ho_cleanup_next,
-			    ho_cleanup_node.index);
+      session_program_cleanup_rpc (session_half_open_cleanup_notify_rpc, args);
     }
 }
 
@@ -574,38 +571,38 @@ session_alloc_for_connection (transport_connection_t * tc)
   return s;
 }
 
-static session_t *
-session_alloc_for_stream (session_handle_t parent_handle)
+static session_error_t
+session_alloc_for_stream (session_handle_t parent_handle, session_t **stream)
 {
-  session_t *s, *ps;
-  clib_thread_index_t thread_index =
-    session_thread_from_handle (parent_handle);
-
-  ASSERT (thread_index == vlib_get_thread_index ());
-
-  s = session_alloc (thread_index);
-  ps = session_get_from_handle_if_valid (parent_handle);
+  clib_thread_index_t thread_index = session_thread_from_handle (parent_handle);
+  if (thread_index != vlib_get_thread_index ())
+    return SESSION_E_INVALID;
+  session_t *ps = session_get_from_handle_if_valid (parent_handle);
   if (!ps)
-    {
-      session_free (s);
-      return 0;
-    }
-  s->session_type = ps->session_type;
-  s->flags |= ps->flags & SESSION_F_BOUNDED_CONNECT;
+    return SESSION_E_INVALID;
+
+  /* session_alloc can move the pool. Snapshot the inherited fields first. */
+  session_type_t type = ps->session_type;
+  u32 inherited = ps->flags & SESSION_F_BOUNDED_CONNECT;
+  if (inherited && pool_needs_realloc (session_main_get_worker (thread_index)->sessions))
+    return SESSION_E_ALLOC;
+  session_t *s = session_alloc (thread_index);
+  s->session_type = type;
+  s->flags |= inherited;
   s->connection_index = SESSION_INVALID_INDEX;
   /* don't use session_set_state() here because connection index is not valid and elog might assert
    */
   s->session_state = SESSION_STATE_CLOSED;
-
-  return s;
+  *stream = s;
+  return 0;
 }
 
-session_t *
-session_alloc_for_half_open (transport_connection_t *tc)
+static session_t *
+session_alloc_for_half_open (transport_connection_t *tc, u32 reserved)
 {
   session_t *s;
 
-  s = ho_session_alloc ();
+  s = reserved == SESSION_INVALID_INDEX ? ho_session_alloc () : ho_session_get (reserved);
   s->session_type = session_type_from_proto_and_ip (tc->proto, tc->is_ip4);
   s->connection_index = tc->c_index;
   tc->s_index = s->session_index;
@@ -1587,10 +1584,21 @@ session_open_vc (session_endpoint_cfg_t *rmt, session_handle_t *rsh)
   session_t *ho;
   int rv;
 
+  /* Stacked transports open recursively. Reserve this layer's slot before
+   * the next open, so a capacity failure can unwind without a live SYN. */
+  u32 reserved = SESSION_INVALID_INDEX;
+  if (rmt->transport_flags & TRANSPORT_CFG_F_BOUNDED_CONNECT)
+    {
+      if (pool_needs_realloc (session_main_get_worker (transport_cl_thread ())->sessions))
+	return SESSION_E_ALLOC;
+      reserved = ho_session_alloc ()->session_index;
+    }
   tep = session_endpoint_to_transport_cfg (rmt);
   rv = transport_connect (rmt->transport_proto, tep);
   if (rv < 0)
     {
+      if (reserved != SESSION_INVALID_INDEX)
+	session_free (ho_session_get (reserved));
       SESSION_DBG ("Transport failed to open connection.");
       return rv;
     }
@@ -1607,7 +1615,7 @@ session_open_vc (session_endpoint_cfg_t *rmt, session_handle_t *rsh)
    * session on transport notification, and to cleanup the half-open
    * session if the app detaches before connection establishment.
    */
-  ho = session_alloc_for_half_open (tc);
+  ho = session_alloc_for_half_open (tc, reserved);
   ho->app_wrk_index = app_wrk->wrk_index;
   if (rmt->transport_flags & TRANSPORT_CFG_F_BOUNDED_CONNECT)
     ho->flags |= SESSION_F_BOUNDED_CONNECT;
@@ -1616,7 +1624,9 @@ session_open_vc (session_endpoint_cfg_t *rmt, session_handle_t *rsh)
   *rsh = session_handle (ho);
 
   if (!(tc->flags & TRANSPORT_CONNECTION_F_NO_LOOKUP))
-    session_lookup_add_half_open (tc, tc->c_index);
+    session_lookup_add_half_open (
+      tc,
+      (u64) tc->c_index | (ho->flags & SESSION_F_BOUNDED_CONNECT ? HALF_OPEN_LOOKUP_F_BOUNDED : 0));
 
   return 0;
 }
@@ -1666,10 +1676,8 @@ session_open_stream (session_endpoint_cfg_t *sep, session_handle_t *rsh)
   app_wrk = app_worker_get (sep->app_wrk_index);
   tep = session_endpoint_to_transport_cfg (sep);
 
-  /* allocate session and fifos now */
-  s = session_alloc_for_stream (sep->parent_handle);
-  if (PREDICT_FALSE (!s))
-    return SESSION_E_INVALID;
+  if ((rv = session_alloc_for_stream (sep->parent_handle, &s)))
+    return rv;
 
   *rsh = session_handle (s);
   s->app_wrk_index = app_wrk->wrk_index;

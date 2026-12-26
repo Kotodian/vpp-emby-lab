@@ -45,11 +45,16 @@ format_http_time_now (u8 *s, va_list *args)
   return format (s, "%U", format_clib_timebase_time, now);
 }
 
-__clib_export bool
-http_reserve_client_contexts (u32 thread, u32 count)
+static bool
+http_reserve_client (u32 thread, const transport_client_capacity_t *capacity, u32 *sessions)
 {
+  /* A client connection has a parent request and two H2 scheduler heads. */
+  u32 count = 4 * capacity->connections + capacity->half_opens + capacity->streams;
+  *sessions += capacity->connections + capacity->half_opens + capacity->streams;
   return session_pool_reserve_aligned (http_worker_get (thread)->ctx_pool, count,
-				       CLIB_CACHE_LINE_BYTES);
+				       CLIB_CACHE_LINE_BYTES) &&
+	 tp_vfts[TRANSPORT_PROTO_TLS].reserve_client &&
+	 tp_vfts[TRANSPORT_PROTO_TLS].reserve_client (thread, capacity, sessions);
 }
 
 u32
@@ -122,6 +127,10 @@ http_add_postponed_ho_cleanups (u32 ho_hc_index)
 http_ctx_t *
 http_ho_conn_get (u32 ho_hc_index)
 {
+  /* The CL thread keeps the half-open until HO_DONE. Its pool bitmap is
+   * private to CL, even while a remote callback owns the context. */
+  if (vlib_get_thread_index () != transport_cl_thread ())
+    return http_worker_get (transport_cl_thread ())->ctx_pool + ho_hc_index;
   return http_ctx_get_w_thread (ho_hc_index, transport_cl_thread ());
 }
 
@@ -162,12 +171,8 @@ http_flush_postponed_ho_cleanups ()
 static inline u32
 http_ho_conn_alloc (void)
 {
-  http_main_t *hm = &http_main;
   http_ctx_t *ho_hc;
   u32 ho_hc_index;
-
-  if (vec_len (hm->postponed_ho_free))
-    http_flush_postponed_ho_cleanups ();
 
   ASSERT (vlib_get_thread_index () == transport_cl_thread ());
   ho_hc_index = http_ctx_alloc_w_thread (transport_cl_thread ());
@@ -812,8 +817,9 @@ http_ts_connected_callback (u32 http_app_index, u32 ho_hc_index, session_t *ts,
 
   /* One connection and its two HTTP/2 scheduler heads. */
   bool reject = !err && (ts->flags & SESSION_F_BOUNDED_CONNECT) &&
-		pool_free_elts (http_worker_get (ts->thread_index)->ctx_pool) <
-		  POOL_REALLOC_SAFE_ELT_THRESH + 3;
+		(pool_free_elts (http_worker_get (ts->thread_index)->ctx_pool) <
+		   POOL_REALLOC_SAFE_ELT_THRESH + 3 ||
+		 pool_needs_realloc (session_main_get_worker (ts->thread_index)->sessions));
   if (reject)
     err = SESSION_E_ALLOC;
   if (err)
@@ -1234,6 +1240,11 @@ http_connect_connection (session_endpoint_cfg_t *sep)
   app = application_get (app_wrk->app_index);
   cargs->sep_ext.ns_index = app->ns_index;
 
+  if (vec_len (hm->postponed_ho_free))
+    http_flush_postponed_ho_cleanups ();
+  if ((sep->transport_flags & TRANSPORT_CFG_F_BOUNDED_CONNECT) &&
+      pool_needs_realloc (http_worker_get (transport_cl_thread ())->ctx_pool))
+    return SESSION_E_ALLOC;
   ho_hc_index = http_ho_conn_alloc ();
   ho_hc = http_ho_conn_get (ho_hc_index);
   ho_hc->hc_pa_wrk_index = sep->app_wrk_index;
@@ -1342,6 +1353,9 @@ http_connect_stream (u64 parent_handle, u32 *req_index)
       return -1;
     }
 
+  if ((hs->flags & SESSION_F_BOUNDED_CONNECT) &&
+      pool_needs_realloc (http_worker_get (hs->thread_index)->ctx_pool))
+    return SESSION_E_ALLOC;
   rh.as_u32 = hs->connection_index;
   if (rh.version < HTTP_VERSION_2)
     {
@@ -1889,6 +1903,7 @@ http_session_attribute (u32 rh, clib_thread_index_t thread_index, u8 is_get,
 static const transport_proto_vft_t http_proto = {
   .enable = http_transport_enable,
   .connect = http_transport_connect,
+  .reserve_client = http_reserve_client,
   .connect_stream = http_transport_connect_stream,
   .start_listen = http_start_listen,
   .stop_listen = http_stop_listen,

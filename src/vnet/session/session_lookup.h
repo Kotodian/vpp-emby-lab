@@ -13,6 +13,7 @@
 #include <vnet/fib/fib_source.h>
 
 #define HALF_OPEN_LOOKUP_INVALID_VALUE ((u64)~0)
+#define HALF_OPEN_LOOKUP_F_BOUNDED     (1ULL << 32)
 
 typedef enum session_lookup_result_
 {
@@ -37,6 +38,10 @@ __clib_export transport_connection_t *
 session_lookup_connection_wt4 (u32 fib_index, ip4_address_t *lcl, ip4_address_t *rmt, u16 lcl_port,
 			       u16 rmt_port, u8 proto, clib_thread_index_t thread_index,
 			       u8 *is_filtered);
+transport_connection_t *session_lookup_tcp4 (u32 fib_index, ip4_address_t *lcl, ip4_address_t *rmt,
+					     u16 lcl_port, u16 rmt_port,
+					     clib_thread_index_t thread_index, u8 *result,
+					     u32 *bounded_ho);
 __clib_export transport_connection_t *session_lookup_connection4 (u32 fib_index, ip4_address_t *lcl,
 								  ip4_address_t *rmt, u16 lcl_port,
 								  u16 rmt_port, u8 proto);

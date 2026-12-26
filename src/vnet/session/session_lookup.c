@@ -951,11 +951,10 @@ session_lookup_half_open_connection (u64 handle, u8 proto, u8 is_ip4)
  *
  * @return pointer to transport connection, if one is found, 0 otherwise
  */
-transport_connection_t *
-session_lookup_connection_wt4 (u32 fib_index, ip4_address_t *lcl,
-			       ip4_address_t *rmt, u16 lcl_port, u16 rmt_port,
-			       u8 proto, clib_thread_index_t thread_index,
-			       u8 *result)
+always_inline transport_connection_t *
+session_lookup_connection_wt4_inline (u32 fib_index, ip4_address_t *lcl, ip4_address_t *rmt,
+				      u16 lcl_port, u16 rmt_port, u8 proto,
+				      clib_thread_index_t thread_index, u8 *result, u32 *bounded_ho)
 {
   session_table_t *st;
   session_kv4_t kv4;
@@ -988,6 +987,15 @@ session_lookup_connection_wt4 (u32 fib_index, ip4_address_t *lcl,
    * Try half-open connections
    */
   rv = clib_bihash_search_inline_16_8 (&st->v4_half_open_hash, &kv4);
+  if (rv == 0 && (kv4.value & HALF_OPEN_LOOKUP_F_BOUNDED))
+    {
+      /* TCP input must pin this index before dereferencing the CL pool. */
+      if (bounded_ho)
+	*bounded_ho = (u32) kv4.value;
+      else
+	*result = SESSION_LOOKUP_RESULT_WRONG_THREAD;
+      return 0;
+    }
   if (rv == 0)
     return transport_get_half_open (proto, kv4.value & 0xFFFFFFFF);
 
@@ -1020,6 +1028,22 @@ session_lookup_connection_wt4 (u32 fib_index, ip4_address_t *lcl,
     return transport_get_listener (proto, s->connection_index);
 
   return 0;
+}
+
+transport_connection_t *
+session_lookup_connection_wt4 (u32 fib_index, ip4_address_t *lcl, ip4_address_t *rmt, u16 lcl_port,
+			       u16 rmt_port, u8 proto, clib_thread_index_t thread_index, u8 *result)
+{
+  return session_lookup_connection_wt4_inline (fib_index, lcl, rmt, lcl_port, rmt_port, proto,
+					       thread_index, result, 0);
+}
+
+transport_connection_t *
+session_lookup_tcp4 (u32 fib_index, ip4_address_t *lcl, ip4_address_t *rmt, u16 lcl_port,
+		     u16 rmt_port, clib_thread_index_t thread_index, u8 *result, u32 *bounded_ho)
+{
+  return session_lookup_connection_wt4_inline (
+    fib_index, lcl, rmt, lcl_port, rmt_port, TRANSPORT_PROTO_TCP, thread_index, result, bounded_ho);
 }
 
 /**

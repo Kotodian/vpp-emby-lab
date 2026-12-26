@@ -103,23 +103,6 @@ dispatch:
   xh_dispatch (owner, XH_OPEN_CMD + id % XH_FLOWS);
 }
 
-static void
-check_timeout (xh_watch_t *watch, u32 owner, u32 slot, u64 now)
-{
-  u64 activity = clib_atomic_load_acq_n (&watch->activity);
-  u64 request = clib_atomic_load_acq_n (&watch->request);
-  /* Bit 63 distinguishes a pending request from idle activity. */
-  u64 expired;
-  if (request && now >= (request & ~(1ULL << 63)) + XH_TIMEOUT * 1000)
-    expired = request;
-  else if (activity && now >= activity + XH_IDLE * 1000)
-    expired = activity;
-  else
-    return;
-  clib_atomic_store_rel_n (&watch->expired, expired);
-  xh_dispatch (owner, slot);
-}
-
 static bool
 manage (f64 now)
 {
@@ -134,7 +117,9 @@ manage (f64 now)
 	  u32 state = clib_atomic_load_acq_n (&d->state);
 	  if (state == XH_NEW || state == XH_RETRY)
 	    plan_open (d, state == XH_RETRY, now);
-	  check_timeout (&w->watches[i], owner, i, ms);
+	  u64 deadline = clib_atomic_load_acq_n (&w->deadline_ms[i]);
+	  if (deadline && ms >= deadline)
+	    xh_dispatch (owner, i);
 	}
       for (u32 i = 0; i < XH_PARENTS; i++)
 	{

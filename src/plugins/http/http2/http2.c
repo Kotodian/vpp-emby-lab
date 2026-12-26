@@ -3517,7 +3517,7 @@ http2_handle_settings_frame (http_ctx_t *hc, http2_frame_header_t *fh)
       if (hc->flags & HTTP_CONN_F_EXPECT_SERVER_SETTINGS)
 	{
 	  hc->flags &= ~HTTP_CONN_F_EXPECT_SERVER_SETTINGS;
-	  if (hc->connect_deadline)
+	  if (session_get_from_handle (hc->hc_tc_session_handle)->flags & SESSION_F_BOUNDED_CONNECT)
 	    {
 	      if (pool_needs_realloc (wrk->ctx_pool) ||
 		  pool_needs_realloc (session_main_get_worker (hc->c_thread_index)->sessions))
@@ -3525,6 +3525,9 @@ http2_handle_settings_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 		  http2_client_setup_failed (hc, SESSION_E_ALLOC);
 		  return HTTP2_ERROR_INTERNAL_ERROR;
 		}
+	    }
+	  if (hc->connect_deadline)
+	    {
 	      hc->connect_deadline = 0;
 	      http_conn_timer_update (hc);
 	    }

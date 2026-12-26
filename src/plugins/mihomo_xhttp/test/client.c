@@ -17,6 +17,8 @@ typedef struct
 static const mihomo_xhttp_vft_t *api;
 static probe_t probes[128];
 static u32 count;
+static u32 *held;
+static u32 pool_size, held_owner;
 
 static void
 notify (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
@@ -84,6 +86,35 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 	  return clib_error_return (0, "attach failed");
 	}
     }
+  /* Hold spare Session slots under the CLI barrier. Leave exactly enough
+   * for TLS to complete before HTTP receives the connected callback. */
+  u32 thread;
+  if (unformat (input, "pressure %u", &thread))
+    {
+      if (thread >= vlib_get_n_threads () || held)
+	return clib_error_return (0, "invalid pressure owner");
+      session_worker_t *wrk = session_main_get_worker (thread);
+      held_owner = thread;
+      pool_size = pool_max_len (wrk->sessions);
+      while (pool_free_elts (wrk->sessions) > POOL_REALLOC_SAFE_ELT_THRESH)
+	{
+	  session_t *s = session_alloc (thread);
+	  vec_add1 (held, s->session_index);
+	}
+      vlib_cli_output (vm, "held %u", vec_len (held));
+      return 0;
+    }
+  if (unformat (input, "release") && held)
+    {
+      session_worker_t *wrk = session_main_get_worker (held_owner);
+      u32 *index;
+      vec_foreach (index, held)
+	session_free (pool_elt_at_index (wrk->sessions, *index));
+      vec_free (held);
+      if (pool_size != pool_max_len (wrk->sessions))
+	return clib_error_return (0, "session pool grew");
+      return 0;
+    }
   if (unformat (input, "show"))
     {
       for (u32 i = 0; i < count; i++)
@@ -144,7 +175,7 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 VLIB_CLI_COMMAND (test_command, static) = {
   .path = "test mihomo xhttp",
   .short_help = "test mihomo xhttp open <ip4> <port> <hostname> <path> <bytes> [pause] [on "
-		"<worker>] | resume <id> | show [worker]",
+		"<worker>] | resume <id> | show [worker] | pressure <worker> | release",
   .function = test_client,
 };
 

@@ -301,11 +301,7 @@ typedef struct session_
     session_handle_t listener_handle;
 
     /** Index in app worker's half-open table if a half-open */
-    struct
-    {
-      u32 ho_index;
-      u32 ho_cleanup_next; /* One-based link, published by the deleting worker. */
-    };
+    u32 ho_index;
 
     /** Generation of a listener, which tells it from listeners that later reuse its index */
     u32 listener_gen;

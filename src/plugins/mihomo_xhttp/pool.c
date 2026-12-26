@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_xhttp/internal.h>
-#include <vnet/tcp/tcp.h>
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 #include <vppinfra/interrupt.h>
@@ -12,8 +11,6 @@ static u32 app_index;
 
 xh_dial_t *xh_dials;
 u32 xh_connecting;
-typedef bool (*reserve_fn_t) (u32, u32);
-static reserve_fn_t reserve_http, reserve_tls;
 static vlib_node_registration_t xh_owner_node;
 
 void
@@ -39,9 +36,6 @@ xh_drop (session_handle_t handle)
 int
 xh_child (xh_flow_t *f, xh_stream_t *stream)
 {
-  u32 thread = vlib_get_thread_index ();
-  if (pool_needs_realloc (session_main_get_worker (thread)->sessions) || !reserve_http (thread, 1))
-    return SESSION_E_ALLOC;
   u32 context = 2 * (f - xh_worker ()->flows) + (stream == &f->post);
   vnet_connect_args_t a = { .app_index = app_index, .api_context = context };
   a.sep_ext.parent_handle = f->parent->session;
@@ -59,8 +53,7 @@ xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
   mihomo_xhttp_notify_t notify = f->notify;
   u32 slot = f - w->flows;
   w->armed &= ~(1ULL << slot);
-  clib_atomic_store_rel_n (&w->watches[slot].activity, 0);
-  clib_atomic_store_rel_n (&w->watches[slot].request, 0);
+  clib_atomic_store_rel_n (&w->deadline_ms[slot], 0);
   f->notify = 0;
   xh_parent_t *p = f->parent;
   p->members &= ~(1ULL << slot);
@@ -233,17 +226,6 @@ dial (u32 id)
       finish_open (d, XHTTP_TIMEOUT);
       return;
     }
-  u32 thread = vlib_get_thread_index ();
-  if (pool_free_elts (session_main_get_worker (thread)->sessions) <
-	POOL_REALLOC_SAFE_ELT_THRESH + 3 ||
-      pool_needs_realloc (tcp_get_worker (thread)->connections) ||
-      !transport_reserve_local_endpoints (1) || !reserve_http (thread, 1) ||
-      !reserve_tls (thread, 1))
-    {
-      xh_worker ()->stats.allocation_failures++;
-      finish_open (d, XHTTP_FAILED);
-      return;
-    }
   const mihomo_xhttp_endpoint_t *ep = &d->request.endpoint;
   vnet_connect_args_t a = { .app_index = app_index,
 			    .api_context = id,
@@ -308,7 +290,7 @@ VLIB_NODE_FN (xh_owner_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   xh_worker_t *w = xh_worker ();
-  int id = -1;
+  int start = w->last_command, id = start;
   u32 processed = 0;
   while (processed < XH_BATCH && (id = clib_interrupt_get_next_and_clear (w->commands, id)) != -1)
     {
@@ -331,15 +313,15 @@ VLIB_NODE_FN (xh_owner_node)
 	}
       else
 	{
-	  xh_watch_t *watch = &w->watches[id];
-	  u64 stamp = clib_atomic_load_acq_n (&watch->expired);
-	  if (stamp && (stamp == clib_atomic_load_acq_n (&watch->activity) ||
-			stamp == clib_atomic_load_acq_n (&watch->request)))
+	  u64 deadline = clib_atomic_load_relax_n (&w->deadline_ms[id]);
+	  if (deadline && deadline <= (u64) (xh_now () * 1000))
 	    xh_release (&w->flows[id], XHTTP_TIMEOUT);
 	}
       processed++;
     }
-  if (processed == XH_BATCH)
+  /* Continue past the last batch before wrapping to lower numbered work. */
+  w->last_command = id;
+  if (id >= 0 || start >= 0)
     vlib_node_set_interrupt_pending (vm, node->node_index);
   return processed;
 }
@@ -399,35 +381,6 @@ static session_cb_vft_t callbacks = {
   .builtin_app_rx_callback = xh_rx,
 };
 
-/* A SYN can complete on any RX worker. Account for the CL half-opens,
- * the established TCP/TLS/HTTP chain, and the children of active parents. */
-static int
-reserve_pools (void)
-{
-  reserve_http = vlib_get_plugin_symbol ("http_plugin.so", "http_reserve_client_contexts");
-  reserve_tls = vlib_get_plugin_symbol ("tlsopenssl_plugin.so", "openssl_reserve_client_contexts");
-  if (!reserve_http || !reserve_tls)
-    return SESSION_E_NOCRYPTOENG;
-  u32 pending = XH_FLOWS;
-  if (!transport_reserve_local_endpoints (pending + vlib_get_n_threads () * XH_PARENTS))
-    return SESSION_E_ALLOC;
-  for (u32 i = transport_cl_thread (); i < vlib_get_n_threads (); i++)
-    {
-      u32 chains = pending + XH_PARENTS;
-      u32 connecting = i == transport_cl_thread () ? pending : 0;
-      u32 streams = 2 * XH_FLOWS + XH_BATCH;
-      if (!session_pool_reserve_aligned (session_main_get_worker (i)->sessions,
-					 3 * (chains + connecting) + streams,
-					 CLIB_CACHE_LINE_BYTES) ||
-	  !session_pool_reserve_aligned (tcp_get_worker (i)->connections, chains + connecting,
-					 CLIB_CACHE_LINE_BYTES) ||
-	  !reserve_http (i, 4 * chains + connecting + streams) ||
-	  !reserve_tls (i, chains + connecting))
-	return SESSION_E_ALLOC;
-    }
-  return 0;
-}
-
 static int
 attach (void)
 {
@@ -435,7 +388,13 @@ attach (void)
     return 0;
   if (!session_main_is_enabled () || !vlib_thread_is_main_w_barrier ())
     return SESSION_E_INVALID;
-  int rv = reserve_pools ();
+  transport_client_capacity_t capacity = {
+    .connections = XH_PARENTS,
+    .half_opens = XH_FLOWS,
+    .streams = 2 * XH_FLOWS + XH_BATCH,
+    .crypto_engine = CRYPTO_ENGINE_OPENSSL,
+  };
+  int rv = transport_reserve_client (TRANSPORT_PROTO_HTTP, &capacity);
   if (rv)
     return rv;
   u32 pairs = (2 * XH_FLOWS + XH_PARENTS + XH_BATCH) * clib_max (vlib_num_workers (), 1);
@@ -462,6 +421,7 @@ attach (void)
   vec_foreach (w, xh_workers)
     {
       u32 n_dials = w - xh_workers == transport_cl_thread () ? vec_len (xh_dials) : 0;
+      w->last_command = -1;
       clib_interrupt_init (&w->commands, XH_DIAL_CMD + n_dials);
       w->padding_seed = random_default_seed () ^ (w - xh_workers);
       w->stats.max_parents = XH_PARENTS;

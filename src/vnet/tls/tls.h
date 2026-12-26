@@ -170,6 +170,7 @@ typedef struct tls_engine_vft_
   clib_error_t *(*unformat_cfg) (unformat_input_t *input);
   const char *name;
   bool (*ctx_available) (void);
+  bool (*ctx_reserve) (u32 thread, u32 count);
 } tls_engine_vft_t;
 
 __clib_export extern tls_engine_vft_t *tls_vfts;

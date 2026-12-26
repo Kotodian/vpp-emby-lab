@@ -257,6 +257,9 @@ typedef struct _tcp_main
   /** per-worker context */
   tcp_worker_ctx_t *wrk;
 
+  /* Address-stable across connection reuse. Only resized under the main barrier. */
+  u8 *syn_available;
+
   /** vlib buffer size */
   u32 bytes_per_buffer;
 

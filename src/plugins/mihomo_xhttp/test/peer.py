@@ -97,11 +97,12 @@ class Peer:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(root / "cert.pem", root / "key.pem")
         ctx.set_servername_callback(lambda obj, name, context: self.sni.append(name))
-        if mode != "alpn":
+        if mode not in ("alpn", "pressure"):
             ctx.set_alpn_protocols(["h2"])
         self.rx, self.tx = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.tls = ctx.wrap_bio(self.rx, self.tx, server_side=True)
         self.handshake = False
+        self.held = False
 
     def segment(self, flags, data=b""):
         pkt = IP(src="192.0.2.2", dst="192.0.2.1") / TCP(
@@ -143,6 +144,11 @@ class Peer:
                 if self.mode == "refused":
                     rst = self.segment("RA")
                     self.send([rst, rst.copy()])
+                elif self.mode == "duplicate":
+                    # Drop an ACK without SYN, then accept exactly one SYN-ACK.
+                    self.send([self.segment("A")])
+                    syn_ack = self.segment("SA")
+                    self.send([syn_ack, syn_ack.copy()])
                 else:
                     self.send([self.segment("SA")])
                 continue
@@ -157,6 +163,11 @@ class Peer:
                     self.rx.write(payload)
                     self.process()
         packets = []
+        if self.mode == "pressure" and self.tx.pending and not self.handshake and not self.held:
+            owner = 2 if self.worker else 0
+            held = self.cli(f"test mihomo xhttp pressure {owner}")
+            assert re.search(r"held [1-9]", held), held
+            self.held = True
         while self.tx.pending:
             packets.append(self.segment("PA", self.tx.read(1200)))
         if fin:
@@ -171,7 +182,7 @@ class Peer:
             if not self.handshake:
                 self.tls.do_handshake()
                 self.handshake = True
-                if self.mode not in ("alpn", "settings"):
+                if self.mode not in ("alpn", "pressure", "settings"):
                     assert self.tls.selected_alpn_protocol() == "h2"
                     slots = 2 if self.mode == "quota" else 5
                     self.tls.write(frame(4, payload=pack("!HIHI", 3, slots, 4, 8192)))
@@ -238,7 +249,7 @@ class Peer:
                 self.sequences[path] = 0
                 if self.mode == "status":
                     self.tls.write(frame(1, 5, stream, b"\x8d"))
-                elif self.mode == "reset":
+                elif self.mode in ("reset", "duplicate"):
                     self.tls.write(frame(3, 0, stream, pack("!I", 8)))
                 elif self.mode != "timeout":
                     self.tls.write(frame(1, 4, stream, b"\x88"))
@@ -443,17 +454,20 @@ def exercise(api, root, mode, worker):
             assert list(peer.uploads.values()) == [pattern(17)]
         if mode in ("alpn", "chain", "name"):
             assert not peer.preface and not peer.buf
-        if mode == "alpn":
+        if mode in ("alpn", "pressure"):
             peer.until(lambda: peer.handshake)
             assert peer.tls.selected_alpn_protocol() is None
+            if mode == "pressure":
+                assert peer.held and not peer.preface and not peer.buf
+                cli("test mihomo xhttp release")
         if mode == "settings":
             assert peer.preface and peer.tls.selected_alpn_protocol() == "h2"
         if mode == "quota":
             assert peer.preface and not peer.gets
-        if mode in ("timeout", "status", "reset", "idle", "post-timeout"):
+        if mode in ("timeout", "status", "reset", "duplicate", "idle", "post-timeout"):
             assert len(peer.gets) == 1
     assert peer.sni == ([] if mode in ("stall", "refused") else [host]), peer.sni
-    if mode == "ok":
+    if mode in ("ok", "pressure"):
         # HTTP flushes postponed half-open cleanups on the next dial.
         # Reconnect in this instance and require bounded deferred state.
         drain(peer, cli, show)
@@ -462,7 +476,8 @@ def exercise(api, root, mode, worker):
         peer.capture = root / "again.pcap"
         cli(f"packet-generator capture pg0 pcap {peer.capture}")
         cli("test mihomo xhttp open 192.0.2.2 443 test.example lab?ed=2048 17")
-        peer.until(lambda: "id 2 owner " in show() and "event 4 " in show())
+        expected = 2 if mode == "ok" else 1
+        peer.until(lambda: re.search(rf"id {expected} owner \d+ event 4 ", show()))
         assert list(peer.uploads.values()) == [pattern(17)]
     drain(peer, cli, show)
 
@@ -546,7 +561,7 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path)
     modes = [
         "ok", "reuse", "name", "chain", "alpn", "quota", "status", "reset", "refused",
-        "timeout", "stall", "settings", "burst", "boundary", "post-timeout", "idle",
+        "timeout", "stall", "settings", "burst", "boundary", "post-timeout", "idle", "pressure", "duplicate",
     ]
     parser.add_argument("--case", choices=modes)
     parser.add_argument("--workers", type=int, choices=[0, 2], default=0)

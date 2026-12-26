@@ -143,6 +143,8 @@ tls_ctx_t *
 openssl_ctx_get_w_thread (u32 ctx_index, u8 thread_index)
 {
   openssl_ctx_t **ctx;
+  if (thread_index != vlib_get_thread_index ())
+    return &openssl_main.ctx_pool[thread_index][ctx_index]->ctx;
   ctx = pool_elt_at_index (openssl_main.ctx_pool[thread_index], ctx_index);
   return &(*ctx)->ctx;
 }
@@ -1279,7 +1281,7 @@ openssl_get_client_ssl_ctx (clib_thread_index_t thread_index,
 	   om->default_dtls_client_ssl_ctx[thread_index];
 }
 
-__clib_export bool
+static bool
 openssl_reserve_client_contexts (u32 thread, u32 count)
 {
   if (!session_pool_reserve_aligned (openssl_main.ctx_pool[thread], count, 0))
@@ -2180,6 +2182,7 @@ openssl_unformat_cfg (unformat_input_t *input)
 
 const static tls_engine_vft_t openssl_engine = {
   .ctx_available = openssl_ctx_available,
+  .ctx_reserve = openssl_reserve_client_contexts,
   .ctx_alloc = openssl_ctx_alloc,
   .ctx_alloc_w_thread = openssl_ctx_alloc_w_thread,
   .ctx_free = openssl_ctx_free,

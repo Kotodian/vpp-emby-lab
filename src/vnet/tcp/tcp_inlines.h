@@ -129,25 +129,38 @@ tcp_ao_get (tcp_connection_t *tc)
   return p->keys ? p : 0;
 }
 
-/* The SYN timer and another RX thread may see the same bounded open.
- * Claim it once, without spinning. The losing side drops a duplicate
- * response or reschedules the timer for cleanup on the CL thread. */
-always_inline bool
-tcp_half_open_try_claim (tcp_connection_t *tc)
+/* CL owns the half-open timer wheel even while another worker completes
+ * the SYN. Exclude those mutable fields from both migration and tracing. */
+always_inline void
+tcp_copy_connection (tcp_connection_t *dst, const tcp_connection_t *src)
 {
-  if (!tc->syn_deadline)
-    return true;
-  u16 flags = clib_atomic_load_acq_n (&tc->flags);
-  return !(flags & (TCP_CONN_HALF_OPEN_CLAIMED | TCP_CONN_HALF_OPEN_DONE)) &&
-	 __atomic_compare_exchange_n (&tc->flags, &flags, flags | TCP_CONN_HALF_OPEN_CLAIMED, false,
-				      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+  if (src->c_thread_index == vlib_get_thread_index () || !(src->flags & TCP_CONN_BOUNDED))
+    {
+      clib_memcpy_fast (dst, src, sizeof (*dst));
+      return;
+    }
+  const uword tail = STRUCT_OFFSET_OF (tcp_connection_t, segs_in);
+  clib_memcpy_fast (dst, src, STRUCT_OFFSET_OF (tcp_connection_t, timers));
+  clib_memset (dst->timers, 0xff, sizeof (dst->timers));
+  dst->pending_timers = 0;
+  clib_memcpy_fast ((u8 *) dst + tail, (const u8 *) src + tail, sizeof (*dst) - tail);
+}
+
+/* The lookup can race a timeout. Claim outside the connection pool so
+ * even a stale index cannot touch recycled storage. A duplicate response
+ * loses immediately. Only CL publishes a new SYN after initialization. */
+always_inline bool
+tcp_syn_try_claim (u32 index)
+{
+  return index < vec_len (tcp_main.syn_available) &&
+	 clib_atomic_swap_acq_n (&tcp_main.syn_available[index], 0);
 }
 
 always_inline void
 tcp_half_open_unclaim (tcp_connection_t *tc)
 {
-  if (tc->syn_deadline)
-    __atomic_fetch_and (&tc->flags, (u16) ~TCP_CONN_HALF_OPEN_CLAIMED, __ATOMIC_RELEASE);
+  if (tc->flags & TCP_CONN_BOUNDED)
+    clib_atomic_store_rel_n (&tcp_main.syn_available[tc->c_c_index], 1);
 }
 
 always_inline tcp_connection_t *
@@ -159,6 +172,8 @@ tcp_ho_connection_get_if_valid (u32 conn_index)
 always_inline tcp_connection_t *
 tcp_ho_connection_get (u32 conn_index)
 {
+  if (vlib_get_thread_index () != transport_cl_thread ())
+    return tcp_get_worker (transport_cl_thread ())->connections + conn_index;
   return tcp_connection_get (conn_index, transport_cl_thread ());
 }
 
@@ -473,8 +488,8 @@ tcp_update_time_now (tcp_worker_ctx_t *wrk)
 }
 
 always_inline tcp_connection_t *
-tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
-			 u8 is_ip4, u8 is_nolookup)
+tcp_input_lookup_buffer_inline (vlib_buffer_t *b, u8 thread_index, u32 *error, u8 is_ip4,
+				u8 is_nolookup, typeof (session_lookup_connection_wt4) *lookup4)
 {
   u32 fib_index = vnet_buffer (b)->ip.fib_index;
   int n_advance_bytes, n_data_bytes, tcp_hdr_bytes;
@@ -505,11 +520,8 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
 	}
 
       if (!is_nolookup)
-	tc = session_lookup_connection_wt4 (fib_index, &ip4->dst_address,
-					    &ip4->src_address, tcp->dst_port,
-					    tcp->src_port,
-					    TRANSPORT_PROTO_TCP, thread_index,
-					    &result);
+	tc = lookup4 (fib_index, &ip4->dst_address, &ip4->src_address, tcp->dst_port, tcp->src_port,
+		      TRANSPORT_PROTO_TCP, thread_index, &result);
     }
   else
     {
@@ -567,6 +579,13 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
   *error = result ? TCP_ERROR_NONE + result : *error;
 
   return tcp_get_connection_from_transport (tc);
+}
+
+always_inline tcp_connection_t *
+tcp_input_lookup_buffer (vlib_buffer_t *b, u8 thread_index, u32 *error, u8 is_ip4, u8 is_nolookup)
+{
+  return tcp_input_lookup_buffer_inline (b, thread_index, error, is_ip4, is_nolookup,
+					 session_lookup_connection_wt4);
 }
 
 /**

@@ -129,7 +129,7 @@ typedef enum tcp_cfg_flag_
   _ (SMALL_RWND_SENT, "Small RWND sent")                                                           \
   _ (TLP_PENDING, "TLP outcome pending")                                                           \
   _ (HALF_CLOSED, "App half-closed")                                                               \
-  _ (HALF_OPEN_CLAIMED, "Half-open completion in progress")
+  _ (BOUNDED, "Bounded active open")
 
 typedef enum tcp_connection_flag_bits_
 {

@@ -66,13 +66,6 @@ typedef struct
   bool ready, readable, writable, failed, cancelled;
 } xh_flow_t;
 
-/* Main echoes the observed activity or request timestamp. The owner
- * discards it on activity, response completion or slot reuse. */
-typedef struct
-{
-  u64 activity, request, expired;
-} xh_watch_t;
-
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
@@ -81,7 +74,10 @@ typedef struct
   u32 padding_seed;
   void *commands;
   u64 armed;
-  xh_watch_t watches[XH_FLOWS];
+  /* Owner publishes one deadline, main requests a local recheck. */
+  u64 deadline_ms[XH_FLOWS];
+  int last_command;
+  u32 next_timer;
   bool running;
   mihomo_xhttp_stats_t stats;
 } xh_worker_t;

@@ -5,6 +5,13 @@
 
 #include <mihomo/mihomo.h>
 
+typedef enum
+{
+  MIHOMO_NEXT_DROP,
+  MIHOMO_NEXT_SFDP,
+  MIHOMO_N_NEXT,
+} mihomo_next_t;
+
 typedef struct
 {
   u32 index;

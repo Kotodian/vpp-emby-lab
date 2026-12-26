@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise IPv4 flow bindings in a private VPP with DPDK no-pci.
 
-From the repository root, run with a native CMake build of dpdk and mihomo:
+From the repository root, run with a native CMake build of dpdk, acl, sfdp_services and mihomo:
 PYTHONPATH=src/vpp-api/python python3 src/plugins/mihomo/test_flow.py build-root/build-m01
 Append --workers 2 to inject reverse traffic on a different worker.
 
+Reserve one SFDP tenant and unique context per policy table, both with the
+table ID. Configure both service chains before sending traffic and drain
+sessions before removing the tenant. Keep SFDP interface input disabled.
 Both directions enter policy table 101. Traffic outside a Mihomo DPO bypasses
-the bindings. TCP and UDP share an idle timer policy, without TCP state tracking.
+the bindings. SFDP owns lookup, handoff and L4 lifecycle.
 Fragments drop before classification. Other protocols use the current selection.
 """
 
@@ -40,7 +43,9 @@ def check_flows(api, workers):
         cli(f"packet-generator enable-stream {stream}")
         time.sleep(0.05)
         actual = tx() - before
-        assert actual == expected, (stream, actual, cli("show mihomo flows"))
+        if expected is not None:
+            assert actual == expected, (stream, actual, cli("show mihomo flows"))
+        return actual
 
     cli("ip table add 101")
     cli("create packet-generator interface pg0")
@@ -70,46 +75,135 @@ def check_flows(api, workers):
 
     for name, protocol, port in (
         ("old", "UDP", 4321),
-        ("new", "TCP", 4321),
-        ("full", "UDP", 4322),
+        ("new", "UDP", 4322),
+        ("tcp", "TCP", 4321),
+        ("overflow", "UDP", 9876),
     ):
+        flags = "SYN" if protocol == "TCP" else ""
+        limit = 1 if protocol == "TCP" else 3
         cli(
-            f"packet-generator new {{ name {name} limit 3 node ip4-input "
+            f"packet-generator new {{ name {name} limit {limit} node ip4-input "
             f"size 64-64 interface pg0 data {{ {protocol}: 192.0.2.2 -> 198.51.100.1 "
-            f"{protocol}: {port} -> 1234 incrementing 100 }} }}"
+            f"{protocol}: {port} -> 1234 {flags} incrementing 100 }} }}"
         )
     cli(
         f"packet-generator new {{ name back limit 3 worker {int(workers > 0)} "
         "node ip4-input size 64-64 interface pg0 data { UDP: 198.51.100.1 "
         "-> 192.0.2.2 UDP: 1234 -> 4321 incrementing 100 } }"
     )
+    for name, data in (
+        ("first", "UDP: 192.0.2.2 -> 198.51.100.1 mf UDP: 1111 -> 1234"),
+        ("later", "UDP: 192.0.2.2 -> 198.51.100.1 fragment id 1 offset 16"),
+        ("outside", "UDP: 192.0.2.2 -> 203.0.113.1 UDP: 1111 -> 1234"),
+        ("other", "GRE: 192.0.2.2 -> 198.51.100.1"),
+    ):
+        cli(
+            f"packet-generator new {{ name {name} limit 3 node ip4-input "
+            f"size 64-64 interface pg0 data {{ {data} incrementing 100 }} }}"
+        )
+
+    for name, data in (
+        ("synack", "198.51.100.1 -> 192.0.2.2 TCP: 1234 -> 4321 SYN ACK"),
+        ("ack", "192.0.2.2 -> 198.51.100.1 TCP: 4321 -> 1234 ACK"),
+    ):
+        cli(
+            f"packet-generator new {{ name {name} limit 1 node ip4-input "
+            f"size 64-64 interface pg0 data {{ TCP: {data} incrementing 100 }} }}"
+        )
+
+    def sessions():
+        return list(api.sfdp_session_dump())
+
+    def wait_empty():
+        deadline = time.monotonic() + 5
+        while sessions():
+            assert time.monotonic() < deadline, sessions()
+            time.sleep(0.05)
+        print(cli("show mihomo flows"))
+
     send("old", 3)
+    cli("sfdp tenant add 101 context 101")
+    for direction in ("forward", "reverse"):
+        cli(
+            f"set sfdp services tenant 101 sfdp-l4-lifecycle mihomo-output-ip4 {direction}"
+        )
+    for timeout in ("embryonic", "established"):
+        cli(f"set sfdp timeout tenant 101 {timeout} 2")
+    send("outside", 0)
+    send("first", 0)
+    send("later", 0)
+    send("other", 3)
+    assert not sessions()
+    send("old", 3)
+    (old,) = sessions()
+    print(old)
+    assert old.tenant_id == 101 and old.protocol == 17
+    assert old.keys[0].context_id == 101 and old.keys[0].init_port == 4321
     check(api.mihomo_group_select(group="media", outbound="deny"))
     check(api.mihomo_group_member_add_del(is_add=False, group="media", outbound="allow"))
     check(api.mihomo_outbound_add_del(is_add=False, name="allow"), -155)
     time.sleep(1.1)
     send("back", 3)
+    (back,) = sessions()
+    assert back.session_id == old.session_id and back.thread_index == old.thread_index
     time.sleep(1.1)
-    send("old", 3)  # Only the reverse packet could have kept this binding alive.
+    send("old", 3)
     send("new", 0)
-    send("full", 0)
+    assert len(sessions()) == 2
     send("old", 3)
     stats = cli("show mihomo flows")
     print(stats)
-    assert "active 2 limit 2" in stats and "full 3" in stats
-    assert "reverse 3" in stats and "outbound allow refs 1" in stats
-    assert "outbound deny refs 1" in stats
+    assert "outbound allow refs 1" in stats and "outbound deny refs 1" in stats
     if workers:
-        assert re.search(r"handoff [1-9]", stats)
-
-    time.sleep(2.3)
-    stats = cli("show mihomo flows")
-    print(stats)
-    assert "active 0 limit 2" in stats and "outbound deny refs 0" in stats
+        errors = cli("show errors")
+        print(errors)
+        assert re.search(r"sfdp-lookup-ip4.*remote flow", errors)
+    wait_empty()
+    assert "outbound deny refs 0" in cli("show mihomo flows")
     check(api.mihomo_outbound_add_del(is_add=False, name="allow"))
     send("back", 0)
     send("old", 0)
+    (fresh,) = sessions()
+    print(fresh)
+    assert fresh.session_id != old.session_id
+    if not workers:
+        assert fresh.session_idx == old.session_idx
     assert "outbound deny refs 1" in cli("show mihomo flows")
+    check(api.sfdp_kill_session(session_index=fresh.session_idx, is_all=False))
+    wait_empty()
+    assert "outbound deny refs 0" in cli("show mihomo flows")
+    send("tcp", 0)
+    (tcp,) = sessions()
+    assert tcp.protocol == 6
+    check(api.mihomo_outbound_add_del(is_add=True, name="allow", action=1))
+    check(api.mihomo_group_member_add_del(is_add=True, group="media", outbound="allow"))
+    check(api.mihomo_group_select(group="media", outbound="allow"))
+    send("synack", 0)
+    send("ack", 0)
+    (established,) = sessions()
+    assert established.session_id == tcp.session_id and established.state == 1
+    assert "outbound deny refs 1" in cli("show mihomo flows")
+    check(api.sfdp_kill_session(is_all=True))
+    wait_empty()
+
+    cli(
+        "packet-generator new { name fill limit 40 node ip4-input size 64-64 "
+        "interface pg0 data { UDP: 192.0.2.2 -> 198.51.100.1 "
+        "UDP: 5000-5039 -> 1234 incrementing 100 } }"
+    )
+    forwarded = send("fill", None)
+    active = len(sessions())
+    print("active", active, cli("show errors"))
+    # Per-thread caches can reserve slots on the other worker.
+    assert forwarded == active and 30 <= active <= 32
+    assert f"outbound allow refs {active}" in cli("show mihomo flows")
+    send("overflow", 0)
+    assert "table overflow" in cli("show errors")
+    assert len(sessions()) == active
+    send("fill", active)
+    check(api.sfdp_kill_session(is_all=True))
+    wait_empty()
+    assert "outbound allow refs 0" in cli("show mihomo flows")
 
 
 def main():
@@ -128,9 +222,11 @@ socksvr {{ socket-name {runtime}/api.sock }}
 statseg {{ socket-name {runtime}/stats.sock }}
 buffers {{ page-size 4K }}
 plugins {{ path {plugins} plugin default {{ disable }}
+          plugin acl_plugin.so {{ enable }} plugin sfdp_services_plugin.so {{ enable }}
           plugin dpdk_plugin.so {{ enable }} plugin mihomo_plugin.so {{ enable }} }}
 dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {tag} }}
-mihomo {{ max-flows 2 idle-timeout 2 }}
+sfdp {{ sessions-log2 5 tenants-log2 4 sessions-per-thread-cache-log2 1
+       eviction-sessions-margin 0 timer-interval 0.02 }}
 """
         if args.workers:
             main_cpu, first, second = sorted(os.sched_getaffinity(0))[:3]

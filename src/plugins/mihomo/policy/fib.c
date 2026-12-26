@@ -49,7 +49,6 @@ mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name)
   dpo_id_t rule_dpo = DPO_INVALID;
   pool_get_zero (mm->rules, rule);
   rule->key = key;
-  rule->generation = ++mm->rule_generation;
   dpo_set (&group_dpo, mm->group_type, DPO_PROTO_IP4, *gid);
   dpo_stack (mm->rule_type, DPO_PROTO_IP4, &rule->next, &group_dpo);
   dpo_reset (&group_dpo);

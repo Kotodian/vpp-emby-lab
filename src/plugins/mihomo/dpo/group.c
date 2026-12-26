@@ -34,8 +34,8 @@ VLIB_REGISTER_NODE (mihomo_group_node) = {
   .format_trace = format_mihomo_trace,
   .vector_size = sizeof (u32),
   .type = VLIB_NODE_TYPE_INTERNAL,
-  .n_next_nodes = 1,
-  .next_nodes = { [0] = "ip4-drop" },
+  .n_next_nodes = MIHOMO_N_NEXT,
+  .next_nodes = { [MIHOMO_NEXT_DROP] = "ip4-drop", [MIHOMO_NEXT_SFDP] = "sfdp-lookup-ip4" },
 };
 
 void

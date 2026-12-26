@@ -37,7 +37,6 @@ typedef struct
 typedef struct
 {
   mihomo_rule_key_t key;
-  u32 generation;
   u32 locks;
   dpo_id_t next;
 } mihomo_rule_t;
@@ -49,7 +48,6 @@ typedef struct
   mihomo_outbound_t *outbounds;
   uword *outbound_by_name;
   mihomo_rule_t *rules;
-  u32 rule_generation;
   uword *rule_by_key;
   fib_source_t source;
   dpo_type_t group_type;

@@ -40,9 +40,6 @@ VLIB_NODE_FN (mihomo_rule_node)
       vlib_buffer_t *b = buffers[i];
       u32 id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
       mihomo_rule_t *rule = &mihomo_main.rules[id];
-      /* A handoff can span a control-plane update and pool index reuse. */
-      vnet_buffer2 (b)->unused[0] = id;
-      vnet_buffer2 (b)->unused[1] = rule->generation;
       mihomo_trace (vm, node, b, id, rule->next.dpoi_index);
       vnet_buffer (b)->ip.adj_index[VLIB_TX] = rule->next.dpoi_index;
       nexts[i] = rule->next.dpoi_next_node;

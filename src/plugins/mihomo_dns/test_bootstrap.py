@@ -36,13 +36,22 @@ def check_dns(client, runtime, workers):
         return result.reply
 
     def counters():
-        output = cli("show node mihomo-dns-input counters verbose")
+        output = cli("show node mihomo-dns-rx counters verbose")
         return {
             (int(thread), name): int(count)
             for name, thread, count in re.findall(
-                r"\b(local|handoff|handoff_drop)\s+\d+\s+(\d+)\s+(\d+)", output
+                r"\b(local|remote)\s+\d+\s+(\d+)\s+(\d+)", output
             )
         }
+
+    def udp_counts():
+        output = cli("show node udp4-input counters verbose")
+        counts = {}
+        for name in ("enqueued", "fifo_full"):
+            rows = re.findall(rf"\b{name}\s+\d+\s+\d+\s+(\d+)", output)
+            assert len(rows) == workers + 1, output
+            counts[name] = sum(map(int, rows))
+        return counts
 
     def timer_calls():
         output = cli("show node mihomo-dns-sched verbose")
@@ -139,6 +148,8 @@ def check_dns(client, runtime, workers):
         if start:
             cli(f"packet-generator enable-stream {name}")
 
+    assert configure().retval < 0
+    cli("session enable")
     assert not stats().enabled
     assert api.mihomo_dns_resolve(name="node.example").retval < 0
     assert configure("0.0.0.0").retval < 0
@@ -177,14 +188,14 @@ def check_dns(client, runtime, workers):
     respond(old)
     wait_for(lambda: stats().late == 1)
     assert resolve(poll=True).state == 1
-    # With capacity one, worker 1 must send this response to worker 0.
+    # With capacity one, worker 1 must notify worker 0 to read the reply.
     previous = counters()
     respond(new, worker=int(workers > 0))
     wait_for(lambda: stats().resolved == 2)
     assert resolve(poll=True).state == 2
     if workers:
         current = counters()
-        assert current[2, "handoff"] == previous[2, "handoff"] + 1
+        assert current[2, "remote"] == previous[2, "remote"] + 1
         assert current[1, "local"] == previous[1, "local"] + 1
         assert current[0, "local"] == current[2, "local"] == 0
     assert configure("192.0.2.54").retval == 0
@@ -229,30 +240,36 @@ def check_dns(client, runtime, workers):
         assert local_after[thread, "local"] - local_before[thread, "local"] == (
             1 if workers else 2
         )
-        assert local_after[thread, "handoff"] == local_before[thread, "handoff"]
+        assert local_after[thread, "remote"] == local_before[thread, "remote"]
     cli(f"packet-generator delete reply{responses - 1}")
     cli(f"packet-generator delete reply{responses}")
-    if workers:
-        # One handoff slot forces a partial enqueue for a full PG frame.
-        index = re.search(r"(\d+)\s+mihomo-dns-input\b", cli("show handoff"))[1]
-        cli(f"set handoff queue index {index} size 32")
     before = stats()
+    udp_before = udp_counts()
     respond(node, copies=2048, worker=int(workers > 0), start=False)
     respond(peer, copies=2048, start=False)
     cli("packet-generator enable-stream")
 
     def accounted():
-        current = stats()
-        late = current.late - before.late
-        handoff = current.handoff_drops - before.handoff_drops
-        dropped = current.queue_drops - before.queue_drops
-        return late + handoff + dropped == 4096
+        udp = udp_counts()
+        consumed = stats().late - before.late
+        return (
+            consumed == udp["enqueued"] - udp_before["enqueued"]
+            and consumed + udp["fifo_full"] - udp_before["fifo_full"] == 4096
+        )
 
     wait_for(accounted)
+    consumed = stats().late - before.late
+    print(f"4096 duplicates: {consumed} consumed, {4096 - consumed} FIFO drops")
     if workers:
-        assert stats().handoff_drops > before.handoff_drops
         assert counters()[0, "local"] == 0
+        for thread in (1, 2):
+            assert counters()[thread, "remote"] > local_after[thread, "remote"]
+    assert stats().handoff_drops == stats().queue_drops == 0
     assert stats().queued == 0
+    # The same FIFO must deliver another datagram after the burst drains.
+    respond(node, worker=int(workers > 0))
+    wait_for(lambda: stats().late == before.late + consumed + 1)
+    cli(f"packet-generator delete reply{responses}")
     cli("packet-generator enable-stream")
     assert api.mihomo_dns_config(enable=False).retval == 0
     cli("packet-generator disable-stream")
@@ -270,11 +287,14 @@ def check_dns(client, runtime, workers):
     time.sleep(0.85)
     state = stats()
     assert state.timeouts == 2 and state.pending == 0 and state.in_use == 1
-    # A live long TTL should wake only for ring cascades and commands.
+    # Only the short timeout should wake the owner during the long TTL.
     wakes = timer_calls() - calls
-    assert 0 < wakes < 32, wakes
-    hit = resolve(poll=True)
-    assert hit.state == 2 and hit.remaining_ms > 2_147_483_640_000
+    assert 0 < wakes <= 4, wakes
+    calls = timer_calls()
+    for _ in range(8):
+        hit = resolve(poll=True)
+        assert hit.state == 2 and hit.remaining_ms > 2_147_483_640_000
+    assert timer_calls() == calls
 
     # Pipeline diagnostics across disable. Each context must receive one
     # snapshot or an explicit EAGAIN if the barrier canceled the command.
@@ -333,6 +353,7 @@ def check_dns(client, runtime, workers):
     time.sleep(1.1)
     assert stats().expired == 2 and stats().in_use == 0
     assert api.mihomo_dns_config(enable=False).retval == 0
+    assert "mihomo-dns" not in cli("show app")
     print(f"long TTL and pending timeout: {wakes} scheduler calls in 850 ms")
     print(stats())
 

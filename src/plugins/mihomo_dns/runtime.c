@@ -2,50 +2,63 @@
 
 #include <mihomo_dns/resolver.h>
 
-bool
-bootstrap_encode_name (const char *name, u8 *wire)
+#include <sys/random.h>
+
+/* Keep recent IDs out of circulation across slot reuse and reconfiguration. */
+static int
+bootstrap_new_id (bootstrap_worker_t *worker, u16 *id)
 {
-  u32 len = strnlen (name, 254);
-  if (!len || len == 254)
-    return false;
-  if (name[len - 1] == '.')
-    len--;
-  u32 start = 0;
-  for (u32 i = 0; i <= len; i++)
+  for (int attempt = 0; attempt < 8; attempt++)
     {
-      if (i == len || name[i] == '.')
+      if (!worker->available)
 	{
-	  if (i == start || i - start > 63 || name[start] == '-' || name[i - 1] == '-')
-	    return false;
-	  wire[start] = i - start;
-	  start = i + 1;
-	  continue;
+	  if (getrandom (worker->random_ids, sizeof (worker->random_ids), GRND_NONBLOCK) !=
+	      sizeof (worker->random_ids))
+	    return VNET_API_ERROR_SYSCALL_ERROR_1;
+	  worker->available = ARRAY_LEN (worker->random_ids);
 	}
-      u8 c = dns_lower (name[i]);
-      if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-')
-	return false;
-      wire[i + 1] = c;
+      u16 candidate = worker->random_ids[--worker->available];
+      u32 i;
+      for (i = 0; i < ARRAY_LEN (worker->recent); i++)
+	if (worker->recent[i] == candidate)
+	  break;
+      if (i == ARRAY_LEN (worker->recent) && !hash_get (worker->by_id, candidate))
+	{
+	  worker->recent[worker->cursor++] = candidate;
+	  *id = candidate;
+	  return 0;
+	}
     }
-  wire[len + 1] = 0;
-  return true;
+  return VNET_API_ERROR_LIMIT_EXCEEDED;
 }
 
-/* The wheel processes its current slot on the next tick. Round the
-   absolute deadline up, accounting for that slot. Keep each interval
-   within half a revolution of the outer ring, even across a carry. */
-static u32
-timer_ticks (bootstrap_worker_t *worker, f64 deadline)
-{
-  f64 ticks = (deadline - worker->wheel->last_run_time) / BOOTSTRAP_TICK;
-  return (u32) clib_clamp (__builtin_ceil (ticks) - 1, 1.0, (f64) (1 << 23));
-}
-
+/* One SCHED timer per owner. A group's lower bound may be stale after a
+   removal or extension. Only revisit its live slots when that bound is due. */
 static void
-start_timer (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
+set_deadline (bootstrap_worker_t *worker, bootstrap_entry_t *entry, f64 deadline)
 {
-  /* Timer ID zero leaves the expired user handle equal to the pool index. */
-  entry->timer = tw_timer_start_4t_3w_256sl (worker->wheel, entry - worker->entries, 0,
-					     timer_ticks (worker, entry->deadline));
+  u32 index = entry - worker->entries;
+  bootstrap_group_t *group = &worker->groups[index / uword_bits];
+  uword bit = (uword) 1 << (index % uword_bits);
+  if (entry->deadline == group->due && entry->deadline)
+    group->due = 0; /* Recompute the previous minimum on the next dispatch. */
+  if (deadline)
+    {
+      if (!group->occupied || deadline < group->due)
+	group->due = deadline;
+      group->occupied |= bit;
+    }
+  else
+    group->occupied &= ~bit;
+
+  /* A zero wakeup means SCHED is running or already interrupted. */
+  if (worker->wakeup &&
+      ((deadline && deadline < worker->wakeup) || entry->deadline == worker->wakeup))
+    {
+      worker->wakeup = 0;
+      vlib_node_set_interrupt_pending (vlib_get_main (), mihomo_dns_sched_node.index);
+    }
+  entry->deadline = deadline;
 }
 
 static void
@@ -58,6 +71,7 @@ finish_request (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 static void
 release_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 {
+  set_deadline (worker, entry, 0);
   hash_unset_mem (worker->by_name, entry->name);
   pool_put (worker->entries, entry);
 }
@@ -65,7 +79,7 @@ release_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 static void
 expire_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 {
-  if (entry->state == MIHOMO_DNS_PENDING)
+  if (entry->state == MIHOMO_DNS_STATE_PENDING)
     {
       finish_request (worker, entry);
       worker->timeouts++;
@@ -75,84 +89,50 @@ expire_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
   release_entry (worker, entry);
 }
 
-/* A lookup or packet can reach its precise deadline before wheel dispatch. */
-void
-bootstrap_timeout (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
+static f64
+expire_due (bootstrap_worker_t *worker, f64 now)
 {
-  tw_timer_stop_4t_3w_256sl (worker->wheel, entry->timer);
-  expire_entry (worker, entry);
+  f64 next = CLIB_F64_MAX;
+  u32 i, slot;
+  vec_foreach_index (i, worker->groups)
+    {
+      bootstrap_group_t *group = &worker->groups[i];
+      if (!group->occupied)
+	continue;
+      if (group->due <= now)
+	{
+	  group->due = CLIB_F64_MAX;
+	  foreach_set_bit_index (slot, group->occupied)
+	    {
+	      bootstrap_entry_t *entry = pool_elt_at_index (worker->entries, i * uword_bits + slot);
+	      if (entry->deadline <= now)
+		expire_entry (worker, entry);
+	      else
+		group->due = clib_min (group->due, entry->deadline);
+	    }
+	}
+      next = clib_min (next, group->due);
+    }
+  return next;
 }
 
-static void
-advance_timers (bootstrap_worker_t *worker, f64 now)
+bootstrap_entry_t *
+bootstrap_pending (bootstrap_worker_t *worker, u16 id, ip4_address_t source, const u8 *name,
+		   f64 now)
 {
-  tw_timer_wheel_4t_3w_256sl_t *wheel = worker->wheel;
-  if (!pool_elts (worker->entries))
-    {
-      /* No elapsed idle ticks to replay on the first new request. */
-      wheel->last_run_time = now;
-      wheel->next_run_time = now + BOOTSTRAP_TICK;
-      return;
-    }
-
-  u32 *expired;
-  if (PREDICT_FALSE (now - wheel->last_run_time > 1.0))
-    {
-      /* A suspended worker could otherwise replay unbounded empty ticks.
-	 Rebase the live timers in place after a long scheduling pause. */
-      wheel->last_run_time = now;
-      wheel->next_run_time = now + BOOTSTRAP_TICK;
-      bootstrap_entry_t *entry;
-      vec_reset_length (wheel->expired_timer_handles);
-      pool_foreach (entry, worker->entries)
-	{
-	  if (entry->deadline <= now)
-	    {
-	      tw_timer_stop_4t_3w_256sl (wheel, entry->timer);
-	      vec_add1 (wheel->expired_timer_handles, entry - worker->entries);
-	    }
-	  else
-	    tw_timer_update_4t_3w_256sl (wheel, entry->timer,
-					 timer_ticks (worker, entry->deadline));
-	}
-      expired = wheel->expired_timer_handles;
-    }
-  else
-    expired = tw_timer_expire_timers_4t_3w_256sl (wheel, now);
-
-  /* Expiration already freed the timer handles. Drain the entire batch
-     synchronously before a new query can reuse any released pool slot. */
-  u32 *index;
-  vec_foreach (index, expired)
+  uword *index = hash_get (worker->by_id, id);
+  if (index)
     {
       bootstrap_entry_t *entry = pool_elt_at_index (worker->entries, *index);
-      if (entry->deadline <= now)
-	expire_entry (worker, entry);
-      else
-	start_timer (worker, entry);
+      if (entry->source.as_u32 == source.as_u32 && !strcmp ((char *) name, (char *) entry->name))
+	{
+	  if (entry->deadline > now)
+	    return entry;
+	  expire_entry (worker, entry);
+	}
     }
-  vec_reset_length (expired);
-}
-
-/* This compact geometry has no occupancy bitmap. Only the remaining fast
-   slots can expire before the next slow-ring cascade (at most 256 slots). */
-static f64
-next_wakeup (tw_timer_wheel_4t_3w_256sl_t *wheel, f64 now)
-{
-  u32 first = wheel->current_index[TW_TIMER_RING_FAST];
-  u32 slot = first;
-  while (slot < ARRAY_LEN (wheel->w[TW_TIMER_RING_FAST]))
-    {
-      u32 head = wheel->w[TW_TIMER_RING_FAST][slot].head_index;
-      if (wheel->timers[head].next != head)
-	break;
-      slot++;
-    }
-  f64 due = wheel->last_run_time + (slot - first + 1) * BOOTSTRAP_TICK;
-  /* VLIB rounds to the nearest tick, while the wheel truncates elapsed
-     ticks. Wake one VLIB tick beyond the boundary to avoid a second wake. */
-  f64 delay = clib_max (due, wheel->next_run_time) - now;
-  return clib_max (delay, 0.0) + 1.0 / VLIB_TW_TICKS_PER_SECOND;
+  worker->late++;
+  return 0;
 }
 
 void
@@ -162,21 +142,16 @@ bootstrap_complete (vlib_main_t *vm, bootstrap_worker_t *worker, bootstrap_entry
   finish_request (worker, entry);
   if (!ttl || ttl > 0x7fffffff)
     {
-      tw_timer_stop_4t_3w_256sl (worker->wheel, entry->timer);
       worker->failed++;
       release_entry (worker, entry);
     }
   else
     {
       entry->address = address;
-      entry->state = MIHOMO_DNS_READY;
-      entry->deadline = vlib_time_now (vm) + ttl;
-      tw_timer_update_4t_3w_256sl (worker->wheel, entry->timer,
-				   timer_ticks (worker, entry->deadline));
+      entry->state = MIHOMO_DNS_STATE_READY;
+      set_deadline (worker, entry, vlib_time_now (vm) + ttl);
       worker->resolved++;
     }
-  /* Coalesce timer changes across a whole input frame. */
-  vlib_node_set_interrupt_pending (vm, mihomo_dns_sched_node.index);
 }
 
 int
@@ -190,19 +165,18 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
     }
 
   f64 now = vlib_time_now (vm);
-  advance_timers (worker, now);
   uword *index = hash_get_mem (worker->by_name, name);
   bootstrap_entry_t *entry = index ? pool_elt_at_index (worker->entries, *index) : 0;
   if (entry && entry->deadline <= now)
     {
-      bootstrap_timeout (worker, entry);
+      expire_entry (worker, entry);
       entry = 0;
     }
   if (entry)
     {
       if (!lookup_only)
 	{
-	  if (entry->state == MIHOMO_DNS_PENDING)
+	  if (entry->state == MIHOMO_DNS_STATE_PENDING)
 	    worker->joined++;
 	  else
 	    worker->hits++;
@@ -212,6 +186,9 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
     {
       if (lookup_only)
 	return 0;
+      /* A new name can need an expired slot before SCHED dispatch. */
+      if (pool_elts (worker->entries) == worker->capacity && worker->wakeup <= now)
+	expire_due (worker, now);
       if (pool_elts (worker->entries) == worker->capacity)
 	{
 	  worker->full++;
@@ -219,18 +196,19 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
 	}
       pool_get_zero (worker->entries, entry);
       clib_memcpy (entry->name, name, sizeof (entry->name));
-      int rv = bootstrap_send (vm, worker, entry);
+      int rv = bootstrap_new_id (worker, &entry->id);
+      if (!rv)
+	rv = bootstrap_send (vm, entry);
       if (rv)
 	{
 	  pool_put (worker->entries, entry);
 	  worker->send_errors++;
 	  return rv;
 	}
-      entry->state = MIHOMO_DNS_PENDING;
+      entry->state = MIHOMO_DNS_STATE_PENDING;
       hash_set_mem (worker->by_name, entry->name, entry - worker->entries);
       hash_set (worker->by_id, entry->id, entry - worker->entries);
-      entry->deadline = now + bootstrap.timeout_ms * 1e-3;
-      start_timer (worker, entry);
+      set_deadline (worker, entry, now + bootstrap.timeout_ms * 1e-3);
       worker->queries++;
       worker->pending++;
       worker->peak = clib_max (worker->peak, pool_elts (worker->entries));
@@ -253,10 +231,7 @@ mihomo_dns_resolve (vlib_main_t *vm, const char *name, bool lookup_only,
     return VNET_API_ERROR_FEATURE_DISABLED;
   if (!vm || vm != vlib_get_main () || !name || !bootstrap_encode_name (name, wire))
     return VNET_API_ERROR_INVALID_VALUE;
-  int rv = bootstrap_lookup (vm, wire, lookup_only, result);
-  if (!rv && !lookup_only && result->state == MIHOMO_DNS_PENDING)
-    vlib_node_set_interrupt_pending (vm, mihomo_dns_sched_node.index);
-  return rv;
+  return bootstrap_lookup (vm, wire, lookup_only, result);
 }
 
 VLIB_NODE_FN (mihomo_dns_sched_node)
@@ -265,11 +240,11 @@ VLIB_NODE_FN (mihomo_dns_sched_node)
   bootstrap_worker_t *worker = &bootstrap.workers[vm->thread_index];
   if (!worker->capacity)
     return 0;
-  bootstrap_run_commands (vm, worker);
+  worker->wakeup = 0;
   f64 now = vlib_time_now (vm);
-  advance_timers (worker, now);
-  if (pool_elts (worker->entries))
-    vlib_node_schedule (vm, node->node_index, next_wakeup (worker->wheel, now));
+  worker->wakeup = expire_due (worker, now);
+  if (worker->wakeup != CLIB_F64_MAX)
+    vlib_node_schedule (vm, node->node_index, worker->wakeup - now);
   return 0;
 }
 

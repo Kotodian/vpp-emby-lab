@@ -3,12 +3,12 @@
 option version = "0.1.0";
 import "vnet/ip/ip_types.api";
 
-/** Enable with a unicast IPv4 server (UDP/53, table 0), 1..4096 names
+/** Enable VPP Session first. Configure a unicast IPv4 server (UDP/53, table 0), 1..4096 names
     and 1..60000 ms timeout. Changing configuration flushes all entries.
     Capacity is divided among packet threads, remainder first. Peak sums
     per-thread high-water marks since configuration. Counters are cumulative.
-    Queued and queue_drops describe diagnostic commands. Handoff drops count
-    misdirected packets rejected by the destination worker queue. */
+    Queued and queue_drops describe diagnostic commands. The legacy handoff_drops
+    field is zero. Session FIFO congestion is counted by udp4-input fifo_full. */
 autoreply define mihomo_dns_config
 {
   u32 client_index;

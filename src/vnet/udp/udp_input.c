@@ -53,7 +53,7 @@ typedef enum
 } udp_input_next_t;
 
 always_inline void
-udp_input_inc_counter (vlib_main_t * vm, u8 is_ip4, u8 evt, u8 val)
+udp_input_inc_counter (vlib_main_t * vm, u8 is_ip4, u8 evt, u16 val)
 {
   if (is_ip4)
     vlib_node_increment_counter (vm, udp4_input_node.index, evt, val);

@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo/mihomo.h>
-#include <vlib/unix/plugin.h>
 #include <vnet/dpo/drop_dpo.h>
 #include <vnet/dpo/lookup_dpo.h>
 
@@ -41,13 +40,9 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action)
 					LOOKUP_TABLE_FROM_CONFIG, &parent);
   else if (action == MIHOMO_ACTION_REJECT)
     dpo_copy (&parent, drop_dpo_get (DPO_PROTO_IP4));
-  else if (action == MIHOMO_ACTION_SESSION)
+  else if (action == MIHOMO_ACTION_SESSION && mm->session_get_dpo)
     {
-      int (*get_dpo) (dpo_id_t *) =
-	vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_get_dpo");
-      if (!get_dpo)
-	return VNET_API_ERROR_UNSUPPORTED;
-      int rv = get_dpo (&parent);
+      int rv = mm->session_get_dpo (&parent);
       if (rv)
 	return rv;
     }

@@ -151,9 +151,6 @@ mihomo_session_get_dpo (dpo_id_t *parent)
   if (!session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
   if (!local_accept)
-    local_accept =
-      vlib_get_plugin_symbol ("sfdp_services_plugin.so", "sfdp_tcp_check_local_accept");
-  if (!local_accept)
     return VNET_API_ERROR_UNSUPPORTED;
   if (listener == SESSION_INVALID_HANDLE && ingress_attach ())
     return VNET_API_ERROR_INIT_FAILED;
@@ -287,6 +284,7 @@ ingress_init (vlib_main_t *vm)
   };
   static const char *const ip4_nodes[] = { "mihomo-session-ip4", 0 };
   static const char *const *const nodes[DPO_PROTO_NUM] = { [DPO_PROTO_IP4] = ip4_nodes };
+  local_accept = vlib_get_plugin_symbol ("sfdp_services_plugin.so", "sfdp_tcp_check_local_accept");
   ingress_type = dpo_register_new_type (&vft, nodes);
   return 0;
 }

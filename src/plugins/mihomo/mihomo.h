@@ -72,6 +72,7 @@ typedef struct
   fib_source_t source;
   dpo_type_t group_type;
   dpo_type_t rule_type;
+  int (*session_get_dpo) (dpo_id_t *parent);
 } mihomo_main_t;
 
 extern mihomo_main_t mihomo_main;

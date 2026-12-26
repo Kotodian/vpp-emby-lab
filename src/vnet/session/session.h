@@ -503,27 +503,7 @@ session_cleanup_batch (session_cleanup_queue_t *q)
     q->batch = clib_atomic_swap_acq_n (&q->head, 0);
 }
 
-__clib_export int session_program_transport_io_evt (session_handle_tu_t sh,
-						    session_evt_type_t evt_type);
-
-/* Keep the MQ scheduling order for ordinary sessions. A bounded builtin
- * connection has its complete transport stack on the calling thread. */
-static_always_inline void
-session_program_builtin_io_evt (session_t *s, session_evt_type_t type)
-{
-  if (!(s->flags & SESSION_F_BOUNDED_CONNECT))
-    {
-      session_program_transport_io_evt (s->handle, type);
-      return;
-    }
-  ASSERT (s->thread_index == vlib_get_thread_index ());
-  session_worker_t *wrk = session_main_get_worker (s->thread_index);
-  session_evt_elt_t *elt = session_evt_alloc_new (wrk);
-  elt->evt = (session_event_t){ .event_type = type, .session_index = s->session_index };
-  if (PREDICT_FALSE (wrk->state == SESSION_WRK_INTERRUPT))
-    vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
-}
-
+void session_program_local_evt (session_event_t *evt);
 int session_wrk_handle_mq (session_worker_t *wrk, svm_msg_q_t *mq);
 
 __clib_export session_t *session_alloc (clib_thread_index_t thread_index);
@@ -628,6 +608,8 @@ __clib_export int session_send_io_evt_to_thread_custom (void *data,
 							session_evt_type_t evt_type);
 __clib_export int session_program_tx_io_evt (session_handle_tu_t sh, session_evt_type_t evt_type);
 __clib_export int session_program_rx_io_evt (session_handle_tu_t sh);
+__clib_export int session_program_transport_io_evt (session_handle_tu_t sh,
+						    session_evt_type_t evt_type);
 __clib_export void session_send_rpc_evt_to_thread (clib_thread_index_t thread_index, void *fp,
 						   void *rpc_args);
 __clib_export void session_send_rpc_evt_to_thread_force (clib_thread_index_t thread_index, void *fp,

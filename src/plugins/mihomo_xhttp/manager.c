@@ -95,7 +95,7 @@ plan_open (xh_dial_t *d, bool retry, f64 now)
       clib_atomic_fetch_add_relax (&xh_connecting, 1);
       d->deadline = (u32) (u64) ((now + XH_TIMEOUT) * 1000) ?: 1;
       clib_atomic_store_rel_n (&d->state, XH_CONNECTING);
-      xh_schedule_dial (id);
+      xh_dispatch (transport_cl_thread (), XH_DIAL_CMD + id);
       return;
     }
 dispatch:

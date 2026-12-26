@@ -1842,10 +1842,9 @@ session_event_dispatch_io (session_worker_t * wrk, vlib_node_runtime_t * node,
       clib_warning ("unhandled event type %d", e->event_type);
     }
 
-  SESSION_EVT (SESSION_EVT_IO_EVT_COUNTS, e->event_type, 1, wrk);
-
-  /* Regrab elements in case pool moved */
+  /* Local event delivery can grow the pool during dispatch. */
   elt = clib_llist_elt (wrk->event_elts, ei);
+  SESSION_EVT (SESSION_EVT_IO_EVT_COUNTS, elt->evt.event_type, 1, wrk);
   if (!clib_llist_elt_is_linked (elt, evt_list))
     clib_llist_put (wrk->event_elts, elt);
 }
@@ -1894,6 +1893,17 @@ session_evt_add_to_list (session_worker_t * wrk, session_event_t * evt)
       elt = session_evt_alloc_new (wrk);
       clib_memcpy_fast (&elt->evt, evt, sizeof (elt->evt));
     }
+}
+
+/* Queue for the normal session dispatch phase, including calls made
+ * from a transport callback. Only the owner may touch these lists. */
+void
+session_program_local_evt (session_event_t *evt)
+{
+  session_worker_t *wrk = session_main_get_worker (vlib_get_thread_index ());
+  session_evt_add_to_list (wrk, evt);
+  if (PREDICT_FALSE (wrk->state != SESSION_WRK_POLLING))
+    vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
 }
 
 static void

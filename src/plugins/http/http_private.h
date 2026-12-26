@@ -1464,7 +1464,7 @@ http_io_as_wait_for_deq (http_ctx_t *req, u32 len)
   if (svm_fifo_max_enqueue_prod (as->rx_fifo) < len)
     return true;
 
-  session_program_builtin_io_evt (as, SESSION_IO_EVT_RX);
+  session_program_transport_io_evt (as->handle, SESSION_IO_EVT_RX);
   return false;
 }
 
@@ -1901,7 +1901,7 @@ http_io_ts_force_rx_evt (http_ctx_t *hc)
 {
   session_t *ts = session_get_from_handle (hc->hc_tc_session_handle);
   svm_fifo_clear_deq_ntf (ts->rx_fifo);
-  session_program_builtin_io_evt (ts, SESSION_IO_EVT_RX);
+  session_program_transport_io_evt (ts->handle, SESSION_IO_EVT_RX);
 }
 
 always_inline void
@@ -1911,7 +1911,7 @@ http_io_ts_program_rx_evt (http_ctx_t *hc, u32 n_last_deq)
   if (svm_fifo_needs_deq_ntf (ts->rx_fifo, n_last_deq))
     {
       svm_fifo_clear_deq_ntf (ts->rx_fifo);
-      session_program_builtin_io_evt (ts, SESSION_IO_EVT_RX);
+      session_program_transport_io_evt (ts->handle, SESSION_IO_EVT_RX);
     }
 }
 
@@ -2013,12 +2013,12 @@ http_io_ts_after_write (http_ctx_t *hc, u8 flush)
   if (!flush)
     {
       if (svm_fifo_set_event (ts->tx_fifo))
-	session_program_builtin_io_evt (ts, SESSION_IO_EVT_TX);
+	session_program_tx_io_evt (ts->handle, SESSION_IO_EVT_TX);
     }
   else
     {
       if (svm_fifo_set_event (ts->tx_fifo))
-	session_program_builtin_io_evt (ts, SESSION_IO_EVT_TX_FLUSH);
+	session_program_tx_io_evt (ts->handle, SESSION_IO_EVT_TX_FLUSH);
     }
 }
 

@@ -335,7 +335,7 @@ def exercise(api, root, mode, worker):
             peer = Peer(root, mode, cli, worker)
             peer.capture = root / "syns.pcap"
             cli(f"packet-generator capture pg0 pcap {peer.capture}")
-        # Submit more than one connect-node batch without answering SYNs.
+        # Submit more than one owner-node batch without answering SYNs.
         commands = root / "burst.cli"
         command = "test mihomo xhttp open 192.0.2.2 443 test.example /lab 0"
         commands.write_text((command + "\n") * 64)
@@ -346,7 +346,7 @@ def exercise(api, root, mode, worker):
         time.sleep(1)
         runtime = cli("show runtime")
         print("\n".join(line for line in runtime.splitlines() if "mihomo-xhttp" in line))
-        assert "mihomo-xhttp-manager" in runtime and "mihomo-xhttp-connect" in runtime
+        assert "mihomo-xhttp-manager" in runtime and "mihomo-xhttp-owner" in runtime
         assert "mihomo-xhttp-timer" not in runtime
         if mode == "boundary":
             resets = reset_at_deadline(peer, started)

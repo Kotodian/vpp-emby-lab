@@ -21,19 +21,13 @@ void
 xh_arm (xh_flow_t *f, u32 ms)
 {
   xh_worker_t *w = xh_worker ();
-  f64 now = xh_now ();
+  u64 bit = 1ULL << (f - w->flows);
+  f64 due = xh_now () + ms * .001;
   xh_publish_activity (f);
-  if (f->timer != ~0U && f->due <= now + ms * .001)
+  if ((w->armed & bit) && f->due <= due)
     return;
-  f->due = now + ms * .001;
-  if (!w->wheel.last_run_time)
-    w->wheel.last_run_time = now;
-  if (f->timer != ~0U)
-    tw_timer_stop_2t_1w_2048sl (&w->wheel, f->timer);
-  u32 ticks = ms + (u32) (1000 * clib_max (0., now - w->wheel.last_run_time));
-  f->timer = tw_timer_start_2t_1w_2048sl (&w->wheel, f - w->flows, 0, clib_min (ticks, 2047));
-  w->pending &= ~(1ULL << (f - w->flows));
-  w->armed |= 1ULL << (f - w->flows);
+  f->due = due;
+  w->armed |= bit;
   if (!w->running)
     vlib_node_set_interrupt_pending (vlib_get_main (), xh_timer_node.index);
 }
@@ -116,37 +110,35 @@ VLIB_NODE_FN (xh_timer_node)
 {
   xh_worker_t *w = xh_worker ();
   f64 now = vlib_time_now (vm);
+  u32 processed = 0, slot;
+
+  /* VLIB schedules this node on the owner's timing wheel. Consume each
+   * bit before calling the client so a reentrant arm survives this pass. */
   w->running = true;
-  if (now - w->wheel.last_run_time > 1.)
-    w->wheel.last_run_time = now - .5;
-  u32 *expired = tw_timer_expire_timers_2t_1w_2048sl (&w->wheel, now);
-  u32 *index;
-  /* A callback may wake another member of this same expired batch. */
-  vec_foreach (index, expired)
+  foreach_set_bit_index (slot, w->armed)
     {
-      w->flows[*index].timer = ~0;
-      w->armed &= ~(1ULL << *index);
-      w->pending |= 1ULL << *index;
+      xh_flow_t *f = &w->flows[slot];
+      if (f->due > now)
+	continue;
+      w->armed &= ~(1ULL << slot);
+      tick (f);
+      if (++processed == XH_BATCH)
+	break;
     }
-  for (u32 n = 0; w->pending && n < XH_BATCH; n++)
-    {
-      u32 slot = count_trailing_zeros (w->pending);
-      w->pending &= w->pending - 1;
-      tick (&w->flows[slot]);
-    }
-  if (w->pending)
-    vlib_node_set_interrupt_pending (vm, node->node_index);
-  else if (w->armed)
-    {
-      f64 next = now + 1.;
-      for (u64 bits = w->armed; bits; bits &= bits - 1)
-	next = clib_min (next, w->flows[count_trailing_zeros (bits)].due);
-      vlib_node_schedule (vm, node->node_index, clib_max (.001, next - now));
-    }
-  else
-    w->wheel.last_run_time = 0;
   w->running = false;
-  return 0;
+
+  if (w->armed)
+    {
+      f64 next = CLIB_F64_MAX;
+      foreach_set_bit_index (slot, w->armed)
+	next = clib_min (next, w->flows[slot].due);
+      f64 delay = next - vlib_time_now (vm);
+      if (delay <= 0)
+	vlib_node_set_interrupt_pending (vm, node->node_index);
+      else
+	vlib_node_schedule (vm, node->node_index, delay);
+    }
+  return processed;
 }
 
 VLIB_REGISTER_NODE (xh_timer_node, static) = {

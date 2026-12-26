@@ -106,9 +106,7 @@ session_send_io_evt_to_thread_custom (void *data,
 int
 session_program_tx_io_evt (session_handle_tu_t sh, session_evt_type_t evt_type)
 {
-  return session_send_evt_to_thread ((void *) &sh.session_index, 0,
-				     (u32) sh.thread_index, evt_type,
-				     SESSION_EVT_IO);
+  return session_program_transport_io_evt (sh, evt_type);
 }
 
 int
@@ -133,6 +131,18 @@ int
 session_program_transport_io_evt (session_handle_tu_t sh,
 				  session_evt_type_t evt_type)
 {
+  /* Only inspect the local pool. Ordinary sessions retain MQ ordering. */
+  if (sh.thread_index == vlib_get_thread_index ())
+    {
+      session_worker_t *wrk = session_main_get_worker (sh.thread_index);
+      if (!pool_is_free_index (wrk->sessions, sh.session_index) &&
+	  (wrk->sessions[sh.session_index].flags & SESSION_F_BOUNDED_CONNECT))
+	{
+	  session_event_t evt = { .event_type = evt_type, .session_index = sh.session_index };
+	  session_program_local_evt (&evt);
+	  return 0;
+	}
+    }
   return session_send_evt_to_thread ((void *) &sh.session_index, 0,
 				     (u32) sh.thread_index, evt_type,
 				     SESSION_EVT_IO);

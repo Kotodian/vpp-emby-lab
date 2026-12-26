@@ -122,13 +122,10 @@ tls_add_vpp_q_builtin_rx_evt (session_t *s)
 	  return 0;
 	}
       ASSERT (s->thread_index == vlib_get_thread_index ());
-      session_worker_t *wrk = session_main_get_worker (s->thread_index);
-      session_evt_elt_t *elt = session_evt_alloc_ctrl (wrk);
-      elt->evt = (session_event_t){ .event_type = SESSION_CTRL_EVT_RPC,
-				    .rpc_args = { .fp = tls_rx_after_disconnect_rpc,
-						  .arg = uword_to_pointer (s->handle, void *) } };
-      if (wrk->state == SESSION_WRK_INTERRUPT)
-	vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
+      session_event_t evt = { .event_type = SESSION_CTRL_EVT_RPC,
+			      .rpc_args = { .fp = tls_rx_after_disconnect_rpc,
+					    .arg = uword_to_pointer (s->handle, void *) } };
+      session_program_local_evt (&evt);
     }
   else
     session_enqueue_notify (s);
@@ -139,7 +136,7 @@ int
 tls_add_vpp_q_tx_evt (session_t * s)
 {
   if (svm_fifo_set_event (s->tx_fifo))
-    session_program_builtin_io_evt (s, SESSION_IO_EVT_TX);
+    session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX);
   return 0;
 }
 

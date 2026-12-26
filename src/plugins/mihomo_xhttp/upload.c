@@ -54,7 +54,7 @@ xh_request (xh_flow_t *f, bool post)
   mihomo_xhttp_stats_t *stats = &xh_worker ()->stats;
   stats->peak_tx_fifo = clib_max (stats->peak_tx_fifo, svm_fifo_max_dequeue (s->tx_fifo));
   if (svm_fifo_set_event (s->tx_fifo))
-    session_program_builtin_io_evt (s, SESSION_IO_EVT_TX);
+    session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX);
 done:
   vec_free (path);
   return rv;

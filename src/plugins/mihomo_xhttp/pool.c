@@ -15,8 +15,6 @@ u32 xh_connecting;
 typedef bool (*reserve_fn_t) (u32, u32);
 static reserve_fn_t reserve_http, reserve_tls;
 static vlib_node_registration_t xh_owner_node;
-static void *dial_pending;
-static vlib_node_registration_t xh_connect_node;
 
 void
 xh_drop (session_handle_t handle)
@@ -59,11 +57,8 @@ xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
 {
   xh_worker_t *w = xh_worker ();
   mihomo_xhttp_notify_t notify = f->notify;
-  if (f->timer != ~0U)
-    tw_timer_stop_2t_1w_2048sl (&w->wheel, f->timer);
   u32 slot = f - w->flows;
   w->armed &= ~(1ULL << slot);
-  w->pending &= ~(1ULL << slot);
   clib_atomic_store_rel_n (&w->watches[slot].activity, 0);
   clib_atomic_store_rel_n (&w->watches[slot].request, 0);
   f->notify = 0;
@@ -105,7 +100,6 @@ start_flow (xh_parent_t *p, const xh_open_t *r)
 		    .post.session = SESSION_INVALID_HANDLE,
 		    .notify = r->notify,
 		    .cookie = r->cookie,
-		    .timer = ~0,
 		    .opened = xh_now () };
   f->activity = f->opened;
   int rv;
@@ -145,8 +139,9 @@ xh_parent_closed (xh_parent_t *p)
     return;
   p->closing = true;
   clib_atomic_cmp_and_swap (&p->state, XH_LIVE, XH_CLOSING);
-  for (u64 bits = p->members; bits; bits &= bits - 1)
-    xh_arm (&xh_worker ()->flows[count_trailing_zeros (bits)], 1);
+  u32 slot;
+  foreach_set_bit_index (slot, p->members)
+    xh_arm (&xh_worker ()->flows[slot], 1);
   xh_signal_manager ();
 }
 
@@ -278,37 +273,6 @@ dial (u32 id)
 }
 
 void
-xh_schedule_dial (u32 id)
-{
-  clib_atomic_fence_rel ();
-  clib_interrupt_set_atomic (dial_pending, id);
-  clib_atomic_fence_rel ();
-  vlib_node_set_interrupt_pending (vlib_get_main_by_index (transport_cl_thread ()),
-				   xh_connect_node.index);
-}
-
-VLIB_NODE_FN (xh_connect_node)
-(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
-{
-  int id = -1;
-  u32 processed = 0;
-  while (processed < XH_BATCH && (id = clib_interrupt_get_next_and_clear (dial_pending, id)) != -1)
-    {
-      dial (id);
-      processed++;
-    }
-  if (processed == XH_BATCH)
-    vlib_node_set_interrupt_pending (vm, node->node_index);
-  return processed;
-}
-
-VLIB_REGISTER_NODE (xh_connect_node, static) = {
-  .name = "mihomo-xhttp-connect",
-  .type = VLIB_NODE_TYPE_SCHED,
-  .state = VLIB_NODE_STATE_INTERRUPT,
-};
-
-void
 xh_dispatch (u32 owner, u32 id)
 {
   clib_atomic_fence_rel ();
@@ -348,7 +312,12 @@ VLIB_NODE_FN (xh_owner_node)
   u32 processed = 0;
   while (processed < XH_BATCH && (id = clib_interrupt_get_next_and_clear (w->commands, id)) != -1)
     {
-      if (id >= XH_RETIRE_CMD)
+      if (id >= XH_DIAL_CMD)
+	{
+	  ASSERT (session_vlib_thread_is_cl_thread ());
+	  dial (id - XH_DIAL_CMD);
+	}
+      else if (id >= XH_RETIRE_CMD)
 	{
 	  xh_parent_t *p = &w->parents[id - XH_RETIRE_CMD];
 	  if (clib_atomic_load_acq_n (&p->state) == XH_RETIRING)
@@ -488,18 +457,17 @@ attach (void)
     return rv;
   app_index = a.app_index;
   vec_validate (xh_dials, vlib_get_n_threads () * XH_FLOWS - 1);
-  clib_interrupt_init (&dial_pending, vec_len (xh_dials));
   vec_validate_aligned (xh_workers, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   xh_worker_t *w;
   vec_foreach (w, xh_workers)
     {
-      clib_interrupt_init (&w->commands, XH_RETIRE_CMD + XH_PARENTS);
+      u32 n_dials = w - xh_workers == transport_cl_thread () ? vec_len (xh_dials) : 0;
+      clib_interrupt_init (&w->commands, XH_DIAL_CMD + n_dials);
       w->padding_seed = random_default_seed () ^ (w - xh_workers);
       w->stats.max_parents = XH_PARENTS;
       w->stats.max_streams = 2 * XH_FLOWS;
       for (u32 i = 0; i < XH_PARENTS; i++)
 	w->parents[i].session = SESSION_INVALID_HANDLE;
-      tw_timer_wheel_init_2t_1w_2048sl (&w->wheel, 0, .001, ~0);
     }
   return 0;
 }

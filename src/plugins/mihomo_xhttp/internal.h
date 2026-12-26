@@ -5,7 +5,6 @@
 #include <vnet/session/application.h>
 #include <vnet/session/application_interface.h>
 #include <http/http.h>
-#include <vppinfra/tw_timer_2t_1w_2048sl.h>
 #include <mihomo_xhttp/xhttp.h>
 
 #define XH_BATCH       16
@@ -64,7 +63,6 @@ typedef struct
   u8 *target, *query, *pending;
   u32 base_len;
   f64 due, activity, post_started, next_post, opened;
-  u32 timer;
   bool ready, readable, writable, failed, cancelled;
 } xh_flow_t;
 
@@ -82,9 +80,8 @@ typedef struct
   xh_flow_t flows[XH_FLOWS];
   u32 padding_seed;
   void *commands;
-  u64 armed, pending;
+  u64 armed;
   xh_watch_t watches[XH_FLOWS];
-  tw_timer_wheel_2t_1w_2048sl_t wheel;
   bool running;
   mihomo_xhttp_stats_t stats;
 } xh_worker_t;
@@ -102,6 +99,7 @@ typedef enum
 
 #define XH_OPEN_CMD   XH_FLOWS
 #define XH_RETIRE_CMD (2 * XH_FLOWS)
+#define XH_DIAL_CMD   (XH_RETIRE_CMD + XH_PARENTS)
 
 typedef struct
 {
@@ -113,7 +111,6 @@ extern xh_dial_t *xh_dials;
 extern u32 xh_connecting;
 void xh_signal_manager (void);
 void xh_dispatch (u32 owner, u32 id);
-void xh_schedule_dial (u32 id);
 
 extern xh_worker_t *xh_workers;
 static inline xh_worker_t *

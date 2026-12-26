@@ -62,6 +62,8 @@ def setup_policy(api):
 
 def check_sessions(api, workers, capacity):
     cli, check = setup_policy(api)
+    removed = api.cli_inband(cmd="mihomo session relay enable")
+    assert removed.retval or "unknown input" in removed.reply.lower(), removed
 
     def send(i, flags, ack=0, seq=101):
         packet = IP(src="192.0.2.2", dst=f"198.51.100.{i+1}") / TCP(

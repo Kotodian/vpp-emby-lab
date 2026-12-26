@@ -42,7 +42,7 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action)
     dpo_copy (&parent, drop_dpo_get (DPO_PROTO_IP4));
   else if (action == MIHOMO_ACTION_SESSION && mm->session_get_dpo)
     {
-      int rv = mm->session_get_dpo (&parent);
+      int rv = mm->session_get_dpo (&parent, name);
       if (rv)
 	return rv;
     }

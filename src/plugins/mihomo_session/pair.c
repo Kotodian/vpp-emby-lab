@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_session/relay.h>
+#include <mihomo_session/pair.h>
 #include <vnet/sfdp/timer/timer.h>
 #include <vnet/tcp/tcp.h>
 #include <vnet/udp/udp.h>
@@ -18,7 +18,7 @@ typedef struct
   bool eof;
   bool shutdown;
   bool fin;
-} relay_side_t;
+} pair_side_t;
 
 #define UP_IDLE	      SESSION_INVALID_HANDLE
 #define UP_REQUEST    (SESSION_INVALID_HANDLE - 1)
@@ -36,19 +36,18 @@ typedef struct
   u32 flow_index;
   ip4_address_t src, dst;
   u16 sport, dport;
+  mihomo_session_connect_fn *connect_fn;
   bool udp;
   bool accepted;
   bool connecting;
   bool cleanup_pending;
-  bool relay;
   bool used;
-  relay_side_t sides[2];
-} relay_pair_t;
+  pair_side_t sides[2];
+} session_pair_t;
 
-static relay_pair_t *pairs;
+static session_pair_t *pairs;
 static u32 *pair_by_flow;
-static bool relay_enabled;
-static vlib_node_registration_t relay_node;
+static vlib_node_registration_t pair_node;
 
 static inline u32
 owner (u32 id)
@@ -66,7 +65,7 @@ wake (u32 thread, u32 id)
     clib_interrupt_set (workers[thread].pending, id);
   else
     clib_interrupt_set_atomic (workers[thread].pending, id);
-  vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread), relay_node.index);
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread), pair_node.index);
 }
 
 static void
@@ -80,7 +79,7 @@ wake_upstream (u32 id)
 }
 
 void
-relay_init (void)
+pair_init (void)
 {
   u32 n = vlib_get_n_threads ();
   vec_validate_aligned (workers, n - 1, CLIB_CACHE_LINE_BYTES);
@@ -99,7 +98,7 @@ relay_init (void)
 }
 
 static void
-set_timeout (relay_pair_t *p, u32 timeout)
+set_timeout (session_pair_t *p, u32 timeout)
 {
   if (p->flow_index == ~0)
     return;
@@ -114,7 +113,7 @@ set_timeout (relay_pair_t *p, u32 timeout)
 /* SFDP supplies the only flow key and timer. Keep one association per
    slot until its deletion callback, even while a connect is outstanding. */
 u32
-relay_reserve (u32 index, ip4_header_t *ip)
+pair_reserve (u32 index, ip4_header_t *ip, mihomo_session_connect_fn *connect_fn)
 {
   ingress_worker_t *w = &workers[vlib_get_thread_index ()];
   if (pair_by_flow[index])
@@ -122,7 +121,7 @@ relay_reserve (u32 index, ip4_header_t *ip)
       /* A listener may reject a SYN before it creates the child. Retry
 	 within the same SFDP lifetime without consuming another slot. */
       u32 id = pair_by_flow[index];
-      relay_pair_t *p = &pairs[id];
+      session_pair_t *p = &pairs[id];
       if (p->accepted || clib_atomic_load_acq_n (&p->cancelled))
 	return 0;
       if (!p->udp)
@@ -136,9 +135,10 @@ relay_reserve (u32 index, ip4_header_t *ip)
       return 0;
     }
   u32 id = vec_pop (w->free_slots);
-  relay_pair_t *p = &pairs[id];
+  session_pair_t *p = &pairs[id];
   udp_header_t *ports = ip4_next_header (ip);
   p->flow_index = index;
+  p->connect_fn = connect_fn;
   p->src = ip->src_address;
   p->dst = ip->dst_address;
   p->sport = ports->src_port;
@@ -146,14 +146,13 @@ relay_reserve (u32 index, ip4_header_t *ip)
   p->udp = ip->protocol == IP_PROTOCOL_UDP;
   p->client = SESSION_INVALID_HANDLE;
   clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
-  p->relay = relay_enabled;
   p->used = true;
   pair_by_flow[index] = id;
   return id;
 }
 
 void
-relay_unreserve (u32 index)
+pair_unreserve (u32 index)
 {
   u32 id = pair_by_flow[index];
   ASSERT (id && owner (id) == vlib_get_thread_index () && !pairs[id].accepted);
@@ -163,12 +162,12 @@ relay_unreserve (u32 index)
 }
 
 bool
-relay_bind (u32 index, session_t *s)
+pair_bind (u32 index, session_t *s)
 {
   u32 id = pair_by_flow[index];
   if (!id || (s->opaque && s->opaque != id))
     return false;
-  relay_pair_t *p = &pairs[id];
+  session_pair_t *p = &pairs[id];
   if (clib_atomic_load_acq_n (&p->cancelled) ||
       (p->client != SESSION_INVALID_HANDLE && p->client != s->handle))
     return false;
@@ -176,7 +175,7 @@ relay_bind (u32 index, session_t *s)
      SYN or a half-close must not discard the binding before TCP finishes. */
   if (!p->udp && (!p->accepted || p->connecting))
     set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
-  else if (!p->udp && p->relay && p->sides[0].fin)
+  else if (!p->udp && p->connect_fn && p->sides[0].fin)
     set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
   p->client = s->handle;
   s->opaque = id;
@@ -202,7 +201,7 @@ flows_deleted (const u32 *indices, u32 count)
       if (!id)
 	continue;
       ASSERT (owner (id) == vlib_get_thread_index ());
-      relay_pair_t *p = &pairs[id];
+      session_pair_t *p = &pairs[id];
       pair_by_flow[indices[i]] = 0;
       p->flow_index = ~0;
       /* The accept notification is queued separately from ingress. Keep
@@ -239,7 +238,7 @@ flows_deleted (const u32 *indices, u32 count)
   return count;
 }
 
-SFDP_REGISTER_DELETED_SESSIONS_CALLBACK (mihomo_relay) = { .fun = flows_deleted };
+SFDP_REGISTER_DELETED_SESSIONS_CALLBACK (mihomo_pair) = { .fun = flows_deleted };
 
 static int
 accept_session (session_t *s)
@@ -247,7 +246,7 @@ accept_session (session_t *s)
   u32 id = s->opaque;
   if (!id || id >= vec_len (pairs) || owner (id) != s->thread_index)
     return -1;
-  relay_pair_t *p = &pairs[id];
+  session_pair_t *p = &pairs[id];
   if (!p->used || p->client != s->handle)
     return -1;
   p->cleanup_pending = true;
@@ -266,7 +265,7 @@ accept_session (session_t *s)
   workers[s->thread_index].accepted++;
   p->accepted = true;
   s->session_state = SESSION_STATE_READY;
-  if (p->relay)
+  if (p->connect_fn)
     {
       if (!p->udp)
 	{
@@ -289,7 +288,7 @@ upstream_done (u32 id)
 static void
 connect_upstream (u32 id)
 {
-  relay_pair_t *p = &pairs[id];
+  session_pair_t *p = &pairs[id];
   if (clib_atomic_load_acq_n (&p->cancelled))
     {
       upstream_done (id);
@@ -300,12 +299,10 @@ connect_upstream (u32 id)
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
   a.sep.transport_proto = p->udp ? TRANSPORT_PROTO_UDP : TRANSPORT_PROTO_TCP;
-  a.sep.ip.ip4 = p->dst;
-  a.sep.port = p->dport;
   clib_atomic_store_rel_n (&p->upstream, UP_CONNECTING);
   if (!p->udp)
     clib_atomic_store_rel_n (&p->half_open, UP_CONNECTING);
-  if (vnet_connect (&a))
+  if (p->connect_fn (&a, &p->dst, p->dport))
     {
       clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
       upstream_done (id);
@@ -359,8 +356,8 @@ static void
 disconnected (session_t *s)
 {
   u32 id = s->opaque;
-  relay_pair_t *p = &pairs[id];
-  if (!id || !p->relay || p->udp)
+  session_pair_t *p = &pairs[id];
+  if (!id || !p->connect_fn || p->udp)
     {
       session_close (s);
       return;
@@ -395,7 +392,7 @@ cleanup (session_t *s, session_cleanup_ntf_t ntf)
 	}
       return;
     }
-  relay_pair_t *p = &pairs[id];
+  session_pair_t *p = &pairs[id];
   if (s->listener_handle == listener || s->listener_handle == udp_listener)
     {
       if (p->client != s->handle)
@@ -442,8 +439,8 @@ wake_peer (u32 id, bool active)
 static void
 read_block (session_t *s, u32 id, bool active)
 {
-  relay_pair_t *p = &pairs[id];
-  relay_side_t *out = &p->sides[active];
+  session_pair_t *p = &pairs[id];
+  pair_side_t *out = &p->sides[active];
   if (clib_atomic_load_acq_n (&out->length) || out->eof)
     return;
 
@@ -503,9 +500,9 @@ read_block (session_t *s, u32 id, bool active)
 static void
 write_block (session_t *s, u32 id, bool active)
 {
-  relay_pair_t *p = &pairs[id];
-  relay_side_t *in = &p->sides[!active];
-  relay_side_t *side = &p->sides[active];
+  session_pair_t *p = &pairs[id];
+  pair_side_t *in = &p->sides[!active];
+  pair_side_t *side = &p->sides[active];
   ingress_worker_t *w = &workers[s->thread_index];
   svm_fifo_t *tx = s->tx_fifo;
   u32 length = clib_atomic_load_acq_n (&in->length);
@@ -563,7 +560,7 @@ write_block (session_t *s, u32 id, bool active)
 static void
 service_side (u32 id, session_handle_t sh, bool active)
 {
-  relay_pair_t *p = &pairs[id];
+  session_pair_t *p = &pairs[id];
   session_t *s = session_get_from_handle_if_valid (sh);
   if (!s || s->opaque != id || (s->flags & SESSION_F_APP_CLOSED))
     return;
@@ -583,7 +580,7 @@ service_side (u32 id, session_handle_t sh, bool active)
 	session_reset (s);
       return;
     }
-  if (!p->relay || s->session_state == SESSION_STATE_TRANSPORT_DELETED)
+  if (!p->connect_fn || s->session_state == SESSION_STATE_TRANSPORT_DELETED)
     return;
   read_block (s, id, active);
   write_block (s, id, active);
@@ -592,7 +589,7 @@ service_side (u32 id, session_handle_t sh, bool active)
 static void
 service_owner (u32 id)
 {
-  relay_pair_t *p = &pairs[id];
+  session_pair_t *p = &pairs[id];
   if (!p->used)
     return;
   session_handle_t up = clib_atomic_load_acq_n (&p->upstream);
@@ -625,11 +622,11 @@ service_owner (u32 id)
       clib_mem_free (p->sides[i].data);
   clib_atomic_store_rel_n (&p->upstream, UP_IDLE);
   clib_atomic_store_rel_n (&p->cancelled, false);
-  clib_memset (&p->client, 0, sizeof (*p) - STRUCT_OFFSET_OF (relay_pair_t, client));
+  clib_memset (&p->client, 0, sizeof (*p) - STRUCT_OFFSET_OF (session_pair_t, client));
   vec_add1 (workers[owner (id)].free_slots, id);
 }
 
-VLIB_NODE_FN (relay_node)
+VLIB_NODE_FN (pair_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   ingress_worker_t *w = &workers[vm->thread_index];
@@ -637,7 +634,7 @@ VLIB_NODE_FN (relay_node)
   u32 processed = 0;
   while ((id = clib_interrupt_get_next_and_clear (w->pending, id)) != -1)
     {
-      relay_pair_t *p = &pairs[id];
+      session_pair_t *p = &pairs[id];
       session_handle_t sh = clib_atomic_load_acq_n (&p->upstream);
       if (sh == UP_REQUEST && vm->thread_index == transport_cl_thread ())
 	connect_upstream (id);
@@ -661,34 +658,14 @@ VLIB_NODE_FN (relay_node)
   return processed;
 }
 
-VLIB_REGISTER_NODE (relay_node, static) = {
-  .name = "mihomo-session-relay",
+VLIB_REGISTER_NODE (pair_node, static) = {
+  .name = "mihomo-session-pair",
   .type = VLIB_NODE_TYPE_SCHED,
   .state = VLIB_NODE_STATE_INTERRUPT,
 };
 
-/* Explicit integration mode for exercising the transport pair before a
-   protocol adapter selects an upstream. Never infer DIRECT from SESSION. */
-static clib_error_t *
-relay_command (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
-{
-  if (unformat (input, "enable"))
-    relay_enabled = true;
-  else if (unformat (input, "disable"))
-    relay_enabled = false;
-  else
-    return clib_error_return (0, "expected enable or disable");
-  return 0;
-}
-
-VLIB_CLI_COMMAND (relay_cli, static) = {
-  .path = "mihomo session relay",
-  .short_help = "mihomo session relay enable|disable (new flows to original destination)",
-  .function = relay_command,
-};
-
 void
-relay_show (vlib_main_t *vm, u32 thread)
+pair_show (vlib_main_t *vm, u32 thread)
 {
   ingress_worker_t *w = &workers[thread];
   vlib_cli_output (vm, "thread %u pairs %u blocked %llu forwarded %llu full %llu", thread,

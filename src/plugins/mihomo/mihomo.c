@@ -11,7 +11,7 @@ static clib_error_t *
 mihomo_init (vlib_main_t *vm)
 {
   mihomo_main.session_get_dpo =
-    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_get_dpo");
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_get_dpo_by_name");
   mihomo_main.source = fib_source_allocate ("mihomo", FIB_SOURCE_PRIORITY_HI, FIB_SOURCE_BH_SIMPLE);
   mihomo_group_dpo_init ();
   mihomo_rule_dpo_init ();

@@ -3,7 +3,7 @@
 #include <vnet/plugin/plugin.h>
 #include <vlib/unix/plugin.h>
 #include <vpp/app/version.h>
-#include <mihomo_session/relay.h>
+#include <mihomo_session/pair.h>
 #include <vnet/tcp/tcp_types.h>
 #include <vnet/tcp/tcp_inlines.h>
 #include <vnet/udp/udp.h>
@@ -57,12 +57,41 @@ ingress_attach (void)
   app_index = attach.app_index;
   listener = handles[TRANSPORT_PROTO_TCP];
   udp_listener = handles[TRANSPORT_PROTO_UDP];
-  relay_init ();
+  pair_init ();
   return 0;
 }
 
-/* The singleton lives with the application. Outbounds and groups hold
-   ordinary stacked DPO references, including while SFDP pins an old path. */
+/* Registration is confined to plugin init. Index zero is passive ingress.
+   SFDP pins the selected outbound DPO, including after group changes. */
+typedef struct
+{
+  const char *name;
+  mihomo_session_connect_fn *connect_fn;
+} session_outbound_t;
+
+static session_outbound_t *outbounds;
+
+__clib_export int
+mihomo_session_register_outbound (const char *name, mihomo_session_connect_fn *connect_fn)
+{
+  if (!name || !*name || !connect_fn || listener != SESSION_INVALID_HANDLE)
+    return -1;
+  session_outbound_t *ob;
+  vec_foreach (ob, outbounds)
+    if (!strcmp (name, ob->name))
+      return -1;
+  session_outbound_t entry = { .name = name, .connect_fn = connect_fn };
+  vec_add1 (outbounds, entry);
+  return 0;
+}
+
+static inline mihomo_session_connect_fn *
+selected_outbound (u32 index)
+{
+  ASSERT (index <= vec_len (outbounds));
+  return index ? outbounds[index - 1].connect_fn : 0;
+}
+
 static void
 ingress_ref (dpo_id_t *dpo)
 {
@@ -75,7 +104,7 @@ format_ingress (u8 *s, va_list *args)
 }
 
 __clib_export int
-mihomo_session_get_dpo (dpo_id_t *parent)
+mihomo_session_get_dpo_by_name (dpo_id_t *parent, const u8 *name)
 {
   if (!session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
@@ -83,7 +112,14 @@ mihomo_session_get_dpo (dpo_id_t *parent)
     return VNET_API_ERROR_UNSUPPORTED;
   if (listener == SESSION_INVALID_HANDLE && ingress_attach ())
     return VNET_API_ERROR_INIT_FAILED;
-  dpo_set (parent, ingress_type, DPO_PROTO_IP4, 0);
+  u32 index = 0;
+  for (u32 i = 0; i < vec_len (outbounds); i++)
+    if (!strcmp ((const char *) name, outbounds[i].name))
+      {
+	index = i + 1;
+	break;
+      }
+  dpo_set (parent, ingress_type, DPO_PROTO_IP4, index);
   return 0;
 }
 
@@ -96,7 +132,7 @@ enum
 };
 
 static_always_inline u16
-ingress_udp (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip, u32 index)
+ingress_udp (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip, u32 index, u32 outbound)
 {
   udp_header_t *udp = ip4_next_header (ip);
   if (udp->checksum && ip4_tcp_udp_compute_checksum (vm, b, ip))
@@ -110,12 +146,12 @@ ingress_udp (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip, u32 index)
   if (!tc)
     {
       session_t *ls = session_get_from_handle_if_valid (udp_listener);
-      if (!ls || !relay_reserve (index, ip))
+      if (!ls || !pair_reserve (index, ip, selected_outbound (outbound)))
 	return NEXT_DROP;
       udp_connection_t *uc = udp_accept_transparent_ip4 (ls->connection_index, ip);
       if (!uc)
 	{
-	  relay_unreserve (index);
+	  pair_unreserve (index);
 	  return NEXT_DROP;
 	}
       tc = &uc->connection;
@@ -124,7 +160,7 @@ ingress_udp (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip, u32 index)
       !(udp_connection_from_transport (tc)->cfg_flags & UDP_CFG_F_TRANSPARENT))
     return NEXT_DROP;
   session_t *s = session_get (tc->s_index, vm->thread_index);
-  if (s->listener_handle != udp_listener || !relay_bind (index, s))
+  if (s->listener_handle != udp_listener || !pair_bind (index, s))
     return NEXT_DROP;
   vlib_buffer_advance (b, sizeof (*ip) + sizeof (*udp));
   vnet_buffer (b)->udp.session_handle = session_handle (s);
@@ -139,13 +175,17 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
       sfdp_direction_from_flow_index (b->flow_id) != SFDP_FLOW_FORWARD)
     return NEXT_DROP;
 
+  /* TCP lookup reuses the buffer opaque union containing the DPO index. */
+  u32 outbound = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+  if (PREDICT_FALSE (outbound > vec_len (outbounds)))
+    return NEXT_DROP;
   /* The group validated the headers before SFDP. Restore the Session
      lookup context after SFDP's use of the buffer opaque union. */
   vnet_buffer (b)->ip.fib_index = 0;
   vnet_buffer (b)->ip.rx_sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
   u32 index = sfdp_session_from_flow_index (b->flow_id);
   if (ip->protocol == IP_PROTOCOL_UDP)
-    return ingress_udp (vm, b, ip, index);
+    return ingress_udp (vm, b, ip, index, outbound);
   if (ip->protocol != IP_PROTOCOL_TCP || ip4_tcp_udp_compute_checksum (vm, b, ip))
     return NEXT_DROP;
   u32 error = 0;
@@ -158,7 +198,7 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
 	  tc->c_thread_index != vm->thread_index || tc->c_s_index == SESSION_INVALID_INDEX)
 	return NEXT_DROP;
       session_t *s = session_get (tc->c_s_index, vm->thread_index);
-      if (s->listener_handle != listener || !relay_bind (index, s))
+      if (s->listener_handle != listener || !pair_bind (index, s))
 	return NEXT_DROP;
       vnet_buffer (b)->tcp.connection_index = tc->c_c_index;
       return NEXT_TCP;
@@ -168,7 +208,8 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
   if ((tcp->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_FIN | TCP_FLAG_RST)) != TCP_FLAG_SYN)
     return NEXT_DROP;
   session_t *ls = session_get_from_handle_if_valid (listener);
-  if (!ls || ls->session_state != SESSION_STATE_LISTENING || !relay_reserve (index, ip))
+  if (!ls || ls->session_state != SESSION_STATE_LISTENING ||
+      !pair_reserve (index, ip, selected_outbound (outbound)))
     return NEXT_DROP;
   vnet_buffer (b)->tcp.connection_index = ls->connection_index;
   vnet_buffer (b)->tcp.flags = TCP_STATE_LISTEN;
@@ -217,7 +258,7 @@ show_ingress (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     {
       ingress_worker_t *w = &workers[i];
       vlib_cli_output (vm, "thread %u accepted %llu released %llu", i, w->accepted, w->released);
-      relay_show (vm, i);
+      pair_show (vm, i);
       session_t *s;
       pool_foreach (s, session_main_get_worker (i)->sessions)
 	{

@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <vnet/plugin/plugin.h>
+#include <vlib/unix/plugin.h>
+#include <vpp/app/version.h>
+#include <mihomo_session/pair.h>
+
+static int
+mock_connect (vnet_connect_args_t *args, const ip4_address_t *target, u16 target_port)
+{
+  const ip4_address_t intercepted = { .as_u8 = { 198, 51, 100, 1 } };
+  const ip4_address_t server = { .as_u8 = { 198, 51, 100, 9 } };
+  u16 port = args->sep.transport_proto == TRANSPORT_PROTO_TCP ? 443 : 5353;
+  if (target->as_u32 != intercepted.as_u32 || target_port != clib_host_to_net_u16 (port))
+    return -1;
+  args->sep.ip.ip4 = server;
+  args->sep.port = clib_host_to_net_u16 (9000);
+  return vnet_connect (args);
+}
+
+static clib_error_t *
+mock_outbound_init (vlib_main_t *vm)
+{
+  mihomo_session_register_fn *register_outbound =
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_register_outbound");
+  if (!register_outbound || register_outbound ("mock", mock_connect))
+    return clib_error_return (0, "cannot attach mock Session outbound");
+  return 0;
+}
+
+VLIB_INIT_FUNCTION (mock_outbound_init);
+
+VLIB_PLUGIN_REGISTER () = {
+  .version = VPP_BUILD_VER,
+  .description = "Mihomo Session test outbound",
+  .default_disabled = 1,
+};

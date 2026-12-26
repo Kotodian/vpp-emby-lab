@@ -4,7 +4,7 @@ maintainer: QianKaiLin <417350372@qq.com>
 features:
   - Deliver SFDP-selected IPv4 TCP and UDP flows to a built-in Session application
   - Report accepted and released connections and original endpoints per worker
-  - Relay to the original destination on explicit CLI enablement for new flows
+  - Pass original destination metadata to the registered outbound
   - Bound per-worker session pairs and resume FIFO transfer on dequeue
   - Propagate TCP half-close and cancel both endpoints on SFDP expiry
 description: Post-lookup transport ingress in the default Session FIB

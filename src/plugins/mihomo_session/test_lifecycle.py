@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise both sides of the relay in an isolated no-pci VPP.
+"""Exercise Session pairs in an isolated no-pci VPP.
 
-Use the same Scapy and PYTHONPATH settings as test_session.py.
+After building VPP with mihomo and mihomo_session, run from the repo root
+with Scapy installed and PYTHONPATH=src/vpp-api/python:src/plugins/mihomo.
+
+ninja -C build-root/build-m131a mihomo_session_unittest_plugin
+python3 src/plugins/mihomo_session/test_lifecycle.py build-root/build-m131a
+python3 src/plugins/mihomo_session/test_lifecycle.py build-root/build-m131a --workers 2
 """
 
+from functools import partial
 from pathlib import Path
 import re
 import tempfile
@@ -14,16 +20,18 @@ from scapy.all import IP, TCP, UDP, rdpcap, wrpcap
 from test_session import main, setup_policy
 
 
-def lifecycle(api, workers, capacity):
+def lifecycle(api, workers, capacity, *, with_mock):
     cli, check = setup_policy(api)
     cli("create packet-generator interface pg2")
     cli("set int ip address pg2 198.51.100.2/24")
     cli("set int state pg2 up")
     cli("set ip neighbor pg2 198.51.100.1 02:00:00:00:01:01 static")
     cli("set sfdp timeout tenant 101 established 1")
-    cli("mihomo session relay enable")
+    cli("set ip neighbor pg2 198.51.100.9 02:00:00:00:01:09 static")
+    check(api.mihomo_session_outbound_add_del(is_add=True, name="mock"))
+    check(api.mihomo_group_member_add_del(is_add=True, group="media", outbound="mock"))
     client = IP(src="192.0.2.2", dst="198.51.100.1")
-    backend = IP(src="198.51.100.1", dst="198.51.100.2")
+    backend = IP(src="198.51.100.9", dst="198.51.100.2")
     serial = 0
 
     def diagnostics():
@@ -70,11 +78,43 @@ def lifecycle(api, workers, capacity):
             time.sleep(0.05)
         for accepted, released in re.findall(r"accepted (\d+) released (\d+)", status):
             assert accepted == released, status
-        assert "outbound local refs 0" in cli("show mihomo flows")
+        flows = cli("show mihomo flows")
+        for name in ("local", "mock"):
+            assert f"outbound {name} refs 0" in flows, flows
         print(status)
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        outgoing = capture(2)
+        # Both destinations are routable. The unbound selection must emit
+        # neither a SYN nor a datagram, even with the mock plugin loaded.
+        incoming = capture(1)
+        send([client / TCP(sport=4900, dport=443, seq=100, flags="S")], worker=1)
+        (synack,) = read(1, incoming)
+        ack = (synack[TCP].seq + 1) & 0xFFFFFFFF
+        tcp = TCP(sport=4900, dport=443, seq=101, ack=ack, flags="PA")
+        udp = UDP(sport=4901, dport=5353)
+        send([client / tcp / b"passive", client / udp / b"passive"], worker=1)
+        status = cli("show mihomo session")
+        assert "target 198.51.100.1:443" in status, status
+        assert "target 198.51.100.1:5353" in status, status
+        check(api.mihomo_group_select(group="media", outbound="mock"))
+        send([client / udp / b"still passive"])
+        probe = client / UDP(sport=4902, dport=5353) / b"probe"
+        send([probe], worker=1)
+        send([client / udp / b"pinned"])
+        cli("packet-generator capture pg2 disable")
+        if with_mock:
+            (packet,) = rdpcap(str(outgoing))
+            assert packet[IP].dst == backend.src and packet[UDP].dport == 9000
+            assert bytes(packet[UDP].payload) == b"probe"
+        else:
+            assert not outgoing.exists() or not rdpcap(str(outgoing)), diagnostics()
+        check(api.sfdp_kill_session(is_all=True))
+        wait_empty()
+        if not with_mock:
+            return
+
         outgoing = capture(2)
         payloads = [b"abc", bytes(range(256)) * 5, b"last"]
         for i, payload in enumerate(payloads):
@@ -85,9 +125,11 @@ def lifecycle(api, workers, capacity):
         assert flow.thread_index == (2 if workers else 0)
         assert "target 198.51.100.1:5353" in cli("show mihomo session")
         port = datagrams[0][UDP].sport
-        assert all(p[UDP].sport == port and p[UDP].dport == 5353 for p in datagrams)
+        for packet in datagrams:
+            assert packet[IP].dst == backend.src
+            assert packet[UDP].sport == port and packet[UDP].dport == 9000
         incoming = capture(1)
-        answer = backend / UDP(sport=5353, dport=port) / b"answer"
+        answer = backend / UDP(sport=9000, dport=port) / b"answer"
         send([answer], upstream=True, worker=1)
         (reply,) = read(1, incoming)
         assert reply[IP].src == client.dst and reply[IP].dst == client.src
@@ -102,7 +144,7 @@ def lifecycle(api, workers, capacity):
         wait_empty()
 
         if workers:
-            cli("mihomo session relay disable")
+            check(api.mihomo_group_select(group="media", outbound="local"))
             send(
                 [
                     client / UDP(sport=6000 + i, dport=5353) / b"full"
@@ -114,7 +156,7 @@ def lifecycle(api, workers, capacity):
             assert "pairs 128 " in status and "full 12" in status, status
             check(api.sfdp_kill_session(is_all=True))
             wait_empty()
-            cli("mihomo session relay enable")
+            check(api.mihomo_group_select(group="media", outbound="mock"))
 
         def handshake(sport):
             incoming = capture(1)
@@ -126,6 +168,7 @@ def lifecycle(api, workers, capacity):
             send([client / TCP(sport=sport, dport=443, seq=101, ack=ack, flags="A")])
             (syn,) = read(2, outgoing)
             assert syn[TCP].flags == "S"
+            assert syn[IP].dst == backend.src and syn[TCP].dport == 9000
             return ack, syn[TCP].sport, (syn[TCP].seq + 1) & 0xFFFFFFFF
 
         send([client / TCP(sport=5099, dport=443, seq=100, flags="S")], worker=1)
@@ -153,7 +196,7 @@ def lifecycle(api, workers, capacity):
 
         def response(seq, received, flags="A", data=b"", window=65535):
             tcp = TCP(
-                sport=443, dport=port, seq=seq, ack=(start + received) & 0xFFFFFFFF,
+                sport=9000, dport=port, seq=seq, ack=(start + received) & 0xFFFFFFFF,
                 flags=flags, window=window,
             )
             return backend / tcp / data
@@ -209,8 +252,10 @@ def lifecycle(api, workers, capacity):
 
 
 if __name__ == "__main__":
+    plugins = "plugin mihomo_session_plugin.so { enable }"
+    main(partial(lifecycle, with_mock=False), extra_plugins=plugins, description=__doc__)
     main(
-        lifecycle,
-        extra_plugins="plugin mihomo_session_plugin.so { enable }",
+        partial(lifecycle, with_mock=True),
+        extra_plugins=plugins + " plugin mihomo_session_unittest_plugin.so { enable }",
         description=__doc__,
     )

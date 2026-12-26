@@ -780,6 +780,14 @@ dpdk_bind_devices_to_uio (dpdk_config_main_t * conf)
 	    devconf->is_blacklisted = 1;
 	  }
       }
+#ifdef RTE_NET_R8169
+    /* Only bind explicitly configured Realtek RTL8125 ports. */
+    else if (d->vendor_id == 0x10ec && d->device_id == 0x8125)
+      {
+	if (!devconf || devconf->is_blacklisted)
+	  continue;
+      }
+#endif
     /* all Intel network devices */
     else if (d->vendor_id == 0x8086 && d->device_class == PCI_CLASS_NETWORK_ETHERNET)
       ;

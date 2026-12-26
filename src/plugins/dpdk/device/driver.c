@@ -113,6 +113,9 @@ static dpdk_driver_t dpdk_drivers[] = {
     .interface_name_prefix = "NetVSC",
   },
   {
+    .drivers = DPDK_DRIVERS ({ "net_r8169", "Realtek RTL8125" }),
+  },
+  {
     .drivers = DPDK_DRIVERS ({ "net_ena", "AWS ENA VF" }),
     .interface_name_prefix = "VirtualFunctionEthernet",
     .enable_rxq_int = 1,

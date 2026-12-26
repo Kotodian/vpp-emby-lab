@@ -967,6 +967,10 @@ session_enqueue_dgram_connection_cl (session_t *s, session_dgram_hdr_t *hdr,
   session_t *awls;
 
   awls = app_listener_select_wrk_cl_session (s, hdr);
+  /* Only the selected app worker session owns the receive FIFO. */
+  if (PREDICT_FALSE (svm_fifo_max_enqueue_prod (awls->rx_fifo) <
+		     sizeof (*hdr) + hdr->data_length))
+    return 0;
   return session_enqueue_dgram_connection_inline (awls, hdr, b, proto,
 						  queue_event, 1 /* is_cl */);
 }

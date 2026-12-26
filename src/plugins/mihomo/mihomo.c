@@ -6,6 +6,19 @@
 
 mihomo_main_t mihomo_main;
 
+static clib_error_t *
+mihomo_init (vlib_main_t *vm)
+{
+  mihomo_main.source = fib_source_allocate ("mihomo", FIB_SOURCE_PRIORITY_HI, FIB_SOURCE_BH_SIMPLE);
+  mihomo_group_dpo_init ();
+  mihomo_rule_dpo_init ();
+  return 0;
+}
+
+VLIB_INIT_FUNCTION (mihomo_init) = {
+  .runs_after = VLIB_INITS ("fib_module_init"),
+};
+
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
   .description = "Mihomo policy groups",

@@ -5,20 +5,62 @@
 
 #include <stdbool.h>
 #include <vnet/vnet.h>
+#include <vnet/fib/fib_table.h>
+#include <vlibapi/api_types.h>
+#include <mihomo/mihomo.api_types.h>
 
 typedef struct
 {
   u8 *name;
+  vl_api_mihomo_action_t action;
+  u32 memberships;
+  dpo_id_t dpo;
+} mihomo_outbound_t;
+
+typedef struct
+{
+  u8 *name;
+  u32 *members;
+  u32 selected;
+  u32 locks;
+  dpo_id_t next;
 } mihomo_group_t;
+
+typedef struct
+{
+  u32 table_id;
+  ip4_address_t address;
+  u32 len;
+} mihomo_rule_key_t;
+
+typedef struct
+{
+  mihomo_rule_key_t key;
+  u32 locks;
+  dpo_id_t next;
+} mihomo_rule_t;
 
 typedef struct
 {
   mihomo_group_t *groups;
   uword *group_by_name;
+  mihomo_outbound_t *outbounds;
+  uword *outbound_by_name;
+  mihomo_rule_t *rules;
+  uword *rule_by_key;
+  fib_source_t source;
+  dpo_type_t group_type;
+  dpo_type_t rule_type;
 } mihomo_main_t;
 
 extern mihomo_main_t mihomo_main;
 
 int mihomo_group_add_del (bool is_add, const u8 *name);
+int mihomo_outbound_add_del (bool is_add, const u8 *name, vl_api_mihomo_action_t action);
+int mihomo_group_member_add_del (bool is_add, const u8 *name, const u8 *outbound);
+int mihomo_group_select (const u8 *name, const u8 *outbound);
+int mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name);
+void mihomo_group_dpo_init (void);
+void mihomo_rule_dpo_init (void);
 
 #endif

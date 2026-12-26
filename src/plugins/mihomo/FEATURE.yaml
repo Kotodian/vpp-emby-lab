@@ -4,6 +4,8 @@ maintainer: QianKaiLin <417350372@qq.com>
 features:
   - Create and delete empty policy groups by name
   - List group names and instance-local IDs
-description: Named policy groups for Mihomo
+  - Select a named DIRECT or REJECT outbound from explicit group members
+  - Replace IPv4 policy prefixes in nonzero FIB tables and forward DIRECT via table 0
+description: IPv4 prefix policies and named groups for Mihomo
 state: experimental
 properties: [API, CLI]

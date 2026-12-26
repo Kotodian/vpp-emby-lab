@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-option version = "1.0.0";
+option version = "1.1.0";
+
+import "vnet/ip/ip_types.api";
 
 /** Ensure an empty group exists (is_add) or is absent.
     Names are case-sensitive, nonempty and must not contain NUL.
@@ -25,4 +27,97 @@ define mihomo_group_details
   u32 context;
   u32 group_id;
   string name[];
+};
+
+enum mihomo_action : u8
+{
+  MIHOMO_ACTION_DIRECT = 1,
+  MIHOMO_ACTION_REJECT = 2,
+};
+
+/** Outbound names are nonempty, NUL-terminated, up to 127 bytes.
+    Delete by name. An in-use outbound cannot change action.
+*/
+autoreply define mihomo_outbound_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  vl_api_mihomo_action_t action;
+  string name[128];
+};
+
+define mihomo_outbound_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_outbound_details
+{
+  u32 context;
+  u32 outbound_id;
+  vl_api_mihomo_action_t action;
+  string name[128];
+};
+
+/** Membership is explicit. Removing a selected member requires switching
+    first or removing all rules referring to the group.
+*/
+autoreply define mihomo_group_member_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  string outbound[128];
+  string group[];
+};
+
+autoreply define mihomo_group_select
+{
+  u32 client_index;
+  u32 context;
+  string outbound[128];
+  string group[];
+};
+
+define mihomo_group_member_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_group_member_details
+{
+  u32 context;
+  bool selected;
+  string outbound[128];
+  string group[];
+};
+
+/** Key is (existing nonzero table ID, normalized IPv4 prefix).
+    Add or replace requires a group with a selection. Delete ignores group.
+*/
+autoreply define mihomo_fib_rule_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 table_id;
+  vl_api_ip4_prefix_t prefix;
+  string group[];
+};
+
+define mihomo_rule_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_rule_details
+{
+  u32 context;
+  u32 table_id;
+  vl_api_ip4_prefix_t prefix;
+  string group[];
 };

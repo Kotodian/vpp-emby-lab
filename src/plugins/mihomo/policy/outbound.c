@@ -1,0 +1,51 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <mihomo/mihomo.h>
+#include <vnet/dpo/drop_dpo.h>
+#include <vnet/dpo/lookup_dpo.h>
+
+int
+mihomo_outbound_add_del (bool is_add, const u8 *name, vl_api_mihomo_action_t action)
+{
+  mihomo_main_t *mm = &mihomo_main;
+  uword *id = hash_get_mem (mm->outbound_by_name, name);
+  mihomo_outbound_t *ob = id ? pool_elt_at_index (mm->outbounds, *id) : 0;
+
+  if (!is_add)
+    {
+      if (!ob)
+	return 0;
+      if (ob->memberships)
+	return VNET_API_ERROR_RSRC_IN_USE;
+      hash_unset_mem (mm->outbound_by_name, ob->name);
+      dpo_reset (&ob->dpo);
+      vec_free (ob->name);
+      pool_put (mm->outbounds, ob);
+      return 0;
+    }
+
+  if (action != MIHOMO_ACTION_DIRECT && action != MIHOMO_ACTION_REJECT)
+    return VNET_API_ERROR_UNSUPPORTED;
+  if (ob && ob->action == action)
+    return 0;
+  if (ob && ob->memberships)
+    return VNET_API_ERROR_RSRC_IN_USE;
+
+  if (!ob)
+    {
+      if (!mm->outbound_by_name)
+	mm->outbound_by_name = hash_create_string (0, sizeof (uword));
+      pool_get_zero (mm->outbounds, ob);
+      ob->name = format (0, "%s%c", name, 0);
+      hash_set_mem (mm->outbound_by_name, ob->name, ob - mm->outbounds);
+    }
+
+  ob->action = action;
+  if (action == MIHOMO_ACTION_DIRECT)
+    lookup_dpo_add_or_lock_w_fib_index (fib_table_find (FIB_PROTOCOL_IP4, 0), DPO_PROTO_IP4,
+					LOOKUP_UNICAST, LOOKUP_INPUT_DST_ADDR,
+					LOOKUP_TABLE_FROM_CONFIG, &ob->dpo);
+  else
+    dpo_copy (&ob->dpo, drop_dpo_get (DPO_PROTO_IP4));
+  return 0;
+}

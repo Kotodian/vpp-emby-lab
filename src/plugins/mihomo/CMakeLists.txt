@@ -6,6 +6,10 @@ add_vpp_plugin(mihomo
   mihomo_api.c
   cli.c
   policy/group.c
+  policy/outbound.c
+  policy/fib.c
+  dpo/group.c
+  dpo/rule.c
 
   API_FILES
   mihomo.api

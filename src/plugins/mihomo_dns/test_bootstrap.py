@@ -149,7 +149,9 @@ def check_dns(client, runtime, workers):
     cli("set int ip address pg0 192.0.2.1/24")
     cli("set int state pg0 up")
     cli("set ip neighbor pg0 192.0.2.53 02:00:00:00:00:53 static")
-    cli(f"packet-generator capture pg0 pcap {capture} count 20")
+    # PG counts asynchronous ICMP errors too. Reopening a full capture
+    # truncates the history used by query() to check cumulative DNS counts.
+    cli(f"packet-generator capture pg0 pcap {capture}")
     for invalid in ("bad..name", "-host", "a" * 64):
         assert api.mihomo_dns_resolve(name=invalid).retval < 0
     first = query(1)
@@ -301,6 +303,7 @@ def check_dns(client, runtime, workers):
             ), reply
     assert stop is None and not pending
     final = stats()
+    assert final.queries == state.queries == 12
     assert final.queued == 0
     assert not final.enabled and final.capacity == final.in_use == final.pending == 0
 

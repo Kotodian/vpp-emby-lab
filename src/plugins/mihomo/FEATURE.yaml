@@ -1,0 +1,9 @@
+---
+name: Mihomo policy groups
+maintainer: QianKaiLin <417350372@qq.com>
+features:
+  - Create and delete empty policy groups by name
+  - List group names and instance-local IDs
+description: Named policy groups for Mihomo
+state: experimental
+properties: [API, CLI]

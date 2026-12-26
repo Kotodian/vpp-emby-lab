@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+option version = "1.0.0";
+
+/** Ensure an empty group exists (is_add) or is absent.
+    Names are case-sensitive, nonempty and must not contain NUL.
+*/
+autoreply define mihomo_group_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  string name[];
+};
+
+define mihomo_group_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** group_id is local to this instance and may be reused after deletion. */
+define mihomo_group_details
+{
+  u32 context;
+  u32 group_id;
+  string name[];
+};

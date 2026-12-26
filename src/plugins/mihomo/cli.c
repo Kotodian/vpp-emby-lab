@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <mihomo/mihomo.h>
+
+static clib_error_t *
+show_mihomo_groups (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  mihomo_main_t *mm = &mihomo_main;
+  mihomo_group_t *group;
+
+  vlib_cli_output (vm, "Mihomo groups: %u", pool_elts (mm->groups));
+  pool_foreach (group, mm->groups)
+    vlib_cli_output (vm, "%u %v", (u32) (group - mm->groups), group->name);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_mihomo_groups_command, static) = {
+  .path = "show mihomo groups",
+  .short_help = "show mihomo groups",
+  .function = show_mihomo_groups,
+};

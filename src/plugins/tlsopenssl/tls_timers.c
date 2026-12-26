@@ -43,6 +43,14 @@ openssl_timer_start (openssl_ctx_t *oc, u64 ticks)
   ot->n_timers++;
 }
 
+void
+openssl_connect_timer_start (openssl_ctx_t *oc)
+{
+  i32 ms =
+    session_connect_remaining_ms (oc->ctx.connect_deadline, vlib_time_now (vlib_get_main ()));
+  openssl_timer_start (oc, (u64) clib_max (ms, 0) * 1000 / TLSO_TIMER_TICK_US + 1);
+}
+
 /* Openssl retransmits lost handshake flights only if asked to once their timeouts expire */
 void
 openssl_dtls_timer_update (openssl_ctx_t *oc)
@@ -120,5 +128,21 @@ openssl_timers_update_time (f64 now, u8 thread_index)
 
   for (i = 0; i < vec_len (expired); i++)
     if (!pool_is_free_index (openssl_main.ctx_pool[thread_index], expired[i]))
-      openssl_dtls_timer_expired (openssl_main.ctx_pool[thread_index][expired[i]]);
+      {
+	openssl_ctx_t *oc = openssl_main.ctx_pool[thread_index][expired[i]];
+	if (oc->ctx.tls_type == TRANSPORT_PROTO_DTLS)
+	  openssl_dtls_timer_expired (oc);
+	else if (oc->ctx.connect_deadline &&
+		 !(oc->ctx.flags & (TLS_CONN_F_HS_DONE | TLS_CONN_F_NO_APP_SESSION)))
+	  {
+	    if (session_connect_remaining_ms (oc->ctx.connect_deadline, now) > 0 ||
+		(openssl_main.async && vpp_openssl_is_inflight (&oc->ctx)))
+	      openssl_connect_timer_start (oc);
+	    else
+	      {
+		tls_notify_app_connected (&oc->ctx, SESSION_E_TIMEDOUT);
+		tls_disconnect_transport (&oc->ctx);
+	      }
+	  }
+      }
 }

@@ -1081,6 +1081,8 @@ application_alloc_worker_and_init (application_t * app, app_worker_t ** wrk)
     }
   sm->first_is_protected = 1;
   sm->flags |= SEG_MANAGER_F_CONNECTS;
+  if (application_is_builtin (app))
+    sm->first_segment = *segment_manager_get_segment (sm, 0);
 
   /*
    * Setup app worker

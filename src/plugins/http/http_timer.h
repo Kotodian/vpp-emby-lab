@@ -34,7 +34,8 @@ static inline void
 http_conn_timer_update (http_ctx_t *hc)
 {
   ASSERT (hc->c_thread_index == vlib_get_thread_index ());
-  if (PREDICT_FALSE (hc->is_draining || hc->rx_headers_blocked || http_conn_rx_fifo_blocked (hc)))
+  if (PREDICT_FALSE (hc->connect_deadline || hc->is_draining || hc->rx_headers_blocked ||
+		     http_conn_rx_fifo_blocked (hc)))
     return;
 
   if (PREDICT_FALSE (hc->timer_handle == HTTP_TIMER_HANDLE_INVALID))

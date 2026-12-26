@@ -791,6 +791,18 @@ tcp_send_reset (tcp_connection_t * tc)
 			       TCP_ERROR_RST_SENT, 1);
 }
 
+static inline void
+tcp_syn_timer_update (tcp_worker_ctx_t *wrk, tcp_connection_t *tc)
+{
+  u32 ticks = (u32) tc->rto * TCP_TO_TIMER_TICK;
+  if (tc->syn_deadline)
+    {
+      i32 ms = session_connect_remaining_ms (tc->syn_deadline, vlib_time_now (wrk->vm));
+      ticks = clib_min (ticks, (u64) clib_max (ms, 1) * 1000 * TCP_TO_TIMER_TICK);
+    }
+  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN, ticks);
+}
+
 /**
  *  Send SYN
  *
@@ -811,8 +823,7 @@ tcp_send_syn (tcp_connection_t * tc)
    * Setup retransmit and establish timers before requesting buffer
    * such that we can return if we've ran out.
    */
-  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN,
-		    (u32) tc->rto * TCP_TO_TIMER_TICK);
+  tcp_syn_timer_update (wrk, tc);
 
   if (PREDICT_FALSE (!vlib_buffer_alloc (vm, &bi, 1)))
     {
@@ -2006,10 +2017,16 @@ tcp_timer_retransmit_syn_handler (tcp_connection_t * tc)
   /* Half-open connection actually moved to established but we were
    * waiting for syn retransmit to pop to call cleanup from the right
    * thread. */
-  if (tc->flags & TCP_CONN_HALF_OPEN_DONE)
+  if (clib_atomic_load_acq_n (&tc->flags) & TCP_CONN_HALF_OPEN_DONE)
     {
       if (tcp_half_open_connection_cleanup (tc))
 	TCP_DBG ("could not remove half-open connection");
+      return;
+    }
+
+  if (!tcp_half_open_try_claim (tc))
+    {
+      tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN, 1);
       return;
     }
 
@@ -2019,7 +2036,9 @@ tcp_timer_retransmit_syn_handler (tcp_connection_t * tc)
   tcp_worker_stats_inc (wrk, to_establish, 1);
 
   /* Active open establish timeout */
-  if (tcp_syn_sent_elapsed_time (tc) >= tcp_cfg.syn_sent_time)
+  if ((tc->syn_deadline &&
+       session_connect_remaining_ms (tc->syn_deadline, vlib_time_now (vm)) <= 0) ||
+      tcp_syn_sent_elapsed_time (tc) >= tcp_cfg.syn_sent_time)
     {
       session_stream_connect_notify (&tc->connection, SESSION_E_TIMEDOUT);
       tcp_connection_cleanup (tc);
@@ -2031,6 +2050,7 @@ tcp_timer_retransmit_syn_handler (tcp_connection_t * tc)
       tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN,
 			tcp_cfg.alloc_err_timeout);
       tcp_worker_stats_inc (wrk, no_buffer, 1);
+      tcp_half_open_unclaim (tc);
       return;
     }
 
@@ -2048,8 +2068,8 @@ tcp_timer_retransmit_syn_handler (tcp_connection_t * tc)
 
   tcp_enqueue_half_open (wrk, tc, b, bi);
 
-  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT_SYN,
-		    (u32) tc->rto * TCP_TO_TIMER_TICK);
+  tcp_syn_timer_update (wrk, tc);
+  tcp_half_open_unclaim (tc);
 }
 
 /**

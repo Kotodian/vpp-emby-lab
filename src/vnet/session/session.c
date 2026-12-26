@@ -435,20 +435,46 @@ session_half_open_cleanup_notify_custom (session_t *ho, transport_cleanup_cb_fn 
   app_worker_cleanup_ho_notify (app_wrk, ho, cb_fn);
 }
 
-static void
-session_half_open_cleanup_notify_rpc (void *args)
-{
-  session_t *ho = ho_session_get (pointer_to_uword (args));
-  transport_cleanup_cb_fn cb_fn = 0;
-  transport_connection_t *tc;
+/* A half-open stays allocated until its cleanup notification is consumed.
+ * Use that storage as an intrusive mailbox, so cleanup never waits for a
+ * shared MQ lock or loses the notification on a full ring. Links are
+ * one-based, zero means end and ~0 means the producer is still linking. */
+static session_cleanup_queue_t ho_cleanup;
+static vlib_node_registration_t ho_cleanup_node;
 
-  if (ho->flags & SESSION_F_TPT_INIT_CLOSE)
+VLIB_NODE_FN (ho_cleanup_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  ASSERT (vm->thread_index == transport_cl_thread ());
+  session_cleanup_batch (&ho_cleanup);
+  u32 n = 0;
+  while (ho_cleanup.batch && n < 32)
     {
-      tc = transport_get_half_open (session_get_transport_proto (ho), ho->connection_index);
-      cb_fn = transport_get_cleanup_cb_fn (tc);
+      session_t *ho = ho_session_get (ho_cleanup.batch - 1);
+      u32 next = clib_atomic_load_acq_n (&ho->ho_cleanup_next);
+      if (next == ~0U)
+	return n; /* The producer will signal after linking. */
+      ho_cleanup.batch = next;
+      transport_cleanup_cb_fn cb_fn = 0;
+      if (ho->flags & SESSION_F_TPT_INIT_CLOSE)
+	{
+	  transport_connection_t *tc =
+	    transport_get_half_open (session_get_transport_proto (ho), ho->connection_index);
+	  cb_fn = transport_get_cleanup_cb_fn (tc);
+	}
+      session_half_open_cleanup_notify_custom (ho, cb_fn);
+      n++;
     }
-  session_half_open_cleanup_notify_custom (ho, cb_fn);
+  if (ho_cleanup.batch || clib_atomic_load_acq_n (&ho_cleanup.head))
+    vlib_node_set_interrupt_pending (vm, node->node_index);
+  return n;
 }
+
+VLIB_REGISTER_NODE (ho_cleanup_node, static) = {
+  .name = "session-half-open-cleanup",
+  .type = VLIB_NODE_TYPE_SCHED,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
 
 void
 session_half_open_delete_request (transport_connection_t *tc, transport_cleanup_cb_fn cb_fn)
@@ -464,21 +490,20 @@ session_half_open_delete_request (transport_connection_t *tc, transport_cleanup_
     }
   session_set_state (ho, SESSION_STATE_TRANSPORT_DELETED);
 
-  /* Notification from ctrl thread accepted without rpc */
+  /* The control thread can consume its own notification inline. */
   if (tc->thread_index == transport_cl_thread ())
     {
       session_half_open_cleanup_notify_custom (ho, cb_fn);
     }
   else
     {
-      void *args = uword_to_pointer ((uword) tc->s_index, void *);
       if (cb_fn)
 	{
 	  transport_set_cleanup_cb_fn (tc, cb_fn);
 	  ho->flags |= SESSION_F_TPT_INIT_CLOSE;
 	}
-      session_send_rpc_evt_to_thread_force (transport_cl_thread (),
-					    session_half_open_cleanup_notify_rpc, args);
+      session_cleanup_push (&ho_cleanup, ho->session_index, &ho->ho_cleanup_next,
+			    ho_cleanup_node.index);
     }
 }
 
@@ -556,6 +581,7 @@ session_alloc_for_stream (session_handle_t parent_handle)
       return 0;
     }
   s->session_type = ps->session_type;
+  s->flags |= ps->flags & SESSION_F_BOUNDED_CONNECT;
   s->connection_index = SESSION_INVALID_INDEX;
   /* don't use session_set_state() here because connection index is not valid and elog might assert
    */
@@ -993,10 +1019,12 @@ session_stream_connect_notify (transport_connection_t * tc,
       return app_worker_connect_notify (app_wrk, s, err, opaque);
     }
 
+  u32 fifo_flags = ho->flags & SESSION_F_BOUNDED_CONNECT;
   s = session_alloc_for_connection (tc);
   session_set_state (s, SESSION_STATE_CONNECTING);
   s->app_wrk_index = app_wrk->wrk_index;
   s->opaque = opaque;
+  s->flags |= fifo_flags;
   new_si = s->session_index;
   new_ti = s->thread_index;
 
@@ -1571,6 +1599,8 @@ session_open_vc (session_endpoint_cfg_t *rmt, session_handle_t *rsh)
    */
   ho = session_alloc_for_half_open (tc);
   ho->app_wrk_index = app_wrk->wrk_index;
+  if (rmt->transport_flags & TRANSPORT_CFG_F_BOUNDED_CONNECT)
+    ho->flags |= SESSION_F_BOUNDED_CONNECT;
   ho->ho_index = app_worker_add_half_open (app_wrk, session_handle (ho));
   ho->opaque = rmt->opaque;
   *rsh = session_handle (ho);

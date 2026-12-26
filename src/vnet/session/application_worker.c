@@ -173,8 +173,11 @@ app_worker_alloc_session_fifos (segment_manager_t * sm, session_t * s)
   svm_fifo_t *rx_fifo = 0, *tx_fifo = 0;
   int rv;
 
-  if ((rv = segment_manager_alloc_session_fifos (sm, s->thread_index,
-						 &rx_fifo, &tx_fifo)))
+  if (s->flags & SESSION_F_BOUNDED_CONNECT)
+    rv = segment_manager_alloc_first_fifos (sm, s->thread_index, &rx_fifo, &tx_fifo);
+  else
+    rv = segment_manager_alloc_session_fifos (sm, s->thread_index, &rx_fifo, &tx_fifo);
+  if (rv)
     return rv;
 
   rx_fifo->vpp_sh = s->handle;

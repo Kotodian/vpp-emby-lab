@@ -128,7 +128,8 @@ typedef enum tcp_cfg_flag_
   _ (FINRCVD, "FIN received")                                                                      \
   _ (SMALL_RWND_SENT, "Small RWND sent")                                                           \
   _ (TLP_PENDING, "TLP outcome pending")                                                           \
-  _ (HALF_CLOSED, "App half-closed")
+  _ (HALF_CLOSED, "App half-closed")                                                               \
+  _ (HALF_OPEN_CLAIMED, "Half-open completion in progress")
 
 typedef enum tcp_connection_flag_bits_
 {
@@ -536,7 +537,7 @@ typedef struct _tcp_connection
 
   tcp_dsack_undo_t dsack_undo; /**< Retransmit budget for D-SACK undo */
   u32 protect_index;	       /**< in the protect pool of the thread, if PROTECTED */
-  u32 unused2;		       /**< Unused, keeps the layout */
+  u32 syn_deadline;	       /**< Optional connect deadline in milliseconds */
 
   u32 iss;		/**< initial sent sequence */
   u32 irs;		/**< initial remote sequence */

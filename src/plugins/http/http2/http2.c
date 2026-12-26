@@ -579,6 +579,7 @@ http2_client_setup_failed (http_ctx_t *hc, session_error_t error)
   app_worker_t *app_wrk;
 
   HTTP_DBG (1, "setup failed before server SETTINGS: %U", format_session_error, error);
+  hc->connect_deadline = 0;
   hc->flags &= ~HTTP_CONN_F_EXPECT_SERVER_SETTINGS;
   http_conn_stat_inc_for_ctx (hc, HTTP_CONN_STAT_SETUP_FAILED_HTTP);
   ho_flags = __atomic_fetch_or (&ho_hc->flags, HTTP_CONN_F_HO_DONE, __ATOMIC_RELEASE);
@@ -3516,6 +3517,17 @@ http2_handle_settings_frame (http_ctx_t *hc, http2_frame_header_t *fh)
       if (hc->flags & HTTP_CONN_F_EXPECT_SERVER_SETTINGS)
 	{
 	  hc->flags &= ~HTTP_CONN_F_EXPECT_SERVER_SETTINGS;
+	  if (hc->connect_deadline)
+	    {
+	      if (pool_needs_realloc (wrk->ctx_pool) ||
+		  pool_needs_realloc (session_main_get_worker (hc->c_thread_index)->sessions))
+		{
+		  http2_client_setup_failed (hc, SESSION_E_ALLOC);
+		  return HTTP2_ERROR_INTERNAL_ERROR;
+		}
+	      hc->connect_deadline = 0;
+	      http_conn_timer_update (hc);
+	    }
 	  HTTP_DBG (1, "client connection established");
 	  u32 hc_index = hc->hc_hc_index;
 	  clib_thread_index_t thread_index = hc->c_thread_index;

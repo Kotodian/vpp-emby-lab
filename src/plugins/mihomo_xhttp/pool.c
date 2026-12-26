@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_xhttp/internal.h>
+#include <vnet/tcp/tcp.h>
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 #include <vppinfra/interrupt.h>
@@ -10,19 +11,12 @@ xh_worker_t *xh_workers;
 static u32 app_index;
 
 xh_dial_t *xh_dials;
+u32 xh_connecting;
+typedef bool (*reserve_fn_t) (u32, u32);
+static reserve_fn_t reserve_http, reserve_tls;
 static vlib_node_registration_t xh_owner_node;
 static void *dial_pending;
 static vlib_node_registration_t xh_connect_node;
-
-/* Each worker publishes only its own slots. The connect node and the
- * completion worker claim one by token. A claimed slot stays busy until completion or cancellation.
- */
-static xh_dial_t *
-claim (u32 token)
-{
-  xh_dial_t *d = &xh_dials[token % vec_len (xh_dials)];
-  return clib_atomic_cmp_and_swap (&d->token, token, XH_BUSY) == token ? d : 0;
-}
 
 void
 xh_drop (session_handle_t handle)
@@ -47,6 +41,9 @@ xh_drop (session_handle_t handle)
 int
 xh_child (xh_flow_t *f, xh_stream_t *stream)
 {
+  u32 thread = vlib_get_thread_index ();
+  if (pool_needs_realloc (session_main_get_worker (thread)->sessions) || !reserve_http (thread, 1))
+    return SESSION_E_ALLOC;
   u32 context = 2 * (f - xh_worker ()->flows) + (stream == &f->post);
   vnet_connect_args_t a = { .app_index = app_index, .api_context = context };
   a.sep_ext.parent_handle = f->parent->session;
@@ -111,8 +108,6 @@ start_flow (xh_parent_t *p, const xh_open_t *r)
 		    .timer = ~0,
 		    .opened = xh_now () };
   f->activity = f->opened;
-  f->handle =
-    ((u64) vlib_get_thread_index () << 32) | (u32) (++w->generation * XH_FLOWS + (f - w->flows));
   int rv;
   f->base_len = r->base_len;
   vec_add (f->target, (u8 *) r->target, r->target_len);
@@ -126,6 +121,7 @@ start_flow (xh_parent_t *p, const xh_open_t *r)
    * could occupy every peer slot and permanently starve uploads. */
   if ((rv = xh_child (f, &f->get)) || (rv = xh_child (f, &f->post)) || (rv = xh_request (f, false)))
     goto fail;
+  f->handle = f->get.session;
   p->members |= 1ULL << (f - w->flows);
   clib_atomic_fetch_add_rel (&p->count, 1);
   w->stats.streams += 2;
@@ -170,7 +166,9 @@ finish_open (xh_dial_t *d, mihomo_xhttp_event_t event)
 {
   mihomo_xhttp_notify_t notify = d->request.notify;
   u64 cookie = d->request.cookie;
-  clib_atomic_store_rel_n (&d->token, 0);
+  if (clib_atomic_load_relax_n (&d->state) == XH_CONNECTING)
+    clib_atomic_fetch_sub_rel (&xh_connecting, 1);
+  clib_atomic_store_rel_n (&d->state, XH_UNUSED);
   if (event == XHTTP_READY)
     return;
   xh_worker ()->stats.failed += event == XHTTP_FAILED;
@@ -179,16 +177,23 @@ finish_open (xh_dial_t *d, mihomo_xhttp_event_t event)
 }
 
 static int
-connected (u32 app, u32 token, session_t *s, session_error_t error)
+connected (u32 app, u32 id, session_t *s, session_error_t error)
 {
   xh_worker_t *w = xh_worker ();
-  xh_dial_t *d = claim (token);
-  if (!d || error || !s || http_session_get_version (s) != HTTP_VERSION_2)
+  xh_dial_t *d = vec_elt_at_index (xh_dials, id);
+  if (PREDICT_FALSE (clib_atomic_load_acq_n (&d->state) != XH_CONNECTING))
     {
       if (!error && s)
 	xh_drop (session_handle (s));
-      if (d)
-	finish_open (d, XHTTP_FAILED);
+      return 0;
+    }
+  bool timeout =
+    error == SESSION_E_TIMEDOUT || session_connect_remaining_ms (d->deadline, xh_now ()) <= 0;
+  if (timeout || error || !s || http_session_get_version (s) != HTTP_VERSION_2)
+    {
+      if (!error && s)
+	xh_drop (session_handle (s));
+      finish_open (d, timeout ? XHTTP_TIMEOUT : XHTTP_FAILED);
       return 0;
     }
 
@@ -223,19 +228,34 @@ connected (u32 app, u32 token, session_t *s, session_error_t error)
 }
 
 static void
-dial (u32 token)
+dial (u32 id)
 {
-  xh_dial_t *d = claim (token);
-  if (!d)
+  xh_dial_t *d = &xh_dials[id];
+  if (clib_atomic_load_acq_n (&d->state) != XH_CONNECTING)
     return;
-  mihomo_xhttp_endpoint_t ep = d->request.endpoint;
-  clib_atomic_store_rel_n (&d->token, token);
+  if (session_connect_remaining_ms (d->deadline, xh_now ()) <= 0)
+    {
+      finish_open (d, XHTTP_TIMEOUT);
+      return;
+    }
+  u32 thread = vlib_get_thread_index ();
+  if (pool_free_elts (session_main_get_worker (thread)->sessions) <
+	POOL_REALLOC_SAFE_ELT_THRESH + 3 ||
+      pool_needs_realloc (tcp_get_worker (thread)->connections) ||
+      !transport_reserve_local_endpoints (1) || !reserve_http (thread, 1) ||
+      !reserve_tls (thread, 1))
+    {
+      xh_worker ()->stats.allocation_failures++;
+      finish_open (d, XHTTP_FAILED);
+      return;
+    }
+  const mihomo_xhttp_endpoint_t *ep = &d->request.endpoint;
   vnet_connect_args_t a = { .app_index = app_index,
-			    .api_context = token,
+			    .api_context = id,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
-  a.sep.ip = ep.ip;
-  a.sep.is_ip4 = ep.is_ip4;
-  a.sep.port = ep.port;
+  a.sep.ip = ep->ip;
+  a.sep.is_ip4 = ep->is_ip4;
+  a.sep.port = ep->port;
   a.sep.transport_proto = TRANSPORT_PROTO_HTTP;
   a.sep_ext.flags = SESSION_ENDPT_CFG_F_SECURE;
   transport_endpt_ext_cfg_t *ext = session_endpoint_add_ext_cfg (
@@ -246,38 +266,23 @@ dial (u32 token)
   c->tls_profile_index = ~0;
   c->verify_cfg = TLS_VERIFY_F_PEER | TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT;
   c->alpn_protos[0] = TLS_ALPN_PROTO_HTTP_2;
-  clib_memcpy_fast (c->hostname, ep.hostname, strlen (ep.hostname) + 1);
+  clib_memcpy_fast (c->hostname, ep->hostname, strlen (ep->hostname) + 1);
+  ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE,
+				      sizeof (u32));
+  ext->opaque = d->deadline;
+  a.sep.transport_flags |= TRANSPORT_CFG_F_BOUNDED_CONNECT;
   int rv = vnet_connect (&a);
-  d->half_open = rv ? SESSION_INVALID_HANDLE : a.sh;
   session_endpoint_free_ext_cfgs (&a.sep_ext);
   if (rv)
-    connected (app_index, token, 0, rv);
+    finish_open (d, XHTTP_FAILED);
 }
 
-static void
-cancel_dial (u32 token)
-{
-  xh_dial_t *d = &xh_dials[token % vec_len (xh_dials)];
-  /* Completion may already have retired the HTTP half-open. The handle
-   * alone cannot distinguish a new user of the same Session pool slot. */
-  if (d->half_open != SESSION_INVALID_HANDLE)
-    {
-      session_t *s = session_get_from_handle_if_valid (d->half_open);
-      if (s && (s->flags & SESSION_F_HALF_OPEN) && s->opaque == token &&
-	  session_get_transport_proto (s) == TRANSPORT_PROTO_HTTP)
-	session_cleanup_half_open (d->half_open);
-    }
-  finish_open (d, XHTTP_TIMEOUT);
-}
-
-/* A timeout can supersede an unprocessed connect. Publish both the
- * generation and operation together, then wake the sole consumer. */
 void
-xh_schedule_dial (u32 token, bool cancel)
+xh_schedule_dial (u32 id)
 {
-  u32 id = token % vec_len (xh_dials);
-  clib_atomic_store_rel_n (&xh_dials[id].command, ((u64) token << 1) | cancel);
+  clib_atomic_fence_rel ();
   clib_interrupt_set_atomic (dial_pending, id);
+  clib_atomic_fence_rel ();
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (transport_cl_thread ()),
 				   xh_connect_node.index);
 }
@@ -289,11 +294,7 @@ VLIB_NODE_FN (xh_connect_node)
   u32 processed = 0;
   while (processed < XH_BATCH && (id = clib_interrupt_get_next_and_clear (dial_pending, id)) != -1)
     {
-      u64 command = clib_atomic_swap_acq_n (&xh_dials[id].command, 0);
-      if (command & 1)
-	cancel_dial (command >> 1);
-      else if (command)
-	dial (command >> 1);
+      dial (id);
       processed++;
     }
   if (processed == XH_BATCH)
@@ -310,7 +311,9 @@ VLIB_REGISTER_NODE (xh_connect_node, static) = {
 void
 xh_dispatch (u32 owner, u32 id)
 {
+  clib_atomic_fence_rel ();
   clib_interrupt_set_atomic (xh_workers[owner].commands, id);
+  clib_atomic_fence_rel ();
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (owner), xh_owner_node.index);
 }
 
@@ -329,7 +332,7 @@ open_reserved (xh_dial_t *d)
   clib_atomic_fetch_sub_rel (&p->reservations, 1);
   if (rv == SESSION_E_MAX_STREAMS_HIT)
     {
-      clib_atomic_store_rel_n (&d->token, XH_RETRY);
+      clib_atomic_store_rel_n (&d->state, XH_RETRY);
       xh_signal_manager ();
       return;
     }
@@ -354,7 +357,7 @@ VLIB_NODE_FN (xh_owner_node)
       else if (id >= XH_OPEN_CMD)
 	{
 	  xh_dial_t *d = &xh_dials[vm->thread_index * XH_FLOWS + id - XH_OPEN_CMD];
-	  if (clib_atomic_load_acq_n (&d->token) == XH_BUSY)
+	  if (clib_atomic_load_acq_n (&d->state) == XH_RESERVED)
 	    open_reserved (d);
 	}
       else
@@ -390,13 +393,13 @@ xh_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t no
   xh_worker_t *w = xh_worker ();
   u32 base = vlib_get_thread_index () * XH_FLOWS;
   for (u32 i = base; i < base + XH_FLOWS; i++)
-    if (!clib_atomic_load_acq_n (&xh_dials[i].token))
+    if (!clib_atomic_load_acq_n (&xh_dials[i].state))
       {
 	xh_dial_t *d = &xh_dials[i];
 	d->request.endpoint = *ep;
 	d->request.cookie = cookie;
 	d->request.notify = notify;
-	clib_atomic_store_rel_n (&d->token, XH_NEW);
+	clib_atomic_store_rel_n (&d->state, XH_NEW);
 	xh_signal_manager ();
 	return 0;
       }
@@ -427,6 +430,35 @@ static session_cb_vft_t callbacks = {
   .builtin_app_rx_callback = xh_rx,
 };
 
+/* A SYN can complete on any RX worker. Account for the CL half-opens,
+ * the established TCP/TLS/HTTP chain, and the children of active parents. */
+static int
+reserve_pools (void)
+{
+  reserve_http = vlib_get_plugin_symbol ("http_plugin.so", "http_reserve_client_contexts");
+  reserve_tls = vlib_get_plugin_symbol ("tlsopenssl_plugin.so", "openssl_reserve_client_contexts");
+  if (!reserve_http || !reserve_tls)
+    return SESSION_E_NOCRYPTOENG;
+  u32 pending = XH_FLOWS;
+  if (!transport_reserve_local_endpoints (pending + vlib_get_n_threads () * XH_PARENTS))
+    return SESSION_E_ALLOC;
+  for (u32 i = transport_cl_thread (); i < vlib_get_n_threads (); i++)
+    {
+      u32 chains = pending + XH_PARENTS;
+      u32 connecting = i == transport_cl_thread () ? pending : 0;
+      u32 streams = 2 * XH_FLOWS + XH_BATCH;
+      if (!session_pool_reserve_aligned (session_main_get_worker (i)->sessions,
+					 3 * (chains + connecting) + streams,
+					 CLIB_CACHE_LINE_BYTES) ||
+	  !session_pool_reserve_aligned (tcp_get_worker (i)->connections, chains + connecting,
+					 CLIB_CACHE_LINE_BYTES) ||
+	  !reserve_http (i, 4 * chains + connecting + streams) ||
+	  !reserve_tls (i, chains + connecting))
+	return SESSION_E_ALLOC;
+    }
+  return 0;
+}
+
 static int
 attach (void)
 {
@@ -434,13 +466,14 @@ attach (void)
     return 0;
   if (!session_main_is_enabled () || !vlib_thread_is_main_w_barrier ())
     return SESSION_E_INVALID;
-  if (!vlib_get_plugin_symbol ("http_plugin.so", "vlib_plugin_registration") ||
-      !vlib_get_plugin_symbol ("tlsopenssl_plugin.so", "vlib_plugin_registration"))
-    return SESSION_E_NOCRYPTOENG;
+  int rv = reserve_pools ();
+  if (rv)
+    return rv;
+  u32 pairs = (2 * XH_FLOWS + XH_PARENTS + XH_BATCH) * clib_max (vlib_num_workers (), 1);
   u64 options[APP_OPTIONS_N_OPTIONS] = {
     [APP_OPTIONS_FLAGS] = APP_OPTIONS_FLAGS_IS_BUILTIN,
-    [APP_OPTIONS_SEGMENT_SIZE] = 16 << 20,
-    [APP_OPTIONS_ADD_SEGMENT_SIZE] = 16 << 20,
+    [APP_OPTIONS_SEGMENT_SIZE] = (u64) pairs * (2 * XH_FIFO + 4096) + (2 << 20),
+    [APP_OPTIONS_PREALLOC_FIFO_PAIRS] = pairs,
     [APP_OPTIONS_RX_FIFO_SIZE] = XH_FIFO,
     [APP_OPTIONS_TX_FIFO_SIZE] = XH_FIFO,
     [APP_OPTIONS_TLS_ENGINE] = CRYPTO_ENGINE_OPENSSL,
@@ -449,16 +482,13 @@ attach (void)
 			       .name = format (0, "mihomo-xhttp"),
 			       .session_cb_vft = &callbacks,
 			       .options = options };
-  int rv = vnet_application_attach (&a);
+  rv = vnet_application_attach (&a);
   vec_free (a.name);
   if (rv)
     return rv;
   app_index = a.app_index;
   vec_validate (xh_dials, vlib_get_n_threads () * XH_FLOWS - 1);
   clib_interrupt_init (&dial_pending, vec_len (xh_dials));
-  xh_dial_t *d;
-  vec_foreach (d, xh_dials)
-    d->half_open = SESSION_INVALID_HANDLE;
   vec_validate_aligned (xh_workers, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   xh_worker_t *w;
   vec_foreach (w, xh_workers)

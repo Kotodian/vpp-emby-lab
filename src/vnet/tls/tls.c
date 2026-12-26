@@ -115,8 +115,20 @@ tls_add_vpp_q_builtin_rx_evt (session_t *s)
       if (ctx->flags & TLS_CONN_F_RX_RESCHEDULED)
 	return 0;
       ctx->flags |= TLS_CONN_F_RX_RESCHEDULED;
-      session_send_rpc_evt_to_thread_force (s->thread_index, tls_rx_after_disconnect_rpc,
-					    uword_to_pointer (session_handle (s), void *));
+      if (!(s->flags & SESSION_F_BOUNDED_CONNECT))
+	{
+	  session_send_rpc_evt_to_thread_force (s->thread_index, tls_rx_after_disconnect_rpc,
+						uword_to_pointer (s->handle, void *));
+	  return 0;
+	}
+      ASSERT (s->thread_index == vlib_get_thread_index ());
+      session_worker_t *wrk = session_main_get_worker (s->thread_index);
+      session_evt_elt_t *elt = session_evt_alloc_ctrl (wrk);
+      elt->evt = (session_event_t){ .event_type = SESSION_CTRL_EVT_RPC,
+				    .rpc_args = { .fp = tls_rx_after_disconnect_rpc,
+						  .arg = uword_to_pointer (s->handle, void *) } };
+      if (wrk->state == SESSION_WRK_INTERRUPT)
+	vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
     }
   else
     session_enqueue_notify (s);
@@ -127,7 +139,7 @@ int
 tls_add_vpp_q_tx_evt (session_t * s)
 {
   if (svm_fifo_set_event (s->tx_fifo))
-    session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX);
+    session_program_builtin_io_evt (s, SESSION_IO_EVT_TX);
   return 0;
 }
 
@@ -178,6 +190,8 @@ void
 tls_ctx_half_open_free (u32 ho_index)
 {
   tls_ctx_t *ctx = tls_ctx_half_open_get (ho_index);
+  vec_free (ctx->srv_hostname);
+  vec_free (ctx->alpn_list);
   /* avoid transport internal ssl related cleanups */
   ctx->flags |= TLS_CONN_F_MIGRATED;
   tls_ctx_free (ctx);
@@ -199,7 +213,7 @@ tls_ctx_ho_try_free (u32 ho_index)
   /* Probably tcp connected just before tcp establish timeout and
    * worker that owns established session has not yet received
    * @ref tls_session_connected_cb */
-  if (!(ctx->flags & TLS_CONN_F_HO_DONE))
+  if (!(__atomic_load_n (&ctx->flags, __ATOMIC_ACQUIRE) & TLS_CONN_F_HO_DONE))
     {
       ctx->tls_session_handle = SESSION_INVALID_HANDLE;
       tls_add_postponed_ho_cleanups (ho_index);
@@ -278,6 +292,7 @@ int
 tls_notify_app_connected (tls_ctx_t * ctx, session_error_t err)
 {
   u32 parent_app_api_ctx;
+  int rv;
   session_t *app_session;
   app_worker_t *app_wrk;
 
@@ -295,6 +310,9 @@ tls_notify_app_connected (tls_ctx_t * ctx, session_error_t err)
   if (ctx->c_s_index != SESSION_INVALID_INDEX)
     session_half_open_delete_notify (&ctx->connection);
 
+  if (!err && ctx->connect_deadline &&
+      pool_needs_realloc (session_main_get_worker (ctx->c_thread_index)->sessions))
+    err = SESSION_E_ALLOC;
   if (err)
     {
       ctx->flags |= TLS_CONN_F_NO_APP_SESSION;
@@ -318,6 +336,8 @@ tls_notify_app_connected (tls_ctx_t * ctx, session_error_t err)
 
   app_session->app_wrk_index = ctx->parent_app_wrk_index;
   app_session->opaque = ctx->parent_app_api_context;
+  app_session->flags |=
+    session_get_from_handle (ctx->tls_session_handle)->flags & SESSION_F_BOUNDED_CONNECT;
   ctx->c_s_index = app_session->session_index;
 
   if ((err = app_worker_init_connected (app_wrk, app_session)))
@@ -346,8 +366,8 @@ tls_notify_app_connected (tls_ctx_t * ctx, session_error_t err)
   return 0;
 
 send_reply:
-  return app_worker_connect_notify (app_wrk, 0, err,
-				    ctx->parent_app_api_context);
+  rv = app_worker_connect_notify (app_wrk, 0, err, ctx->parent_app_api_context);
+  return err == SESSION_E_ALLOC ? -1 : rv;
 }
 
 void
@@ -502,7 +522,15 @@ tls_session_connected_cb (u32 tls_app_index, u32 ho_ctx_index,
   ctx_handle = tls_ctx_alloc (tls_ctx_engine_from_handle (ho_ctx_index));
   ho_ctx = tls_ctx_half_open_get (ho_ctx_index);
   ctx = tls_ctx_get (ctx_handle);
-  clib_memcpy_fast (ctx, ho_ctx, sizeof (*ctx));
+  /* The CL thread can invalidate its TCP handle while this callback runs.
+   * Copy only the client fields on either side of that handle. */
+  const uword offset = STRUCT_OFFSET_OF (tls_ctx_t, tls_session_handle) + sizeof (session_handle_t);
+  ctx->app_session_handle = ho_ctx->app_session_handle;
+  clib_memcpy_fast ((u8 *) ctx + offset, (u8 *) ho_ctx + offset, sizeof (*ctx) - offset);
+
+  /* The new client context owns both vectors from here on. */
+  ho_ctx->srv_hostname = 0;
+  ho_ctx->alpn_list = 0;
 
   /* Tls half-open is freed on tcp half-open cleanup, but the app's half-open is handed to the
    * new context. Mark it so the cleanup does not delete it */
@@ -576,6 +604,16 @@ int
 tls_session_connected_callback (u32 tls_app_index, u32 ho_ctx_index,
 				session_t *tls_session, session_error_t err)
 {
+  bool reject = false;
+  if (!err && (tls_session->flags & SESSION_F_BOUNDED_CONNECT))
+    {
+      tls_engine_vft_t *engine = &tls_vfts[tls_ctx_engine_from_handle (ho_ctx_index)];
+      if (!engine->ctx_available || !engine->ctx_available ())
+	{
+	  err = SESSION_E_ALLOC;
+	  reject = true;
+	}
+    }
   if (err)
     {
       app_worker_t *app_wrk;
@@ -583,7 +621,6 @@ tls_session_connected_callback (u32 tls_app_index, u32 ho_ctx_index,
       u32 api_context;
 
       ho_ctx = tls_ctx_half_open_get (ho_ctx_index);
-      ho_ctx->flags |= TLS_CONN_F_HO_DONE;
       app_wrk = app_worker_get_if_valid (ho_ctx->parent_app_wrk_index);
       /* App might have detached while tcp connected */
       if (app_wrk && !(ho_ctx->flags & TLS_CONN_F_NO_APP_SESSION))
@@ -591,8 +628,8 @@ tls_session_connected_callback (u32 tls_app_index, u32 ho_ctx_index,
 	  api_context = ho_ctx->parent_app_api_context;
 	  app_worker_connect_notify (app_wrk, 0, err, api_context);
 	}
-
-      return 0;
+      __atomic_fetch_or (&ho_ctx->flags, TLS_CONN_F_HO_DONE, __ATOMIC_RELEASE);
+      return reject ? -1 : 0;
     }
 
   if (session_get_transport_proto (tls_session) == TRANSPORT_PROTO_TCP)
@@ -725,6 +762,7 @@ tls_connect_ctx_init (tls_ctx_t *ctx, session_endpoint_cfg_t *sep,
   ctx->ckpair_index = ccfg->ckpair_index;
   ctx->ca_trust_index = ccfg->ca_trust_index;
   ctx->tls_profile_index = ccfg->tls_profile_index;
+  ctx->flags |= TLS_CONN_F_CLIENT;
   ctx->crypto_owner_app_wrk_index = ccfg->owner_app_wrk_index != ENDPOINT_INVALID_INDEX ?
 				      ccfg->owner_app_wrk_index :
 				      sep->app_wrk_index;
@@ -782,10 +820,14 @@ tls_connect (transport_endpoint_cfg_t * tep)
   ctx = tls_ctx_half_open_get (ctx_index);
   ctx->tls_ctx_handle = ctx_index;
   ctx->c_proto = TRANSPORT_PROTO_TLS;
+  ctx->connect_deadline = session_connect_deadline (tep);
   tls_connect_ctx_init (ctx, sep, ccfg, engine_type);
 
   clib_memcpy_fast (&cargs->sep, sep, sizeof (session_endpoint_t));
   cargs->sep.transport_proto = TRANSPORT_PROTO_TCP;
+  /* Borrow the endpoint extensions only for the synchronous TCP open. */
+  if (ctx->connect_deadline)
+    cargs->sep_ext.ext_cfgs = sep->ext_cfgs;
   cargs->app_index = tm->app_index;
   cargs->api_context = ctx_index;
   cargs->sep_ext.ns_index = app->ns_index;

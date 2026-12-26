@@ -10,6 +10,7 @@ static vlib_node_registration_t xh_manager_node, xh_signal_node;
 void
 xh_signal_manager (void)
 {
+  clib_atomic_fence_rel ();
   vlib_node_set_interrupt_pending (vlib_get_first_main (), xh_signal_node.index);
 }
 
@@ -87,32 +88,31 @@ plan_open (xh_dial_t *d, bool retry, f64 now)
       d->parent = i;
       goto dispatch;
     }
-  if (!full)
+  /* A whole batch may land on the same RX worker. Only this process
+   * admits dials, and the terminal callback returns its credit. */
+  if (!full && clib_atomic_load_acq_n (&xh_connecting) < XH_FLOWS)
     {
-      if (++d->generation >= XH_BUSY / vec_len (xh_dials))
-	d->generation = 1;
-      u32 token = d->generation * vec_len (xh_dials) + id;
-      d->deadline = now + XH_TIMEOUT;
-      clib_atomic_store_rel_n (&d->token, token);
-      xh_schedule_dial (token, false);
+      clib_atomic_fetch_add_relax (&xh_connecting, 1);
+      d->deadline = (u32) (u64) ((now + XH_TIMEOUT) * 1000) ?: 1;
+      clib_atomic_store_rel_n (&d->state, XH_CONNECTING);
+      xh_schedule_dial (id);
       return;
     }
 dispatch:
-  clib_atomic_store_rel_n (&d->token, XH_BUSY);
+  clib_atomic_store_rel_n (&d->state, XH_RESERVED);
   xh_dispatch (owner, XH_OPEN_CMD + id % XH_FLOWS);
 }
 
 static void
-check_timeout (xh_watch_t *watch, u32 owner, u32 slot, u32 now)
+check_timeout (xh_watch_t *watch, u32 owner, u32 slot, u64 now)
 {
   u64 activity = clib_atomic_load_acq_n (&watch->activity);
   u64 request = clib_atomic_load_acq_n (&watch->request);
-  /* Signed deltas tolerate the millisecond clock wrapping and a worker
-   * publishing a timestamp slightly ahead of the process clock. */
+  /* Bit 63 distinguishes a pending request from idle activity. */
   u64 expired;
-  if (request && (i32) (now - (u32) request) >= XH_TIMEOUT * 1000)
+  if (request && now >= (request & ~(1ULL << 63)) + XH_TIMEOUT * 1000)
     expired = request;
-  else if (activity && (i32) (now - (u32) activity) >= XH_IDLE * 1000)
+  else if (activity && now >= activity + XH_IDLE * 1000)
     expired = activity;
   else
     return;
@@ -131,16 +131,9 @@ manage (f64 now)
       for (u32 i = 0; i < XH_FLOWS; i++)
 	{
 	  xh_dial_t *d = &xh_dials[owner * XH_FLOWS + i];
-	  u32 token = clib_atomic_load_acq_n (&d->token);
-	  if (token)
-	    {
-	      active = true;
-	      if (token == XH_NEW || token == XH_RETRY)
-		plan_open (d, token == XH_RETRY, now);
-	      else if (token < XH_BUSY && now >= d->deadline &&
-		       clib_atomic_cmp_and_swap (&d->token, token, XH_BUSY) == token)
-		xh_schedule_dial (token, true);
-	    }
+	  u32 state = clib_atomic_load_acq_n (&d->state);
+	  if (state == XH_NEW || state == XH_RETRY)
+	    plan_open (d, state == XH_RETRY, now);
 	  check_timeout (&w->watches[i], owner, i, ms);
 	}
       for (u32 i = 0; i < XH_PARENTS; i++)

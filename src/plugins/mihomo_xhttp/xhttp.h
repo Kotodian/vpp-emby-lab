@@ -41,7 +41,8 @@ typedef struct
  * (EOF, FAILED or TIMEOUT). Pre-connect failures carry handle ~0. READY means
  * GET queued, so uploads may start before the peer sends response headers.
  * Call read/write/close only on the callback worker (encoded in handle high
- * 32 bits). Callbacks run inline and must never block.
+ * 32 bits). The GET Session handle expires on close or terminal notification.
+ * Callbacks run inline and must never block.
  * A short transfer means retry on READABLE/WRITABLE. Close aborts
  * and suppresses subsequent callbacks. Read remote stats only under the main barrier.
  */

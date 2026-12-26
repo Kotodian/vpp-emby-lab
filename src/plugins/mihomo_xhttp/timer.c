@@ -9,11 +9,10 @@ xh_publish_activity (xh_flow_t *f)
 {
   xh_worker_t *w = xh_worker ();
   xh_watch_t *watch = &w->watches[f - w->flows];
-  u64 generation = ((u32) f->handle / XH_FLOWS + 1ULL) << 32;
-  u64 activity = generation | (u32) (u64) (f->activity * 1000);
+  u64 activity = (u64) (f->activity * 1000) + 1;
   /* A pending GET always predates the first POST. */
   f64 start = f->get.headers ? f->post_started : f->opened;
-  u64 request = start ? generation | (1ULL << 63) | (u32) (u64) (start * 1000) : 0;
+  u64 request = start ? (1ULL << 63) | ((u64) (start * 1000) + 1) : 0;
   clib_atomic_store_rel_n (&watch->activity, activity);
   clib_atomic_store_rel_n (&watch->request, request);
 }

@@ -68,7 +68,7 @@ typedef struct
   bool ready, readable, writable, failed, cancelled;
 } xh_flow_t;
 
-/* Main echoes a timestamp with its generation and kind. The owner
+/* Main echoes the observed activity or request timestamp. The owner
  * discards it on activity, response completion or slot reuse. */
 typedef struct
 {
@@ -80,7 +80,7 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   xh_parent_t parents[XH_PARENTS];
   xh_flow_t flows[XH_FLOWS];
-  u32 generation, padding_seed;
+  u32 padding_seed;
   void *commands;
   u64 armed, pending;
   xh_watch_t watches[XH_FLOWS];
@@ -89,27 +89,31 @@ typedef struct
   mihomo_xhttp_stats_t stats;
 } xh_worker_t;
 
-/* A request belongs to the submitting worker until NEW, then to the
- * process until dispatched. Only real dial tokens reach the HTTP API. */
-#define XH_NEW	      (~0U)
-#define XH_RETRY      (~1U)
-#define XH_BUSY	      (~2U)
+/* api_context is the request index. Only the terminal connect callback
+ * releases an accepted dial, including on transport timeout. */
+typedef enum
+{
+  XH_UNUSED,
+  XH_NEW,
+  XH_RETRY,
+  XH_RESERVED,
+  XH_CONNECTING,
+} xh_dial_state_t;
+
 #define XH_OPEN_CMD   XH_FLOWS
 #define XH_RETIRE_CMD (2 * XH_FLOWS)
 
 typedef struct
 {
   xh_open_t request;
-  u32 token, parent, generation;
-  u64 command;
-  f64 deadline;
-  session_handle_t half_open;
+  u32 state, parent, deadline;
 } xh_dial_t;
 
 extern xh_dial_t *xh_dials;
+extern u32 xh_connecting;
 void xh_signal_manager (void);
 void xh_dispatch (u32 owner, u32 id);
-void xh_schedule_dial (u32 token, bool cancel);
+void xh_schedule_dial (u32 id);
 
 extern xh_worker_t *xh_workers;
 static inline xh_worker_t *
@@ -127,21 +131,13 @@ xh_now (void)
 static inline xh_flow_t *
 xh_lookup (u64 handle)
 {
-  xh_flow_t *f = &xh_worker ()->flows[handle % XH_FLOWS];
-  return f->notify && !f->cancelled && f->handle == handle ? f : 0;
-}
-
-/* Both child FIFOs live on the current worker. Queue directly on its
- * Session event list just as session_wrk_handle_mq would after dequeue. */
-static inline void
-xh_io_event (session_t *s, session_evt_type_t type)
-{
-  ASSERT (s->thread_index == vlib_get_thread_index ());
-  session_worker_t *wrk = session_main_get_worker (s->thread_index);
-  session_evt_elt_t *elt = session_evt_alloc_new (wrk);
-  elt->evt = (session_event_t){ .event_type = type, .session_index = s->session_index };
-  if (PREDICT_FALSE (wrk->state == SESSION_WRK_INTERRUPT))
-    vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
+  if (!xh_workers || session_thread_from_handle (handle) != vlib_get_thread_index ())
+    return 0;
+  session_t *s = session_get_from_handle_if_valid (handle);
+  if (!s || s->opaque >= 2 * XH_FLOWS || (s->opaque & 1))
+    return 0;
+  xh_flow_t *f = &xh_worker ()->flows[s->opaque / 2];
+  return f->notify && !f->cancelled && f->get.session == handle ? f : 0;
 }
 
 void xh_arm (xh_flow_t *f, u32 ms);

@@ -239,6 +239,7 @@ void transport_update_time (clib_time_type_t time_now, u8 thread_index);
 
 int transport_alloc_local_port (u8 proto, ip46_address_t *ip,
 				transport_endpoint_cfg_t *rmt);
+__clib_export bool transport_reserve_local_endpoints (u32 count);
 int transport_alloc_local_endpoint (u8 proto, transport_endpoint_cfg_t *rmt,
 				    ip46_address_t *lcl_addr, u16 *lcl_port);
 void transport_share_local_endpoint (u8 proto, u32 fib_index,

@@ -279,7 +279,7 @@ tcp_connection_cleanup (tcp_connection_t * tc)
        * thread, tc won't be removed. Retransmit or establish timers will
        * eventually expire and call again cleanup on the right thread. */
       if (tcp_half_open_connection_cleanup (tc))
-	tc->flags |= TCP_CONN_HALF_OPEN_DONE;
+	__atomic_fetch_or (&tc->flags, TCP_CONN_HALF_OPEN_DONE, __ATOMIC_RELEASE);
     }
   else
     {
@@ -951,6 +951,7 @@ tcp_session_open (transport_endpoint_cfg_t * rmt)
 
   TCP_EVT (TCP_EVT_OPEN, tc);
   tc->state = TCP_STATE_SYN_SENT;
+  tc->syn_deadline = session_connect_deadline (rmt);
   tcp_init_snd_vars (tc);
   tcp_send_syn (tc);
 

@@ -111,6 +111,25 @@ typedef struct _session_endpoint_cfg
   transport_endpt_ext_cfgs_t ext_cfgs;
 } session_endpoint_cfg_t;
 
+/* Only endpoints with the extension flag carry a full session endpoint.
+ * Signed millisecond deltas tolerate a wrapping clock for short deadlines. */
+static inline u32
+session_connect_deadline (transport_endpoint_cfg_t *tep)
+{
+  if (!(tep->transport_flags & TRANSPORT_CFG_F_CONNECT_DEADLINE))
+    return 0;
+  session_endpoint_cfg_t *sep = (session_endpoint_cfg_t *) tep;
+  transport_endpt_ext_cfg_t *ext =
+    transport_endpt_ext_cfgs_get (&sep->ext_cfgs, TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE);
+  return ext && ext->len == sizeof (u32) ? ext->opaque : 0;
+}
+
+static inline i32
+session_connect_remaining_ms (u32 deadline, f64 now)
+{
+  return (i32) (deadline - (u32) (u64) (now * 1000));
+}
+
 #define SESSION_IP46_ZERO			\
 {						\
     .ip6 = {					\
@@ -220,7 +239,8 @@ typedef enum
   _ (IS_CLESS, "connectionless")                                                                   \
   _ (RX_READY, "rx-ready")                                                                         \
   _ (TPT_INIT_CLOSE, "transport-init-close")                                                       \
-  _ (STREAM, "stream")
+  _ (STREAM, "stream")                                                                             \
+  _ (BOUNDED_CONNECT, "bounded-connect")
 
 typedef enum session_flags_bits_
 {
@@ -281,7 +301,11 @@ typedef struct session_
     session_handle_t listener_handle;
 
     /** Index in app worker's half-open table if a half-open */
-    u32 ho_index;
+    struct
+    {
+      u32 ho_index;
+      u32 ho_cleanup_next; /* One-based link, published by the deleting worker. */
+    };
 
     /** Generation of a listener, which tells it from listeners that later reuse its index */
     u32 listener_gen;

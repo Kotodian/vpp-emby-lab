@@ -50,6 +50,12 @@ openssl_ctx_alloc_w_thread (clib_thread_index_t thread_index)
   return ((*ctx)->openssl_ctx_index);
 }
 
+static bool
+openssl_ctx_available (void)
+{
+  return !pool_needs_realloc (openssl_main.ctx_pool[vlib_get_thread_index ()]);
+}
+
 static u32
 openssl_ctx_alloc (void)
 {
@@ -61,8 +67,7 @@ openssl_ctx_free (tls_ctx_t * ctx)
 {
   openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
 
-  if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
-    openssl_timer_stop (oc);
+  openssl_timer_stop (oc);
 
   /* Cleanup ssl ctx unless migrated */
   if (!(ctx->flags & TLS_CONN_F_MIGRATED))
@@ -79,6 +84,8 @@ openssl_ctx_free (tls_ctx_t * ctx)
 
       SSL_free (oc->ssl);
       vec_free (ctx->srv_hostname);
+      if (ctx->flags & TLS_CONN_F_CLIENT)
+	vec_free (ctx->alpn_list);
     }
 
   pool_put_index (openssl_main.ctx_pool[ctx->c_thread_index],
@@ -327,9 +334,8 @@ format_openssl_alpn_proto (u8 *s, va_list *va)
 void
 openssl_handle_handshake_failure (tls_ctx_t *ctx)
 {
-  if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
-    openssl_timer_stop ((openssl_ctx_t *) ctx);
-  else
+  openssl_timer_stop ((openssl_ctx_t *) ctx);
+  if (ctx->tls_type != TRANSPORT_PROTO_DTLS)
     {
       /* Records not read yet would make tcp reset the connection on close and drop the alert
        * queued for the peer */
@@ -435,6 +441,8 @@ openssl_ctx_handshake_rx (tls_ctx_t *ctx, session_t *tls_session)
   if (PREDICT_FALSE (ctx->flags & TLS_CONN_F_HS_DONE))
     return 0;
 
+  if (ctx->connect_deadline)
+    openssl_timer_stop (oc);
   /*
    * Handshake complete
    */
@@ -1271,6 +1279,14 @@ openssl_get_client_ssl_ctx (clib_thread_index_t thread_index,
 	   om->default_dtls_client_ssl_ctx[thread_index];
 }
 
+__clib_export bool
+openssl_reserve_client_contexts (u32 thread, u32 count)
+{
+  if (!session_pool_reserve_aligned (openssl_main.ctx_pool[thread], count, 0))
+    return false;
+  return openssl_get_client_ssl_ctx (thread, TRANSPORT_PROTO_TLS) != 0;
+}
+
 static int
 openssl_make_verify_flags (tls_verify_cfg_t verify_cfg)
 {
@@ -1458,6 +1474,8 @@ openssl_ctx_init_client (tls_ctx_t *ctx)
     return -1;
   if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
     openssl_dtls_timer_update (oc);
+  else if (ctx->connect_deadline)
+    openssl_connect_timer_start (oc);
 
   TLS_DBG (2, "tls state for [%u]%u is %s", ctx->c_thread_index,
 	   oc->openssl_ctx_index, SSL_state_string_long (oc->ssl));
@@ -2161,6 +2179,7 @@ openssl_unformat_cfg (unformat_input_t *input)
 }
 
 const static tls_engine_vft_t openssl_engine = {
+  .ctx_available = openssl_ctx_available,
   .ctx_alloc = openssl_ctx_alloc,
   .ctx_alloc_w_thread = openssl_ctx_alloc_w_thread,
   .ctx_free = openssl_ctx_free,

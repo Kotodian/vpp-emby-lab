@@ -952,6 +952,8 @@ session_endpoint_add_ext_cfg (session_endpoint_cfg_t *sep_ext,
     ext_cfg->crypto.owner_app_wrk_index = ENDPOINT_INVALID_INDEX;
   if (type == TRANSPORT_ENDPT_EXT_CFG_TCP_AO)
     sep_ext->transport_flags |= TRANSPORT_CFG_F_PROTECTED;
+  if (type == TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE)
+    sep_ext->transport_flags |= TRANSPORT_CFG_F_CONNECT_DEADLINE;
   sep_ext->ext_cfgs.tail_offset += len + TRANSPORT_ENDPT_EXT_CFG_HEADER_SIZE;
   return ext_cfg;
 }
@@ -972,7 +974,7 @@ session_endpoint_free_ext_cfgs (session_endpoint_cfg_t *sep_ext)
   sep_ext->ext_cfgs.len = 0;
   sep_ext->ext_cfgs.tail_offset = 0;
   sep_ext->ext_cfgs.data = 0;
-  sep_ext->transport_flags &= ~TRANSPORT_CFG_F_PROTECTED;
+  sep_ext->transport_flags &= ~(TRANSPORT_CFG_F_PROTECTED | TRANSPORT_CFG_F_CONNECT_DEADLINE);
 }
 
 #endif /* __included_uri_h__ */

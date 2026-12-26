@@ -252,6 +252,10 @@ typedef enum transport_endpt_cfg_flags_
   /* the ext cfgs have protection cfgs for the transport, like the TCP-AO cfg. Transports look for
      them only with the flag, which session_endpoint_add_ext_cfg sets */
   TRANSPORT_CFG_F_PROTECTED = 1 << 2,
+  TRANSPORT_CFG_F_CONNECT_DEADLINE = 1 << 3,
+  /* Builtin stack: use owner-local I/O events and the protected first
+   * segment only. Refuse allocation rather than expanding on a worker. */
+  TRANSPORT_CFG_F_BOUNDED_CONNECT = 1 << 4,
 } transport_endpt_cfg_flags_t;
 
 /* clang-format off */
@@ -300,6 +304,8 @@ typedef enum transport_endpt_ext_cfg_type_
   TRANSPORT_ENDPT_EXT_CFG_QUIC,
   /* the protection of TCP connections, transport_endpt_tcp_ao_cfg_t */
   TRANSPORT_ENDPT_EXT_CFG_TCP_AO,
+  /* Absolute vlib time in milliseconds (u32), shared by stacked transports. */
+  TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE,
 } transport_endpt_ext_cfg_type_t;
 
 /* A master key tuple of TCP-AO, RFC 5925, with the algorithms of RFC 5926 */

@@ -53,6 +53,9 @@ typedef struct _segment_manager
 {
   /** Pool of segments allocated by this manager */
   fifo_segment_t *segments;
+  /* Stable view of the protected first segment for builtin connects. The
+   * shared header and private slices outlive relocations of segments. */
+  fifo_segment_t first_segment;
 
   /** rwlock that protects the segments pool */
   clib_rwlock_t segments_rwlock;
@@ -86,6 +89,8 @@ typedef struct _segment_manager
 
 segment_manager_t *segment_manager_alloc (void);
 int segment_manager_init (segment_manager_t * sm);
+int segment_manager_alloc_first_fifos (segment_manager_t *sm, clib_thread_index_t thread_index,
+				       svm_fifo_t **rx, svm_fifo_t **tx);
 int segment_manager_init_first (segment_manager_t * sm);
 
 /**

@@ -74,6 +74,7 @@ STATIC_ASSERT (sizeof (tls_ctx_id_t) <= TRANSPORT_CONN_ID_LEN,
   _ (SHUTDOWN_TRANSPORT, "shutdown-transport")                                                     \
   _ (ASYNC_CERT, "async-cert")                                                                     \
   _ (RX_RESCHEDULED, "rx-rescheduled")                                                             \
+  _ (CLIENT, "client")                                                                             \
   _ (HS_TX_WAIT, "handshake-tx-wait")
 
 typedef enum tls_conn_flags_bit_
@@ -121,6 +122,7 @@ typedef struct tls_ctx_
   u8 *alpn_list;
   tls_alpn_proto_t alpn_selected;
   tls_verify_cfg_t verify_cfg;
+  u32 connect_deadline;
 } tls_ctx_t;
 
 typedef struct tls_main_
@@ -167,6 +169,7 @@ typedef struct tls_engine_vft_
   int (*ctx_reinit_cachain) (void);
   clib_error_t *(*unformat_cfg) (unformat_input_t *input);
   const char *name;
+  bool (*ctx_available) (void);
 } tls_engine_vft_t;
 
 __clib_export extern tls_engine_vft_t *tls_vfts;

@@ -50,6 +50,13 @@ http_conn_timer_start (http_ctx_t *hc)
   f64 now = vlib_time_now (wrk->vm);
   bool first_timer = !http_timer_has_work (wrk);
   u32 timeout = hc->hc_timeout;
+  if (hc->connect_deadline)
+    {
+      i32 ms = session_connect_remaining_ms (hc->connect_deadline, now);
+      /* The wheel expires slot N on tick N+1. Round up to the first
+       * whole-second boundary at or after the absolute deadline. */
+      timeout = clib_max (ceil (now + ms * .001) - floor (now) - 1, 1.0);
+    }
   if (PREDICT_FALSE (hc->rx_headers_blocked))
     timeout = clib_min (timeout, HTTP_RX_HEADER_TIMEOUT);
   else if (PREDICT_FALSE (http_conn_rx_fifo_blocked (hc) && !hc->is_draining))

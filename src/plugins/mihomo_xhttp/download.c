@@ -8,7 +8,7 @@ consumed (session_t *s, u32 n)
   if (n && svm_fifo_needs_deq_ntf (s->rx_fifo, n))
     {
       svm_fifo_clear_deq_ntf (s->rx_fifo);
-      xh_io_event (s, SESSION_IO_EVT_RX);
+      session_program_builtin_io_evt (s, SESSION_IO_EVT_RX);
     }
 }
 

@@ -129,6 +129,27 @@ tcp_ao_get (tcp_connection_t *tc)
   return p->keys ? p : 0;
 }
 
+/* The SYN timer and another RX thread may see the same bounded open.
+ * Claim it once, without spinning. The losing side drops a duplicate
+ * response or reschedules the timer for cleanup on the CL thread. */
+always_inline bool
+tcp_half_open_try_claim (tcp_connection_t *tc)
+{
+  if (!tc->syn_deadline)
+    return true;
+  u16 flags = clib_atomic_load_acq_n (&tc->flags);
+  return !(flags & (TCP_CONN_HALF_OPEN_CLAIMED | TCP_CONN_HALF_OPEN_DONE)) &&
+	 __atomic_compare_exchange_n (&tc->flags, &flags, flags | TCP_CONN_HALF_OPEN_CLAIMED, false,
+				      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+always_inline void
+tcp_half_open_unclaim (tcp_connection_t *tc)
+{
+  if (tc->syn_deadline)
+    __atomic_fetch_and (&tc->flags, (u16) ~TCP_CONN_HALF_OPEN_CLAIMED, __ATOMIC_RELEASE);
+}
+
 always_inline tcp_connection_t *
 tcp_ho_connection_get_if_valid (u32 conn_index)
 {

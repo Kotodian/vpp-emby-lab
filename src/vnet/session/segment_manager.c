@@ -807,6 +807,20 @@ segment_manager_try_alloc_fifos (fifo_segment_t *fs,
   return 0;
 }
 
+int
+segment_manager_alloc_first_fifos (segment_manager_t *sm, clib_thread_index_t thread_index,
+				   svm_fifo_t **rx, svm_fifo_t **tx)
+{
+  segment_manager_props_t *props = segment_manager_properties_get (sm);
+  if (!sm->first_segment.h || !sm->first_is_protected || segment_manager_app_detached (sm))
+    return SESSION_E_SEG_NO_SPACE;
+  int rv = segment_manager_try_alloc_fifos (&sm->first_segment, thread_index, props->rx_fifo_size,
+					    props->tx_fifo_size, rx, tx);
+  if (!rv)
+    (*rx)->flags |= SVM_FIFO_F_FIRST_SEGMENT;
+  return rv;
+}
+
 static inline int
 sm_lookup_segment_and_alloc_fifos (segment_manager_t *sm,
 				   segment_manager_props_t *props,
@@ -949,6 +963,13 @@ segment_manager_dealloc_fifos (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo)
     return;
 
   segment_index = segment_manager_handle_segment_index (rx_fifo->segment_handle);
+  if ((rx_fifo->flags & SVM_FIFO_F_FIRST_SEGMENT) && sm->first_is_protected &&
+      !segment_manager_app_detached (sm))
+    {
+      fifo_segment_free_fifo (&sm->first_segment, rx_fifo);
+      fifo_segment_free_fifo (&sm->first_segment, tx_fifo);
+      return;
+    }
   fs = segment_manager_get_segment_w_lock (sm, segment_index);
 
   fifo_segment_free_fifo (fs, rx_fifo);

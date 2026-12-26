@@ -45,6 +45,13 @@ format_http_time_now (u8 *s, va_list *args)
   return format (s, "%U", format_clib_timebase_time, now);
 }
 
+__clib_export bool
+http_reserve_client_contexts (u32 thread, u32 count)
+{
+  return session_pool_reserve_aligned (http_worker_get (thread)->ctx_pool, count,
+				       CLIB_CACHE_LINE_BYTES);
+}
+
 u32
 http_ctx_alloc_w_thread (clib_thread_index_t thread_index)
 {
@@ -124,7 +131,7 @@ http_ho_try_free (u32 ho_hc_index)
   http_ctx_t *ho_hc;
   HTTP_DBG (1, "half open: %x", ho_hc_index);
   ho_hc = http_ho_conn_get (ho_hc_index);
-  if (!(ho_hc->flags & HTTP_CONN_F_HO_DONE))
+  if (!(__atomic_load_n (&ho_hc->flags, __ATOMIC_ACQUIRE) & HTTP_CONN_F_HO_DONE))
     {
       HTTP_DBG (1, "postponed cleanup");
       ho_hc->hc_tc_session_handle = SESSION_INVALID_HANDLE;
@@ -705,6 +712,8 @@ http_ts_accept_connection (session_t *ts)
 
   ASSERT (hc->version != HTTP_VERSION_NA);
 
+  if (hc->version != HTTP_VERSION_2)
+    hc->connect_deadline = 0;
   if (hc->version != HTTP_VERSION_3)
     http_conn_timer_start (hc);
 
@@ -801,18 +810,26 @@ http_ts_connected_callback (u32 http_app_index, u32 ho_hc_index, session_t *ts,
   tls_alpn_proto_t alpn_proto;
   int rv;
 
+  /* One connection and its two HTTP/2 scheduler heads. */
+  bool reject = !err && (ts->flags & SESSION_F_BOUNDED_CONNECT) &&
+		pool_free_elts (http_worker_get (ts->thread_index)->ctx_pool) <
+		  POOL_REALLOC_SAFE_ELT_THRESH + 3;
+  if (reject)
+    err = SESSION_E_ALLOC;
   if (err)
     {
       HTTP_DBG (0, "half-open hc index %d, error: %U", ho_hc_index, format_session_error, err);
       ho_hc = http_ho_conn_get (ho_hc_index);
       http_conn_stat_inc (vlib_get_thread_index (), ho_hc->version,
 			  HTTP_CONN_STAT_SETUP_FAILED_TRANSPORT);
-      ho_hc->flags |= HTTP_CONN_F_HO_DONE;
       app_wrk = app_worker_get_if_valid (ho_hc->hc_pa_wrk_index);
       /* App might have detached while the transport connected */
       if (app_wrk && !(ho_hc->flags & HTTP_CONN_F_NO_APP_SESSION))
 	app_worker_connect_notify (app_wrk, 0, err, ho_hc->hc_pa_app_api_ctx);
-      return 0;
+      vec_free (ho_hc->host);
+      vec_free (ho_hc->app_name);
+      __atomic_fetch_or (&ho_hc->flags, HTTP_CONN_F_HO_DONE, __ATOMIC_RELEASE);
+      return reject ? -1 : 0;
     }
 
   new_hc_index = http_ctx_alloc_w_thread (ts->thread_index);
@@ -820,7 +837,12 @@ http_ts_connected_callback (u32 http_app_index, u32 ho_hc_index, session_t *ts,
   ho_hc = http_ho_conn_get (ho_hc_index);
   ASSERT (ho_hc->state == HTTP_CONN_STATE_CONNECTING);
 
-  clib_memcpy_fast (hc, ho_hc, sizeof (*hc));
+  /* The CL thread owns the underlying half-open handle and can invalidate
+   * it concurrently. The established connection uses the new handle below. */
+  const uword offset =
+    STRUCT_OFFSET_OF (http_ctx_t, hc_tc_session_handle) + sizeof (session_handle_t);
+  hc->hc_pa_app_api_ctx = ho_hc->hc_pa_app_api_ctx;
+  clib_memcpy_fast ((u8 *) hc + offset, (u8 *) ho_hc + offset, sizeof (*hc) - offset);
 
   hc->timer_handle = HTTP_TIMER_HANDLE_INVALID;
   hc->c_thread_index = ts->thread_index;
@@ -862,6 +884,8 @@ http_ts_connected_callback (u32 http_app_index, u32 ho_hc_index, session_t *ts,
   HTTP_DBG (1, "half-open hc index %x, hc [%u]%x", ts->thread_index,
 	    ho_hc_index, new_hc_index);
 
+  if (hc->version != HTTP_VERSION_2)
+    hc->connect_deadline = 0;
   if (hc->version != HTTP_VERSION_3)
     http_conn_timer_start (hc);
 
@@ -1214,6 +1238,7 @@ http_connect_connection (session_endpoint_cfg_t *sep)
   ho_hc = http_ho_conn_get (ho_hc_index);
   ho_hc->hc_pa_wrk_index = sep->app_wrk_index;
   ho_hc->hc_pa_app_api_ctx = sep->opaque;
+  ho_hc->connect_deadline = session_connect_deadline ((transport_endpoint_cfg_t *) sep);
   ho_hc->state = HTTP_CONN_STATE_CONNECTING;
   ho_hc->version = HTTP_VERSION_1;
   ho_hc->c_proto = TRANSPORT_PROTO_HTTP;

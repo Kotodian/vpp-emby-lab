@@ -1997,7 +1997,7 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
       /* Half-open completed or cancelled recently but the connection
        * was't removed yet by the owning thread */
-      if (PREDICT_FALSE (tc->flags & TCP_CONN_HALF_OPEN_DONE))
+      if (PREDICT_FALSE (clib_atomic_load_acq_n (&tc->flags) & TCP_CONN_HALF_OPEN_DONE))
 	{
 	  error = TCP_ERROR_SPURIOUS_SYN_ACK;
 	  goto drop;
@@ -2063,7 +2063,7 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	{
 	  /* If ACK is acceptable, signal client that peer is not
 	   * willing to accept connection and drop connection*/
-	  if (tcp_ack (tcp))
+	  if (tcp_ack (tcp) && tcp_half_open_try_claim (tc))
 	    tcp_rcv_rst (wrk, tc);
 	  error = TCP_ERROR_RST_RCVD;
 	  goto drop;
@@ -2084,9 +2084,24 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  goto drop;
 	}
 
-      /* Parse options */
+      /* Leave a bounded open on its SYN timer if this RX owner cannot
+       * accept it without growing its shared pools. */
+      if (PREDICT_FALSE (tc->syn_deadline &&
+			 (pool_needs_realloc (wrk->connections) ||
+			  pool_needs_realloc (session_main_get_worker (thread_index)->sessions))))
+	{
+	  error = TCP_ERROR_CREATE_SESSION_FAIL;
+	  goto drop;
+	}
+
+      if (!tcp_half_open_try_claim (tc))
+	{
+	  error = TCP_ERROR_SPURIOUS_SYN_ACK;
+	  goto drop;
+	}
       if (tcp_options_parse (tcp, &tc->rcv_opts, 1))
 	{
+	  tcp_half_open_unclaim (tc);
 	  error = TCP_ERROR_OPTIONS;
 	  goto drop;
 	}
@@ -2094,6 +2109,8 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       /* Valid SYN or SYN-ACK. Move connection from half-open pool to
        * current thread pool. */
       new_tc = tcp_connection_alloc_w_base (thread_index, &tc);
+      new_tc->flags &= ~TCP_CONN_HALF_OPEN_CLAIMED;
+      new_tc->syn_deadline = 0;
       /* Only the SYN is received here. Data on a SYN-ACK is read below, from
        * rcv_nxt, data on a SYN is left for the peer to retransmit */
       new_tc->rcv_nxt = seq + 1;
@@ -2203,7 +2220,7 @@ tcp46_syn_sent_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       /* If this is not the owning thread, wait for syn retransmit to
        * expire and cleanup then */
       if (tcp_half_open_connection_cleanup (tc))
-	tc->flags |= TCP_CONN_HALF_OPEN_DONE;
+	__atomic_fetch_or (&tc->flags, TCP_CONN_HALF_OPEN_DONE, __ATOMIC_RELEASE);
 
     drop:
 

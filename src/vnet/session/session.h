@@ -478,6 +478,52 @@ session_evt_alloc_old (session_worker_t * wrk)
   return elt;
 }
 
+/* Pool indices survive relocation. A queued element cannot be recycled until
+ * the CL thread has consumed it. Zero ends a batch, ~0 is not linked yet.
+ * The consumer yields if a producer was preempted after the exchange. */
+typedef struct
+{
+  u32 head, batch;
+} session_cleanup_queue_t;
+
+static_always_inline void
+session_cleanup_push (session_cleanup_queue_t *q, u32 index, u32 *link, u32 node)
+{
+  clib_atomic_store_relax_n (link, ~0U);
+  u32 prev = __atomic_exchange_n (&q->head, index + 1, __ATOMIC_ACQ_REL);
+  clib_atomic_store_rel_n (link, prev);
+  clib_atomic_fence_rel ();
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (session_main.transport_cl_thread), node);
+}
+
+static_always_inline void
+session_cleanup_batch (session_cleanup_queue_t *q)
+{
+  if (!q->batch)
+    q->batch = clib_atomic_swap_acq_n (&q->head, 0);
+}
+
+__clib_export int session_program_transport_io_evt (session_handle_tu_t sh,
+						    session_evt_type_t evt_type);
+
+/* Keep the MQ scheduling order for ordinary sessions. A bounded builtin
+ * connection has its complete transport stack on the calling thread. */
+static_always_inline void
+session_program_builtin_io_evt (session_t *s, session_evt_type_t type)
+{
+  if (!(s->flags & SESSION_F_BOUNDED_CONNECT))
+    {
+      session_program_transport_io_evt (s->handle, type);
+      return;
+    }
+  ASSERT (s->thread_index == vlib_get_thread_index ());
+  session_worker_t *wrk = session_main_get_worker (s->thread_index);
+  session_evt_elt_t *elt = session_evt_alloc_new (wrk);
+  elt->evt = (session_event_t){ .event_type = type, .session_index = s->session_index };
+  if (PREDICT_FALSE (wrk->state == SESSION_WRK_INTERRUPT))
+    vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
+}
+
 int session_wrk_handle_mq (session_worker_t *wrk, svm_msg_q_t *mq);
 
 __clib_export session_t *session_alloc (clib_thread_index_t thread_index);
@@ -582,8 +628,6 @@ __clib_export int session_send_io_evt_to_thread_custom (void *data,
 							session_evt_type_t evt_type);
 __clib_export int session_program_tx_io_evt (session_handle_tu_t sh, session_evt_type_t evt_type);
 __clib_export int session_program_rx_io_evt (session_handle_tu_t sh);
-__clib_export int session_program_transport_io_evt (session_handle_tu_t sh,
-						    session_evt_type_t evt_type);
 __clib_export void session_send_rpc_evt_to_thread (clib_thread_index_t thread_index, void *fp,
 						   void *rpc_args);
 __clib_export void session_send_rpc_evt_to_thread_force (clib_thread_index_t thread_index, void *fp,
@@ -1157,6 +1201,24 @@ typedef struct
 STATIC_ASSERT_SIZEOF (pool_safe_realloc_header_t, sizeof (pool_header_t));
 
 #define POOL_REALLOC_SAFE_ELT_THRESH 32
+
+/* Reserve headroom for builtin clients at attach, while workers are stopped.
+ * Respect an operator's fixed pool size. Include the normal low-water mark. */
+static inline bool
+session_pool_reserve (void **pool, u32 count, uword size, uword align)
+{
+  count += POOL_REALLOC_SAFE_ELT_THRESH;
+  if (_pool_free_elts (*pool, size) >= count)
+    return true;
+  /* Outside attach the owner only probes its own available space. */
+  if (!vlib_thread_is_main_w_barrier () || (*pool && pool_header (*pool)->max_elts))
+    return false;
+  _pool_alloc (pool, count, align, 0, size);
+  return true;
+}
+
+#define session_pool_reserve_aligned(p, count, align)                                              \
+  session_pool_reserve ((void **) &(p), count, sizeof ((p)[0]), _vec_align (p, align))
 
 #define pool_realloc_flag(PH)                                                 \
   ((pool_safe_realloc_header_t *) pool_header (PH))->flag

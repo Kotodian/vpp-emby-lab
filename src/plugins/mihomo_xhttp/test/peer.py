@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 
-from scapy.all import IP, TCP, Ether, wrpcap
+from scapy.all import IP, TCP, Ether, rdpcap, wrpcap
 from vpp_papi import VPPApiClient
 
 
@@ -140,7 +140,11 @@ class Peer:
                 assert self.ack is None, "unexpected second connection"
                 self.ack = (t.seq + 1) & 0xFFFFFFFF
                 self.port = t.sport
-                self.send([self.segment("SA")])
+                if self.mode == "refused":
+                    rst = self.segment("RA")
+                    self.send([rst, rst.copy()])
+                else:
+                    self.send([self.segment("SA")])
                 continue
             payload = bytes(t.payload)[:packet[IP].len - 4 * (packet[IP].ihl + t.dataofs)]
             if payload or t.flags.F:
@@ -167,7 +171,7 @@ class Peer:
             if not self.handshake:
                 self.tls.do_handshake()
                 self.handshake = True
-                if self.mode != "alpn":
+                if self.mode not in ("alpn", "settings"):
                     assert self.tls.selected_alpn_protocol() == "h2"
                     slots = 2 if self.mode == "quota" else 5
                     self.tls.write(frame(4, payload=pack("!HIHI", 3, slots, 4, 8192)))
@@ -197,6 +201,10 @@ class Peer:
             self.alert = True
 
     def on_frame(self, kind, flags, stream, data):
+        if self.mode == "settings":
+            # Complete TLS and consume the preface without sending SETTINGS.
+            assert kind != 1
+            return
         if kind == 4 and not flags:
             for code, value in iter_unpack("!HI", data):
                 if code == 4:
@@ -291,6 +299,24 @@ class Peer:
         return True
 
 
+def reset_at_deadline(peer, started):
+    # Capture the first SYN for every dial. Race duplicated RSTs with the
+    # SYN timer, allowing either side to win for the two middle groups.
+    syns = {p[TCP].sport: p[TCP].seq for p in rdpcap(str(peer.capture))
+            if TCP in p and p[TCP].flags.S}
+    assert len(syns) == 64, syns
+    resets = [
+        IP(src="192.0.2.2", dst="192.0.2.1") /
+        TCP(sport=443, dport=port, seq=100, ack=(seq + 1) & 0xFFFFFFFF, flags="RA")
+        for port, seq in syns.items()
+    ]
+    for i, delay in enumerate((14.5, 14.98, 14.995, 15.5)):
+        time.sleep(max(0, started + delay - time.monotonic()))
+        peer.send(resets[16*i:16*(i+1)] * 2)
+    peer.cli("packet-generator capture pg0 disable")
+    return resets
+
+
 def exercise(api, root, mode, worker):
     def cli(command):
         result = api.cli_inband(cmd=command)
@@ -302,31 +328,61 @@ def exercise(api, root, mode, worker):
     cli("set int ip address pg0 192.0.2.1/24")
     cli("set int state pg0 up")
     cli("set ip neighbor pg0 192.0.2.2 02:00:00:00:02:02 static")
-    if mode == "burst":
+    check_ports(cli)
+    if mode in ("burst", "boundary"):
+        resets = []
+        if mode == "boundary":
+            peer = Peer(root, mode, cli, worker)
+            peer.capture = root / "syns.pcap"
+            cli(f"packet-generator capture pg0 pcap {peer.capture}")
         # Submit more than one connect-node batch without answering SYNs.
         commands = root / "burst.cli"
-        commands.write_text("test mihomo xhttp open 192.0.2.2 443 test.example /lab 0\n" * 32)
+        command = "test mihomo xhttp open 192.0.2.2 443 test.example /lab 0"
+        commands.write_text((command + "\n") * 64)
         cli(f"exec {commands}")
+        started = time.monotonic()
+        overflow = api.cli_inband(cmd=command)
+        assert overflow.retval and "open failed" in overflow.reply, overflow
         time.sleep(1)
         runtime = cli("show runtime")
         print("\n".join(line for line in runtime.splitlines() if "mihomo-xhttp" in line))
         assert "mihomo-xhttp-manager" in runtime and "mihomo-xhttp-connect" in runtime
         assert "mihomo-xhttp-timer" not in runtime
-        deadline = time.monotonic() + 17
+        if mode == "boundary":
+            resets = reset_at_deadline(peer, started)
+        deadline = started + 18
         while True:
             report = cli("test mihomo xhttp show")
-            if report.count("event 5 ") == 32:
+            failed = report.count("event 4 ")
+            timed_out = report.count("event 5 ")
+            if failed + timed_out == 64:
                 break
             assert time.monotonic() < deadline, report
             time.sleep(.1)
-        time.sleep(.5)
+        assert (failed and timed_out) if resets else timed_out == 64, report
+        time.sleep(1.3 if resets else .5)
         sessions = cli("show session verbose")
         assert not re.search(r"^\[", sessions, re.M), sessions
+        check_ports(cli)
         cli("clear runtime")
         time.sleep(.35)
         runtime = cli("show runtime")
         assert "mihomo-xhttp" not in runtime, runtime
-        print("burst 32 timeouts, idle nodes stopped", sessions)
+        print(mode, failed, "failed", timed_out, "timeouts, overflow rejected, idle nodes stopped", sessions)
+        # A timed-out slot must accept a new connection in the same instance.
+        peer = Peer(root, "reset", cli, worker)
+        cli(f"packet-generator capture pg0 pcap {peer.capture}")
+        cli(command)
+        if resets:
+            peer.send(resets)  # Delayed duplicates after the slot has been reused.
+        owner = 2 if worker else 0
+
+        def after_burst():
+            return cli(f"test mihomo xhttp show {owner}")
+
+        peer.until(lambda: f"id 64 owner {owner} event 4 " in after_burst())
+        assert len(peer.gets) == 1
+        drain(peer, cli, after_burst)
         return
 
     peer = Peer(root, mode, cli, worker)
@@ -342,7 +398,19 @@ def exercise(api, root, mode, worker):
     assert not re.search(r"^\[", cli("show session verbose"), re.M)
     started = time.monotonic()
     cli(command + (" pause" if mode == "ok" else ""))
-    if mode == "ok":
+    if mode == "reuse":
+        for i in range(32):
+            if i:
+                cli(command + f" on {owner}")
+            peer.until(lambda: len(peer.gets) == i + 1)
+            stream = max(peer.gets)
+            peer.until(lambda: peer.download(stream, 1234))
+            peer.until(lambda: show().count("event 3 ") == i + 1)
+        report = show()
+        assert report.count("received 1234 errors 0") == 32, report
+        assert "parents 1 streams 0 peak 2" in report and "reused 31" in report, report
+        peer.until(lambda: "parents 0 streams 0" in show(), 18)
+    elif mode == "ok":
         peer.until(lambda: len(peer.gets) == 1)
         cli(command + f" on {owner}")
         peer.until(lambda: len(peer.gets) == 2 and not peer.posts and
@@ -366,7 +434,7 @@ def exercise(api, root, mode, worker):
         print(report, "data frames", peer.chunks, "window updates", peer.updates)
         peer.until(lambda: "parents 0 streams 0" in show(), 18)
     else:
-        timeout = {"timeout": 15, "stall": 15, "post-timeout": 15, "idle": 60}.get(mode)
+        timeout = {"timeout": 15, "stall": 15, "settings": 15, "post-timeout": 15, "idle": 60}.get(mode)
         event = 5 if timeout else 4
         peer.until(lambda: f"event {event} " in show(), timeout + 3 if timeout else 5)
         if timeout:
@@ -378,11 +446,13 @@ def exercise(api, root, mode, worker):
         if mode == "alpn":
             peer.until(lambda: peer.handshake)
             assert peer.tls.selected_alpn_protocol() is None
+        if mode == "settings":
+            assert peer.preface and peer.tls.selected_alpn_protocol() == "h2"
         if mode == "quota":
             assert peer.preface and not peer.gets
         if mode in ("timeout", "status", "reset", "idle", "post-timeout"):
             assert len(peer.gets) == 1
-    assert peer.sni == ([] if mode == "stall" else [host]), peer.sni
+    assert peer.sni == ([] if mode in ("stall", "refused") else [host]), peer.sni
     if mode == "ok":
         # HTTP flushes postponed half-open cleanups on the next dial.
         # Reconnect in this instance and require bounded deferred state.
@@ -397,11 +467,18 @@ def exercise(api, root, mode, worker):
     drain(peer, cli, show)
 
 
+def check_ports(cli):
+    transport = cli("show session transport")
+    assert "lcl ports alloced: 0" in transport, transport
+    assert "lcl_endpts_cleanup_pending: 0" in transport, transport
+
+
 def drain(peer, cli, show):
     for _ in range(190):
         peer.pump()
         time.sleep(.01)
     sessions = cli("show session verbose")
+    check_ports(cli)
     segments = cli("show segment-manager segments")
     counts = re.findall(r"active fifos: (\d+)", segments)
     assert counts and all(int(n) == 0 for n in counts), segments
@@ -468,8 +545,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("build", type=Path)
     modes = [
-        "ok", "name", "chain", "alpn", "quota", "status", "reset",
-        "timeout", "stall", "burst", "post-timeout", "idle",
+        "ok", "reuse", "name", "chain", "alpn", "quota", "status", "reset", "refused",
+        "timeout", "stall", "settings", "burst", "boundary", "post-timeout", "idle",
     ]
     parser.add_argument("--case", choices=modes)
     parser.add_argument("--workers", type=int, choices=[0, 2], default=0)

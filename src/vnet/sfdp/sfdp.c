@@ -296,6 +296,58 @@ sfdp_tenant_init_sp_nodes (sfdp_tenant_t *tenant)
 #undef _
 }
 
+/* Read under the worker barrier. Pending expiry still counts until the
+   owner has run the deletion callbacks and removed the session. */
+u64
+sfdp_tenant_active_sessions (sfdp_main_t *sfdp, u32 tenant_index)
+{
+  vlib_simple_counter_main_t *counters = sfdp->tenant_session_ctr;
+  return vlib_get_simple_counter (&counters[SFDP_TENANT_SESSION_COUNTER_CREATED], tenant_index) -
+	 vlib_get_simple_counter (&counters[SFDP_TENANT_SESSION_COUNTER_REMOVED], tenant_index);
+}
+
+static int
+sfdp_tenant_find_checked (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id, u32 *index)
+{
+  clib_bihash_kv_8_8_t kv = { .key = tenant_id };
+  if (!sfdp->init_done || clib_bihash_search_inline_8_8 (&sfdp->tenant_idx_by_id, &kv))
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  if (sfdp_tenant_at_index (sfdp, kv.value)->context_id != context_id)
+    return VNET_API_ERROR_INVALID_VALUE;
+  *index = kv.value;
+  return 0;
+}
+
+static int
+sfdp_tenant_remove (sfdp_main_t *sfdp, u32 tenant_id, u32 index)
+{
+  clib_bihash_kv_8_8_t kv = { .key = tenant_id };
+  if (sfdp_tenant_active_sessions (sfdp, index))
+    return VNET_API_ERROR_RSRC_IN_USE;
+
+  /* A yielded scan must never target a later user of the same pool slot. */
+  sfdp->drain_current = clib_bitmap_set (sfdp->drain_current, index, 0);
+  sfdp->drain_pending = clib_bitmap_set (sfdp->drain_pending, index, 0);
+  sfdp_notify_deleted_tenant (index);
+  sfdp_tenant_clear_counters (sfdp, index);
+  vec_elt (sfdp->tenant_pre_filters, index) = 0;
+  pool_put_index (sfdp->tenants, index);
+  clib_bihash_add_del_8_8 (&sfdp->tenant_idx_by_id, &kv, 0);
+  if (pool_elts (sfdp->tenants) == 0)
+    sfdp_enable_disable_expiry (1);
+  return 0;
+}
+
+int
+sfdp_tenant_delete (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id)
+{
+  u32 index;
+  int rv = sfdp_tenant_find_checked (sfdp, tenant_id, context_id, &index);
+  if (rv)
+    return rv;
+  return sfdp_tenant_remove (sfdp, tenant_id, index);
+}
+
 clib_error_t *
 sfdp_tenant_add_del (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id,
 		     u8 is_del)
@@ -341,17 +393,11 @@ sfdp_tenant_add_del (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id,
 				   " (not found)",
 				   tenant_id);
 	}
-      else
-	{
-	  sfdp_notify_deleted_tenant (kv.value);
-	  sfdp_tenant_clear_counters (sfdp, kv.value);
-	  vec_elt (sfdp->tenant_pre_filters, kv.value) = 0;
-	  pool_put_index (sfdp->tenants, kv.value);
-	  clib_bihash_add_del_8_8 (&sfdp->tenant_idx_by_id, &kv, 0);
-	}
+      else if (sfdp_tenant_remove (sfdp, tenant_id, kv.value))
+	return clib_error_return (0, "Tenant %u still has active sessions", tenant_id);
     }
-  if (!err && ((n_tenants == 1 && is_del) || (n_tenants == 0 && !is_del)))
-    sfdp_enable_disable_expiry (is_del);
+  if (!err && n_tenants == 0 && !is_del)
+    sfdp_enable_disable_expiry (0);
   return err;
 }
 
@@ -470,7 +516,8 @@ sfdp_set_icmp_error_node (sfdp_main_t *sfdp, u32 tenant_id, u8 is_ip6,
 /* Expire a session immediately, bypassing the timing wheel.
  *
  * INVARIANT: must be called with the worker barrier held (workers stopped).
- * Both call sites guarantee this:
+ * Callers guarantee this:
+ *   - Tenant drain process: explicit barrier per batch
  *   - CLI:  vlib/cli.c dispatches non-is_mp_safe commands under barrier_sync
  *   - API:  vlibmemory/memory_api.c acquires vl_msg_api_barrier_sync() for
  *           non-is_mp_safe messages, which include sfdp_kill_session and
@@ -511,6 +558,64 @@ sfdp_expire_session_now (sfdp_session_t *session, f64 now)
 
   /* Wake up sfdp-expire on the owning worker. */
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread_index), sfdp_expire_node.index);
+}
+
+/* Coalesce requests into one pass. Requests received while suspended
+   start at slot zero in the next pass. Only the main thread owns the sets. */
+static uword
+sfdp_tenant_drain_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *frame)
+{
+  sfdp_main_t *sfdp = &sfdp_main;
+  while (1)
+    {
+      vlib_process_wait_for_event (vm);
+      vlib_process_get_events (vm, 0);
+      sfdp->drain_current = sfdp->drain_pending;
+      sfdp->drain_pending = 0;
+      u32 cursor = 0;
+      while (vec_len (sfdp->drain_current) && cursor < sfdp_num_sessions ())
+	{
+	  /* Bound work under the barrier, including sparse session pools. */
+	  u32 end = clib_min (cursor + VLIB_FRAME_SIZE, sfdp_num_sessions ());
+	  vlib_worker_thread_barrier_sync (vm);
+	  f64 now = vlib_time_now (vm);
+	  for (; cursor < end; cursor++)
+	    {
+	      sfdp_session_t *session = sfdp_session_at_index_if_valid (cursor);
+	      if (session && clib_bitmap_get (sfdp->drain_current, session->tenant_idx))
+		sfdp_expire_session_now (session, now);
+	    }
+	  vlib_worker_thread_barrier_release (vm);
+	  if (cursor < sfdp_num_sessions ())
+	    vlib_process_suspend (vm, 50e-6);
+	}
+      clib_bitmap_free (sfdp->drain_current);
+    }
+  return 0;
+}
+
+VLIB_REGISTER_NODE (sfdp_tenant_drain_node, static) = {
+  .function = sfdp_tenant_drain_process,
+  .type = VLIB_NODE_TYPE_PROCESS,
+  .name = "sfdp-tenant-drain",
+};
+
+int
+sfdp_tenant_drain (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id)
+{
+  u32 tenant_index;
+  int rv = sfdp_tenant_find_checked (sfdp, tenant_id, context_id, &tenant_index);
+  if (rv)
+    return rv;
+  if (!vec_len (sfdp_timer_main.per_thread_data))
+    return VNET_API_ERROR_INIT_FAILED;
+  if (!sfdp_tenant_active_sessions (sfdp, tenant_index) ||
+      clib_bitmap_get (sfdp->drain_pending, tenant_index))
+    return 0;
+
+  sfdp->drain_pending = clib_bitmap_set (sfdp->drain_pending, tenant_index, 1);
+  vlib_process_signal_event (vlib_get_main (), sfdp_tenant_drain_node.index, 0, 0);
+  return 0;
 }
 
 int

@@ -2,7 +2,7 @@
  * Copyright (c) 2025 Cisco Systems, Inc.
  */
 
-option version = "1.1.0";
+option version = "1.2.0";
 import "vnet/ip/ip_types.api";
 import "vnet/sfdp/sfdp_types.api";
 
@@ -249,6 +249,50 @@ define sfdp_service_details
   string scope[32];
   bool is_terminal;
   u8 index;
+};
+
+/** \brief Dump tenants with their configured IDs and live session counts. */
+define sfdp_tenant_v2_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Tenant snapshot
+    @param index - instance-local pool index
+    @param tenant_id - configured tenant ID
+    @param context_id - session lookup context
+    @param active_sessions - includes sessions awaiting expiry processing
+*/
+define sfdp_tenant_v2_details
+{
+  u32 context;
+  u32 index;
+  u32 tenant_id;
+  u32 context_id;
+  u64 forward_bitmap;
+  u64 reverse_bitmap;
+  u64 active_sessions;
+};
+
+/** \brief Request expiry of current sessions for an exact tenant/context pair.
+    Stop admission first and poll sfdp_tenant_v2_dump for completion.
+*/
+autoreply define sfdp_tenant_drain
+{
+  u32 client_index;
+  u32 context;
+  u32 tenant_id;
+  u32 context_id;
+};
+
+/** \brief Delete an exact tenant/context pair only if it has no active sessions. */
+autoreply define sfdp_tenant_delete
+{
+  u32 client_index;
+  u32 context;
+  u32 tenant_id;
+  u32 context_id;
 };
 
 /*

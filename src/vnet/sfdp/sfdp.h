@@ -510,6 +510,10 @@ typedef struct
 
   /* If this is set, SFDP runtime state has been initialized. */
   int init_done;
+
+  /* Main-thread tenant bitmaps for the current and next expiry pass. */
+  uword *drain_current;
+  uword *drain_pending;
 } sfdp_main_t;
 
 typedef struct
@@ -988,6 +992,9 @@ clib_error_t *sfdp_set_pre_filter (sfdp_main_t *sfdp, u32 tenant_id,
 				   sfdp_pre_filter_registration_t *pre_filter);
 clib_error_t *sfdp_get_pre_filter (sfdp_main_t *sfdp, u32 tenant_id,
 				   sfdp_pre_filter_registration_t **pre_filter);
+u64 sfdp_tenant_active_sessions (sfdp_main_t *sfdp, u32 tenant_index);
+int sfdp_tenant_drain (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id);
+int sfdp_tenant_delete (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id);
 int sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all);
 int sfdp_kill_session_batch (sfdp_main_t *sfdp, u32 max);
 __clib_export void sfdp_normalise_ip4_key (sfdp_session_t *session, sfdp_session_ip4_key_t *result,

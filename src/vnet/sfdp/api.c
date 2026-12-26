@@ -26,6 +26,7 @@ vl_api_sfdp_tenant_add_del_t_handler (vl_api_sfdp_tenant_add_del_t *mp)
     sfdp_tenant_add_del (sfdp, tenant_id, context_id, is_del);
   vl_api_sfdp_tenant_add_del_reply_t *rmp;
   int rv = err ? -1 : 0;
+  clib_error_free (err);
   REPLY_MACRO_END (VL_API_SFDP_TENANT_ADD_DEL_REPLY);
 }
 
@@ -360,6 +361,49 @@ vl_api_sfdp_tenant_dump_t_handler (vl_api_sfdp_tenant_dump_t *mp)
       tenant = sfdp_tenant_at_index (sfdp, tenant_index);
       sfdp_send_tenant_details (rp, mp->context, tenant_index, tenant);
     }
+}
+
+static void
+vl_api_sfdp_tenant_v2_dump_t_handler (vl_api_sfdp_tenant_v2_dump_t *mp)
+{
+  sfdp_main_t *sfdp = &sfdp_main;
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  vl_api_sfdp_tenant_v2_details_t *rmp;
+  sfdp_tenant_t *tenant;
+  u32 context = mp->context;
+  if (!rp)
+    return;
+
+  pool_foreach (tenant, sfdp->tenants)
+    {
+      u32 index = tenant - sfdp->tenants;
+      REPLY_MACRO_DETAILS4_END (VL_API_SFDP_TENANT_V2_DETAILS, rp, context, ({
+				  rmp->index = index;
+				  rmp->tenant_id = tenant->tenant_id;
+				  rmp->context_id = tenant->context_id;
+				  rmp->forward_bitmap = tenant->bitmaps[SFDP_FLOW_FORWARD];
+				  rmp->reverse_bitmap = tenant->bitmaps[SFDP_FLOW_REVERSE];
+				  rmp->active_sessions = sfdp_tenant_active_sessions (sfdp, index);
+				}));
+    }
+}
+
+static void
+vl_api_sfdp_tenant_drain_t_handler (vl_api_sfdp_tenant_drain_t *mp)
+{
+  sfdp_main_t *sfdp = &sfdp_main;
+  vl_api_sfdp_tenant_drain_reply_t *rmp;
+  int rv = sfdp_tenant_drain (sfdp, mp->tenant_id, mp->context_id);
+  REPLY_MACRO_END (VL_API_SFDP_TENANT_DRAIN_REPLY);
+}
+
+static void
+vl_api_sfdp_tenant_delete_t_handler (vl_api_sfdp_tenant_delete_t *mp)
+{
+  sfdp_main_t *sfdp = &sfdp_main;
+  vl_api_sfdp_tenant_delete_reply_t *rmp;
+  int rv = sfdp_tenant_delete (sfdp, mp->tenant_id, mp->context_id);
+  REPLY_MACRO_END (VL_API_SFDP_TENANT_DELETE_REPLY);
 }
 
 static void

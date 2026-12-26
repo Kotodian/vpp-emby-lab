@@ -114,6 +114,9 @@ def check_flows(api, workers):
     def sessions():
         return list(api.sfdp_session_dump())
 
+    def tenants():
+        return {t.tenant_id: t for t in api.sfdp_tenant_v2_dump()}
+
     def wait_empty():
         deadline = time.monotonic() + 5
         while sessions():
@@ -121,6 +124,8 @@ def check_flows(api, workers):
             time.sleep(0.05)
         print(cli("show mihomo flows"))
 
+    assert not tenants()
+    check(api.sfdp_tenant_delete(tenant_id=101, context_id=101), -6)
     send("old", 3)
     cli("sfdp tenant add 101 context 101")
     for direction in ("forward", "reverse"):
@@ -129,6 +134,12 @@ def check_flows(api, workers):
         )
     for timeout in ("embryonic", "established"):
         cli(f"set sfdp timeout tenant 101 {timeout} 2")
+    (legacy,) = api.sfdp_tenant_dump()
+    tenant = tenants()[101]
+    assert tenant.index == legacy.index and tenant.context_id == legacy.context_id
+    assert tenant.forward_bitmap == legacy.forward_bitmap != 0
+    assert tenant.reverse_bitmap == legacy.reverse_bitmap != 0
+    assert tenant.active_sessions == 0
     send("outside", 0)
     send("first", 0)
     send("later", 0)
@@ -149,7 +160,10 @@ def check_flows(api, workers):
     time.sleep(1.1)
     send("old", 3)
     send("new", 0)
-    assert len(sessions()) == 2
+    assert len(sessions()) == tenants()[101].active_sessions == 2
+    check(api.sfdp_tenant_delete(tenant_id=101, context_id=101), -155)
+    check(api.sfdp_tenant_add_del(tenant_id=101, is_del=True), -1)
+    check(api.sfdp_tenant_drain(tenant_id=101, context_id=202), -7)
     send("old", 3)
     stats = cli("show mihomo flows")
     print(stats)
@@ -201,9 +215,51 @@ def check_flows(api, workers):
     assert "table overflow" in cli("show errors")
     assert len(sessions()) == active
     send("fill", active)
-    check(api.sfdp_kill_session(is_all=True))
+    check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
     wait_empty()
     assert "outbound allow refs 0" in cli("show mihomo flows")
+
+    # Independent SFDP interface on pg2, with tenant ID distinct from context.
+    check(api.sfdp_tenant_add_del(tenant_id=202, context_id=303, is_del=False))
+    cli("create packet-generator interface pg2")
+    cli("set int ip address pg2 203.0.113.1/24")
+    cli("set int state pg2 up")
+    cli("set sfdp interface-input pg2 tenant 202")
+    cli("set sfdp timeout tenant 202 embryonic 60")
+    cli(
+        "packet-generator new { name independent limit 1 node ip4-input size 64-64 "
+        "interface pg2 data { UDP: 203.0.113.2 -> 198.51.100.1 "
+        "UDP: 9876 -> 1234 incrementing 100 } }"
+    )
+    send("independent", 0)
+    send("old", 3)
+    state = tenants()
+    assert state[202].context_id == 303
+    assert state[101].active_sessions == state[202].active_sessions == 1
+    check(api.sfdp_tenant_delete(tenant_id=202, context_id=202), -7)
+    check(api.sfdp_tenant_drain(tenant_id=202, context_id=101), -7)
+    check(api.sfdp_tenant_drain(tenant_id=303, context_id=303), -6)
+    check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
+    check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
+    deadline = time.monotonic() + 1
+    while tenants()[101].active_sessions:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    (remaining,) = sessions()
+    assert remaining.tenant_id == 202
+    check(api.sfdp_tenant_delete(tenant_id=101, context_id=101))
+    check(api.sfdp_tenant_delete(tenant_id=101, context_id=101), -6)
+    check(api.sfdp_tenant_add_del(tenant_id=404, context_id=505, is_del=False))
+    assert tenants()[404].index == state[101].index
+    check(api.sfdp_tenant_drain(tenant_id=101, context_id=101), -6)
+    check(api.sfdp_tenant_delete(tenant_id=404, context_id=505))
+    send("old", 3)
+    assert tenants()[202].active_sessions == 1
+    cli("set sfdp interface-input pg2 tenant 202 disable")
+    check(api.sfdp_tenant_drain(tenant_id=202, context_id=303))
+    wait_empty()
+    check(api.sfdp_tenant_add_del(tenant_id=202, is_del=True))
+    assert not tenants()
 
 
 def main():

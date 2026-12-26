@@ -8,6 +8,7 @@ PYTHONPATH=src/vpp-api/python python3 src/plugins/mihomo_dns/test_bootstrap.py \
 
 import argparse
 import os
+import re
 from pathlib import Path
 from socket import inet_aton
 from struct import pack, unpack, unpack_from
@@ -26,10 +27,22 @@ def wait_for(predicate):
         time.sleep(0.01)
 
 
-def check_dns(api, runtime, workers):
+def check_dns(client, runtime, workers):
+    api = client.api
+
     def cli(command):
         result = api.cli_inband(cmd=command)
         assert result.retval == 0, (command, result)
+        return result.reply
+
+    def counters():
+        output = cli("show node mihomo-dns-input counters verbose")
+        return {
+            (int(thread), name): int(count)
+            for name, thread, count in re.findall(
+                r"\b(local|handoff|handoff_drop)\s+\d+\s+(\d+)\s+(\d+)", output
+            )
+        }
 
     def stats():
         reply = api.mihomo_dns_stats()
@@ -145,17 +158,27 @@ def check_dns(api, runtime, workers):
     hit = resolve()
     assert str(hit.address) == "203.0.113.9" and 0 < hit.remaining_ms <= 1000
     assert stats().queries == stats().hits == stats().peak == 1
-    wait_for(lambda: stats().expired == 1)
+    # No API polling or further packets while the owner timer fires.
+    time.sleep(1.1)
+    assert stats().expired == 1 and stats().in_use == 0
     assert resolve(poll=True).state == 0
     old = query(2)
-    wait_for(lambda: stats().timeouts == 1)
+    time.sleep(0.85)
+    assert stats().timeouts == 1 and stats().pending == 0
     new = query(3)
     respond(old)
     wait_for(lambda: stats().late == 1)
     assert resolve(poll=True).state == 1
-    respond(new)
+    # With capacity one, worker 1 must send this response to worker 0.
+    previous = counters()
+    respond(new, worker=int(workers > 0))
     wait_for(lambda: stats().resolved == 2)
     assert resolve(poll=True).state == 2
+    if workers:
+        current = counters()
+        assert current[2, "handoff"] == previous[2, "handoff"] + 1
+        assert current[1, "local"] == previous[1, "local"] + 1
+        assert current[0, "local"] == current[2, "local"] == 0
     assert configure("192.0.2.54").retval == 0
     assert stats().in_use == 0
     assert configure().retval == 0
@@ -185,17 +208,29 @@ def check_dns(api, runtime, workers):
     # Start both streams together and account for every duplicate or drop.
     for i in range(1, responses + 1):
         cli(f"packet-generator delete reply{i}")
+    local_before = counters()
     respond(node, ttl=30, start=False)
     respond(peer, ttl=30, worker=int(workers > 0), start=False)
     cli("packet-generator enable-stream")
     wait_for(lambda: stats().resolved == 4)
     assert resolve(poll=True).state == resolve("peer.example", poll=True).state == 2
     assert stats().peak == stats().in_use == 2
+    local_after = counters()
+    assert (node[34:36] != peer[34:36]) == bool(workers)
+    for thread in ([1, 2] if workers else [0]):
+        assert local_after[thread, "local"] - local_before[thread, "local"] == (
+            1 if workers else 2
+        )
+        assert local_after[thread, "handoff"] == local_before[thread, "handoff"]
     cli(f"packet-generator delete reply{responses - 1}")
     cli(f"packet-generator delete reply{responses}")
+    if workers:
+        # One handoff slot forces a partial enqueue for a full PG frame.
+        index = re.search(r"(\d+)\s+mihomo-dns-input\b", cli("show handoff"))[1]
+        cli(f"set handoff queue index {index} size 32")
     before = stats()
-    respond(node, copies=2048, start=False)
-    respond(peer, copies=2048, worker=int(workers > 0), start=False)
+    respond(node, copies=2048, worker=int(workers > 0), start=False)
+    respond(peer, copies=2048, start=False)
     cli("packet-generator enable-stream")
 
     def accounted():
@@ -206,6 +241,9 @@ def check_dns(api, runtime, workers):
         return late + handoff + dropped == 4096
 
     wait_for(accounted)
+    if workers:
+        assert stats().handoff_drops > before.handoff_drops
+        assert counters()[0, "local"] == 0
     assert stats().queued == 0
     cli("packet-generator enable-stream")
     assert api.mihomo_dns_config(enable=False).retval == 0
@@ -214,7 +252,42 @@ def check_dns(api, runtime, workers):
     fresh = query(10)
     respond(fresh)
     wait_for(lambda: stats().resolved == 5)
-    assert api.mihomo_dns_config(enable=False).retval == 0
+    # A short request deadline preempts a longer cache TTL on the same owner.
+    assert configure(capacity=4).retval == 0
+    cached = query(11)
+    respond(cached, ttl=30)
+    wait_for(lambda: stats().resolved == 6)
+    query(12, "Host")
+    time.sleep(0.85)
+    state = stats()
+    assert state.timeouts == 2 and state.pending == 0 and state.in_use == 1
+    assert resolve(poll=True).state == 2
+    # Pipeline diagnostics across disable. Each context must receive one
+    # snapshot or an explicit EAGAIN if the barrier canceled the command.
+    def asynchronous(name):
+        return client.make_function(
+            client.messages[name], client.id_names.index(name), None, do_async=True
+        )
+
+    poll = asynchronous("mihomo_dns_resolve")
+    disable = asynchronous("mihomo_dns_config")
+    pending = {}
+    for i in range(64):
+        name = "node.example" if i % 2 else "peer.example"
+        pending[poll(name=name, lookup_only=True)] = 2 if i % 2 else 0
+    stop = disable(enable=False)
+    for _ in range(len(pending) + 1):
+        reply = client.read_blocking(timeout=3)
+        assert reply is not None
+        if reply.context == stop:
+            assert reply.retval == 0
+            stop = None
+        else:
+            expected = pending.pop(reply.context)
+            assert reply.retval == -165 or (
+                reply.retval == 0 and reply.state == expected
+            ), reply
+    assert stop is None and not pending
     final = stats()
     assert final.queued == 0
     assert not final.enabled and final.capacity == final.in_use == final.pending == 0
@@ -257,7 +330,7 @@ dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {tag} }}
                 )
                 client.connect("mihomo-dns-test")
                 try:
-                    check_dns(client.api, Path(runtime), args.workers)
+                    check_dns(client, Path(runtime), args.workers)
                 finally:
                     client.disconnect()
             finally:

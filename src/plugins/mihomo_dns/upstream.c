@@ -9,22 +9,20 @@
 
 /* Keep recent IDs out of circulation across slot reuse and reconfiguration. */
 static int
-new_id (u16 *id)
+new_id (bootstrap_worker_t *worker, u16 *id)
 {
-  static u16 recent[256];
-  static u8 cursor;
   u16 candidate;
   for (int attempt = 0; attempt < 8; attempt++)
     {
       if (getrandom (&candidate, sizeof (candidate), 0) != sizeof (candidate))
 	return VNET_API_ERROR_SYSCALL_ERROR_1;
       u32 i;
-      for (i = 0; i < ARRAY_LEN (recent); i++)
-	if (recent[i] == candidate)
+      for (i = 0; i < ARRAY_LEN (worker->recent); i++)
+	if (worker->recent[i] == candidate)
 	  break;
-      if (i == ARRAY_LEN (recent))
+      if (i == ARRAY_LEN (worker->recent) && !hash_get (worker->by_id, candidate))
 	{
-	  recent[cursor++] = candidate;
+	  worker->recent[worker->cursor++] = candidate;
 	  *id = candidate;
 	  return 0;
 	}
@@ -33,12 +31,12 @@ new_id (u16 *id)
 }
 
 int
-bootstrap_send (vlib_main_t *vm, bootstrap_entry_t *entry)
+bootstrap_send (vlib_main_t *vm, bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 {
   u32 bi;
   if (!ip4_sas (0, ~0, &bootstrap.server, &entry->source))
     return VNET_API_ERROR_NO_MATCHING_INTERFACE;
-  int rv = new_id (&entry->id);
+  int rv = new_id (worker, &entry->id);
   if (rv)
     return rv;
   if (vlib_buffer_alloc (vm, &bi, 1) != 1)
@@ -65,7 +63,7 @@ bootstrap_send (vlib_main_t *vm, bootstrap_entry_t *entry)
   };
   ip->checksum = ip4_header_checksum (ip);
   *udp = (udp_header_t){
-    .src_port = clib_host_to_net_u16 (bootstrap.port),
+    .src_port = clib_host_to_net_u16 (worker->port),
     .dst_port = clib_host_to_net_u16 (53),
     .length = clib_host_to_net_u16 (b->current_length - sizeof (*ip)),
   };
@@ -168,10 +166,9 @@ answer (const u8 *msg, u32 size, u32 pos, u32 count, u8 *target, ip4_address_t *
   return found;
 }
 
-void
-bootstrap_receive (vlib_buffer_t *b, f64 now)
+static void
+receive (vlib_main_t *vm, bootstrap_worker_t *worker, vlib_buffer_t *b)
 {
-  bootstrap_main_t *bm = &bootstrap;
   const u8 *msg = vlib_buffer_get_current (b);
   const udp_header_t *udp = (const udp_header_t *) msg - 1;
   const ip4_header_t *ip = (const void *) (b->data + vnet_buffer (b)->l3_hdr_offset);
@@ -179,7 +176,7 @@ bootstrap_receive (vlib_buffer_t *b, f64 now)
   u32 size = clib_net_to_host_u16 (udp->length) - sizeof (*udp);
   u8 name[255];
 
-  if (vnet_buffer (b)->ip.fib_index != 0 || ip->src_address.as_u32 != bm->server.as_u32 ||
+  if (vnet_buffer (b)->ip.fib_index != 0 || ip->src_address.as_u32 != bootstrap.server.as_u32 ||
       udp->src_port != clib_host_to_net_u16 (53) || size < sizeof (*dns) ||
       size > b->current_length || size > 512)
     goto invalid;
@@ -194,117 +191,85 @@ bootstrap_receive (vlib_buffer_t *b, f64 now)
       q->class != clib_host_to_net_u16 (DNS_CLASS_IN))
     goto invalid;
 
-  bootstrap_entry_t *entry;
-  vec_foreach (entry, bm->entries)
+  uword *index = hash_get (worker->by_id, dns->id);
+  if (!index)
+    goto late;
+  bootstrap_entry_t *entry = pool_elt_at_index (worker->entries, *index);
+  if (entry->source.as_u32 != ip->dst_address.as_u32 ||
+      strcmp ((char *) name, (char *) entry->name))
+    goto late;
+  f64 now = vlib_time_now (vm);
+  if (entry->deadline <= now)
     {
-      if (entry->state != MIHOMO_DNS_PENDING || entry->id != dns->id ||
-	  entry->source.as_u32 != ip->dst_address.as_u32 ||
-	  strcmp ((char *) name, (char *) entry->name))
-	continue;
-      if (entry->deadline <= now)
-	{
-	  bootstrap_expire (entry, now);
-	  break;
-	}
-      ip4_address_t address;
-      u32 ttl;
-      int result = 0;
-      if (!(flags & (DNS_TC | DNS_RCODE_MASK)))
-	result = answer (msg, size, pos + sizeof (*q), clib_net_to_host_u16 (dns->anscount), name,
-			 &address, &ttl);
+      bootstrap_expire (worker, now);
+      goto late;
+    }
+  ip4_address_t address = {};
+  u32 ttl = 0;
+  if (!(flags & (DNS_TC | DNS_RCODE_MASK)))
+    {
+      int result = answer (msg, size, pos + sizeof (*q), clib_net_to_host_u16 (dns->anscount), name,
+			   &address, &ttl);
       if (result < 0)
 	goto invalid;
-      if (!result || !ttl || ttl > 0x7fffffff)
-	{
-	  bm->failed++;
-	  bootstrap_remove (entry);
-	  return;
-	}
-      entry->address = address;
-      entry->deadline = now + ttl;
-      entry->state = MIHOMO_DNS_READY;
-      bm->pending--;
-      bm->resolved++;
-      return;
+      if (!result)
+	ttl = 0;
     }
-  bm->late++;
+  bootstrap_complete (vm, worker, entry, address, ttl);
   return;
 
+late:
+  worker->late++;
+  return;
 invalid:
-  bm->invalid++;
+  worker->invalid++;
 }
 
-/* Coalesce process wakeups and bound outstanding buffers even if more
-   handoff frames arrive before the process runs. */
-static void
-queue_replies (vlib_main_t *vm, vlib_frame_t *frame, const u32 *generations)
-{
-  bootstrap_main_t *bm = &bootstrap;
-  u32 *from = vlib_frame_vector_args (frame);
-  u32 drops = 0;
-  bool empty = vec_len (bm->replies) == 0;
-  ASSERT (vm->thread_index == 0);
-  for (u32 i = 0; i < frame->n_vectors; i++)
-    {
-      if (!bm->entries || (generations && generations[i] != bm->generation))
-	bm->late++;
-      else if (vec_len (bm->replies) == VLIB_FRAME_SIZE)
-	bm->queue_drops++;
-      else
-	{
-	  vec_add1 (bm->replies, from[i]);
-	  continue;
-	}
-      from[drops++] = from[i];
-    }
-  if (drops)
-    vlib_buffer_free (vm, from, drops);
-  if (empty && vec_len (bm->replies))
-    vlib_process_signal_event (vm, mihomo_dns_process_node.index, 1, 0);
-}
+#define dns_input_counters(_)                                                                      \
+  _ (I, PACKETS, LOCAL, "packets released on owner")                                               \
+  _ (I, PACKETS, HANDOFF, "packets handed to owner")                                               \
+  _ (E, PACKETS, HANDOFF_DROP, "owner handoff drops")
 
-VLIB_NODE_FN (mihomo_dns_main_node)
-(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
-{
-  queue_replies (vm, frame, vlib_frame_aux_args (frame));
-  return frame->n_vectors;
-}
-
-VLIB_REGISTER_NODE (mihomo_dns_main_node) = {
-  .name = "mihomo-dns-main",
-  .type = VLIB_NODE_TYPE_INTERNAL,
-  .vector_size = sizeof (u32),
-  .aux_size = sizeof (u32),
-};
-
-void
-bootstrap_enable_handoff (void)
-{
-  /* VLIB owns queue storage for the lifetime of the node. Reuse it across
-     enables. Generation tags invalidate any frames still in transit. */
-  if (vlib_num_workers () && bootstrap.handoff_index == ~0)
-    bootstrap.handoff_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
-      .node_index = mihomo_dns_main_node.index,
-      .queue_size = VLIB_FRAME_SIZE,
-    });
-}
+VLIB_NODE_COUNTERS_ENUM (DNS, dns_input_counters);
 
 VLIB_NODE_FN (mihomo_dns_input_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  if (vm->thread_index == 0)
-    queue_replies (vm, frame, 0);
-  else
+  bootstrap_worker_t *worker = &bootstrap.workers[vm->thread_index];
+  u32 *from = vlib_frame_vector_args (frame);
+  u32 remote[VLIB_FRAME_SIZE], n_remote = 0, n_local = 0;
+  u16 threads[VLIB_FRAME_SIZE];
+
+  for (u32 i = 0; i < frame->n_vectors; i++)
     {
-      u16 threads[VLIB_FRAME_SIZE] = {};
-      u32 generations[VLIB_FRAME_SIZE];
-      clib_memset_u32 (generations, bootstrap.generation, frame->n_vectors);
-      u32 sent = vlib_buffer_enqueue_to_thread_with_aux (vm, node, bootstrap.handoff_index,
-							 vlib_frame_vector_args (frame),
-							 generations, threads, frame->n_vectors);
-      /* VLIB frees packets rejected by a full handoff queue. */
-      if (sent < frame->n_vectors)
-	clib_atomic_fetch_add_relax (&bootstrap.handoff_drops, frame->n_vectors - sent);
+      vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
+      const udp_header_t *udp = (const udp_header_t *) vlib_buffer_get_current (b) - 1;
+      uword *owner = hash_get (bootstrap.owner_by_port, clib_net_to_host_u16 (udp->dst_port));
+      /* A queued frame can outlive the UDP registration. */
+      if (!owner)
+	worker->late++;
+      else if (*owner != vm->thread_index)
+	{
+	  threads[n_remote] = *owner;
+	  remote[n_remote++] = from[i];
+	  continue;
+	}
+      else
+	receive (vm, worker, b);
+      from[n_local++] = from[i];
+    }
+  if (n_local)
+    {
+      vlib_buffer_free (vm, from, n_local);
+      vlib_node_increment_counter (vm, node->node_index, DNS_LOCAL, n_local);
+    }
+  if (n_remote)
+    {
+      u32 sent = vlib_buffer_enqueue_to_thread (vm, node, bootstrap.handoff_index, remote, threads,
+						n_remote);
+      worker->handoff_drops += n_remote - sent;
+      vlib_node_increment_counter (vm, node->node_index, DNS_HANDOFF, sent);
+      vlib_node_increment_counter (vm, node->node_index, DNS_HANDOFF_DROP, n_remote - sent);
     }
   return frame->n_vectors;
 }
@@ -313,4 +278,5 @@ VLIB_REGISTER_NODE (mihomo_dns_input_node) = {
   .name = "mihomo-dns-input",
   .type = VLIB_NODE_TYPE_INTERNAL,
   .vector_size = sizeof (u32),
+  .counters = VLIB_NODE_COUNTERS (dns_input_counters),
 };

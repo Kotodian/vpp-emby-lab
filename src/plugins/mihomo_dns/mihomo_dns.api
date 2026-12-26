@@ -5,8 +5,10 @@ import "vnet/ip/ip_types.api";
 
 /** Enable with a unicast IPv4 server (UDP/53, table 0), 1..4096 names
     and 1..60000 ms timeout. Changing configuration flushes all entries.
-    Disable to release cache and buffered replies. Peak is per configuration,
-    event counters are cumulative. Queued counts buffers awaiting the process. */
+    Capacity is divided among packet threads, remainder first. Peak sums
+    per-thread high-water marks since configuration. Counters are cumulative.
+    Queued and queue_drops describe diagnostic commands. Handoff drops count
+    misdirected packets rejected by the destination worker queue. */
 autoreply define mihomo_dns_config
 {
   u32 client_index;
@@ -24,8 +26,11 @@ enum mihomo_dns_state : u8
   MIHOMO_DNS_READY = 2,
 };
 
-/** Start or join a lookup. With lookup_only set, poll without sending
-    or extending the deadline. Missing after failure, timeout or expiry.
+/** Start or join a diagnostic lookup on the shard selected by the
+    canonical name. Native callers resolve and poll on their own thread.
+    With lookup_only set, poll without sending or extending the deadline.
+    Missing after failure, timeout or expiry. A configuration change can
+    cancel an outstanding command with EAGAIN.
     Names are ASCII hostnames. Only READY carries an address. Return the
     first IN A following in-order aliases in a single UDP reply (max 512
     bytes). Truncation, DNS errors and zero cache lifetime increment failed. */

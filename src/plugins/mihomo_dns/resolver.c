@@ -9,6 +9,8 @@
 #include <vnet/ip/ip_types_api.h>
 #include <mihomo_dns/mihomo_dns.api_enum.h>
 #include <sys/random.h>
+#include <vlib/handoff.h>
+#include <vppinfra/crc32.h>
 
 static u16 msg_id_base;
 #define REPLY_MSG_ID_BASE msg_id_base
@@ -16,72 +18,104 @@ static u16 msg_id_base;
 
 bootstrap_main_t bootstrap;
 
-void
-bootstrap_remove (bootstrap_entry_t *entry)
+static void
+reply (bootstrap_command_t *mp)
 {
-  bootstrap.pending -= entry->state == MIHOMO_DNS_PENDING;
-  bootstrap.in_use--;
-  entry->state = MIHOMO_DNS_MISSING;
+  vl_api_mihomo_dns_resolve_reply_t *rmp;
+  int rv = mp->rv;
+  REPLY_MACRO2_ZERO_END (VL_API_MIHOMO_DNS_RESOLVE_REPLY, ({
+			   if (!rv)
+			     {
+			       rmp->state = mp->result.state;
+			       ip4_address_encode (&mp->result.address, rmp->address);
+			       rmp->remaining_ms = mp->result.remaining_ms;
+			     }
+			 }));
 }
 
-void
-bootstrap_expire (bootstrap_entry_t *entry, f64 now)
+/* API handlers and VLIB main-thread RPC callbacks run with the worker
+   barrier held. The RPC carries only a thread index, never a pool pointer.
+   A delayed notification after reset can only collect completed requests. */
+static void
+send_completed (void *arg)
 {
-  if (entry->state == MIHOMO_DNS_MISSING || now < entry->deadline)
+  bootstrap_worker_t *worker = &bootstrap.workers[*(u32 *) arg];
+  if (!worker->completed)
     return;
-  if (entry->state == MIHOMO_DNS_PENDING)
-    bootstrap.timeouts++;
-  else
-    bootstrap.expired++;
-  bootstrap_remove (entry);
+  for (u32 i = 0; i < worker->completed; i++)
+    reply (&worker->commands[i]);
+  vec_delete (worker->commands, worker->completed, 0);
+  worker->completed = 0;
 }
 
-static void
-sweep (f64 now)
+void
+bootstrap_run_commands (vlib_main_t *vm, bootstrap_worker_t *worker)
 {
-  bootstrap_entry_t *entry;
-  vec_foreach (entry, bootstrap.entries)
-    bootstrap_expire (entry, now);
-}
-
-static void
-release_replies (vlib_main_t *vm)
-{
-  if (vec_len (bootstrap.replies))
-    vlib_buffer_free (vm, bootstrap.replies, vec_len (bootstrap.replies));
-  vec_reset_length (bootstrap.replies);
-}
-
-static uword
-resolver_process (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
-{
-  while (1)
+  u32 thread = vm->thread_index;
+  bool notify = worker->completed == 0;
+  while (worker->completed < vec_len (worker->commands))
     {
-      if (bootstrap.in_use)
-	vlib_process_wait_for_event_or_clock (vm, 0.05);
-      else
-	vlib_process_wait_for_event (vm);
-      vlib_process_get_events (vm, 0);
-      u32 *bi;
-      vec_foreach (bi, bootstrap.replies)
-	bootstrap_receive (vlib_get_buffer (vm, *bi), vlib_time_now (vm));
-      release_replies (vm);
-      sweep (vlib_time_now (vm));
+      bootstrap_command_t *cmd = &worker->commands[worker->completed++];
+      cmd->rv = bootstrap_lookup (vm, cmd->name, cmd->lookup_only, &cmd->result);
     }
-  return 0;
+  if (notify && worker->completed)
+    vlib_rpc_call_main_thread (send_completed, (u8 *) &thread, sizeof (thread));
 }
 
-VLIB_REGISTER_NODE (mihomo_dns_process_node) = {
-  .function = resolver_process,
-  .type = VLIB_NODE_TYPE_PROCESS,
-  .name = "mihomo-dns-process",
-};
+static void
+reset_worker (u32 thread, u32 capacity)
+{
+  bootstrap_worker_t *worker = &bootstrap.workers[thread];
+  bootstrap_command_t *cmd;
+  vec_foreach (cmd, worker->commands)
+    {
+      cmd->rv = VNET_API_ERROR_EAGAIN;
+      reply (cmd);
+    }
+  vec_free (worker->commands);
+  worker->completed = 0;
+  if (worker->capacity)
+    {
+      hash_free (worker->by_name);
+      hash_free (worker->by_id);
+      rb_tree_free_nodes (&worker->deadlines);
+      pool_free (worker->entries);
+      /* Interrupt dispatch cancels the old timer on its owning VM. */
+      vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread),
+				       mihomo_dns_sched_node.index);
+    }
+  worker->capacity = capacity;
+  worker->pending = worker->peak = 0;
+  if (capacity)
+    {
+      pool_init_fixed (worker->entries, capacity);
+      worker->by_name = hash_create_string (capacity, sizeof (uword));
+      worker->by_id = hash_create (capacity, sizeof (uword));
+      rb_tree_init (&worker->deadlines);
+      vec_alloc (worker->commands, VLIB_FRAME_SIZE);
+    }
+}
+
+static u32
+owner_thread (u32 index)
+{
+  return vlib_num_workers () ? vlib_get_worker_thread_index (index) : 0;
+}
+
+static void
+remove_port (vlib_main_t *vm, u32 index)
+{
+  u16 port = bootstrap.workers[owner_thread (index)].port;
+  udp_unregister_dst_port (vm, port, 1);
+  hash_unset (bootstrap.owner_by_port, port);
+}
 
 static int
-register_port (vlib_main_t *vm)
+add_port (vlib_main_t *vm, u32 index)
 {
-  bootstrap_main_t *bm = &bootstrap;
-  if (!bm->port || udp_is_valid_dst_port (bm->port, 1))
+  u32 thread = owner_thread (index);
+  bootstrap_worker_t *worker = &bootstrap.workers[thread];
+  if (!worker->port || udp_is_valid_dst_port (worker->port, 1))
     {
       u16 seed;
       if (getrandom (&seed, sizeof (seed), 0) != sizeof (seed))
@@ -92,15 +126,15 @@ register_port (vlib_main_t *vm)
 	  u16 port = 49152 + ((seed + i) & 16383);
 	  if (!udp_is_valid_dst_port (port, 1))
 	    {
-	      bm->port = port;
+	      worker->port = port;
 	      break;
 	    }
 	}
       if (i == 16384)
 	return VNET_API_ERROR_ADDRESS_IN_USE;
     }
-  bootstrap_enable_handoff ();
-  udp_register_dst_port (vm, bm->port, mihomo_dns_input_node.index, 1);
+  udp_register_dst_port (vm, worker->port, mihomo_dns_input_node.index, 1);
+  hash_set (bootstrap.owner_by_port, worker->port, thread);
   return 0;
 }
 
@@ -118,32 +152,44 @@ configure (vlib_main_t *vm, vl_api_mihomo_dns_config_t *mp)
       if (!server.as_u8[0] || server.as_u8[0] >= 224 || !capacity || capacity > 4096 || !timeout ||
 	  timeout > 60000)
 	return VNET_API_ERROR_INVALID_VALUE;
-      if (!bm->entries)
+    }
+  if (capacity == bm->capacity && timeout == bm->timeout_ms && server.as_u32 == bm->server.as_u32)
+    return 0;
+
+  if (!bm->workers)
+    {
+      vec_validate_aligned (bm->workers, vlib_num_workers (), CLIB_CACHE_LINE_BYTES);
+      bm->owner_by_port = hash_create (0, sizeof (uword));
+      if (vlib_num_workers ())
+	bm->handoff_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	  .node_index = mihomo_dns_input_node.index,
+	  .queue_size = VLIB_FRAME_SIZE,
+	});
+    }
+
+  u32 owners = clib_min (capacity, clib_max (1u, vlib_num_workers ()));
+  /* Reserve new listeners before disposing of the live configuration. */
+  for (u32 i = bm->owners; i < owners; i++)
+    {
+      int rv = add_port (vm, i);
+      if (rv)
 	{
-	  int rv = register_port (vm);
-	  if (rv)
-	    return rv;
+	  while (i > bm->owners)
+	    remove_port (vm, --i);
+	  return rv;
 	}
     }
-  else if (bm->entries)
-    udp_unregister_dst_port (vm, bm->port, 1);
-
-  if (capacity == vec_len (bm->entries) && timeout == bm->timeout_ms &&
-      server.as_u32 == bm->server.as_u32)
-    return 0;
-  bm->generation++;
-  bm->late += vec_len (bm->replies);
-  release_replies (vm);
-  vec_free (bm->replies);
-  vec_free (bm->entries);
-  if (capacity)
+  for (u32 i = owners; i < bm->owners; i++)
+    remove_port (vm, i);
+  for (u32 i = 0; i < clib_max (bm->owners, owners); i++)
     {
-      vec_validate (bm->entries, capacity - 1);
-      vec_alloc (bm->replies, VLIB_FRAME_SIZE);
+      u32 share = i < owners ? capacity / owners + (i < capacity % owners) : 0;
+      reset_worker (owner_thread (i), share);
     }
+  bm->owners = owners;
+  bm->capacity = capacity;
   bm->server = server;
   bm->timeout_ms = timeout;
-  bm->in_use = bm->pending = bm->peak = 0;
   return 0;
 }
 
@@ -155,110 +201,43 @@ vl_api_mihomo_dns_config_t_handler (vl_api_mihomo_dns_config_t *mp)
   REPLY_MACRO_END (VL_API_MIHOMO_DNS_CONFIG_REPLY);
 }
 
-static bool
-encode_name (const u8 *name, u32 size, u8 *wire)
-{
-  u32 len = strnlen ((const char *) name, size);
-  if (!len || len == size)
-    return false;
-  for (u32 i = len + 1; i < size; i++)
-    if (name[i])
-      return false;
-  if (name[len - 1] == '.')
-    len--;
-  u32 start = 0;
-  for (u32 i = 0; i <= len; i++)
-    {
-      if (i == len || name[i] == '.')
-	{
-	  if (i == start || i - start > 63 || name[start] == '-' || name[i - 1] == '-')
-	    return false;
-	  wire[start] = i - start;
-	  start = i + 1;
-	  continue;
-	}
-      u8 c = dns_lower (name[i]);
-      if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-')
-	return false;
-      wire[i + 1] = c;
-    }
-  wire[len + 1] = 0;
-  return true;
-}
-
-static int
-resolve (vlib_main_t *vm, vl_api_mihomo_dns_resolve_t *mp, f64 now, bootstrap_entry_t **result)
-{
-  bootstrap_main_t *bm = &bootstrap;
-  bootstrap_entry_t *slot = 0;
-  u8 name[255] = {};
-  if (!bm->entries)
-    return VNET_API_ERROR_FEATURE_DISABLED;
-  if (!encode_name (mp->name, sizeof (mp->name), name))
-    return VNET_API_ERROR_INVALID_VALUE;
-
-  bootstrap_entry_t *entry;
-  vec_foreach (entry, bm->entries)
-    {
-      bootstrap_expire (entry, now);
-      if (entry->state == MIHOMO_DNS_MISSING)
-	slot = entry;
-      else if (!memcmp (entry->name, name, sizeof (name)))
-	{
-	  if (!mp->lookup_only)
-	    {
-	      if (entry->state == MIHOMO_DNS_PENDING)
-		bm->joined++;
-	      else
-		bm->hits++;
-	    }
-	  *result = entry;
-	  return 0;
-	}
-    }
-  if (mp->lookup_only)
-    return 0;
-  if (!slot)
-    {
-      bm->full++;
-      return VNET_API_ERROR_LIMIT_EXCEEDED;
-    }
-
-  clib_memcpy (slot->name, name, sizeof (name));
-  int rv = bootstrap_send (vm, slot);
-  if (rv)
-    {
-      bm->send_errors++;
-      return rv;
-    }
-  slot->state = MIHOMO_DNS_PENDING;
-  slot->deadline = now + bm->timeout_ms * 1e-3;
-  slot->address.as_u32 = 0;
-  bm->queries++;
-  bm->pending++;
-  if (++bm->in_use == 1)
-    vlib_process_signal_event (vm, mihomo_dns_process_node.index, 1, 0);
-  bm->peak = clib_max (bm->peak, bm->in_use);
-  *result = slot;
-  return 0;
-}
-
 static void
 vl_api_mihomo_dns_resolve_t_handler (vl_api_mihomo_dns_resolve_t *mp)
 {
-  vl_api_mihomo_dns_resolve_reply_t *rmp;
-  vlib_main_t *vm = vlib_get_main ();
-  f64 now = vlib_time_now (vm);
-  bootstrap_entry_t *entry = 0;
-  int rv = resolve (vm, mp, now, &entry);
-  REPLY_MACRO2_ZERO_END (VL_API_MIHOMO_DNS_RESOLVE_REPLY, ({
-			   if (entry)
-			     {
-			       rmp->state = entry->state;
-			       ip4_address_encode (&entry->address, rmp->address);
-			       rmp->remaining_ms = (entry->deadline - now) * 1000;
-			     }
-			 }));
+  bootstrap_command_t cmd = {
+    .client_index = mp->client_index,
+    .context = mp->context,
+    .lookup_only = mp->lookup_only,
+  };
+  if (!bootstrap.owners)
+    cmd.rv = VNET_API_ERROR_FEATURE_DISABLED;
+  else if (!bootstrap_encode_name ((const char *) mp->name, cmd.name))
+    cmd.rv = VNET_API_ERROR_INVALID_VALUE;
+  else
+    {
+      u32 len = strlen ((const char *) mp->name);
+      for (u32 i = len + 1; i < sizeof (mp->name); i++)
+	if (mp->name[i])
+	  {
+	    cmd.rv = VNET_API_ERROR_INVALID_VALUE;
+	    reply (&cmd);
+	    return;
+	  }
+      /* Diagnostics consistently visit one shard for each canonical name. */
+      u32 hash = clib_crc32c (cmd.name, strlen ((char *) cmd.name));
+      u32 thread = owner_thread (hash % bootstrap.owners);
+      bootstrap_worker_t *worker = &bootstrap.workers[thread];
+      if (vec_len (worker->commands) < VLIB_FRAME_SIZE)
+	{
+	  vec_add1 (worker->commands, cmd);
+	  vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread),
+					   mihomo_dns_sched_node.index);
+	  return;
+	}
+      bootstrap.queue_drops++;
+      cmd.rv = VNET_API_ERROR_BUSY;
+    }
+  reply (&cmd);
 }
 
 static void
@@ -266,29 +245,33 @@ vl_api_mihomo_dns_stats_t_handler (vl_api_mihomo_dns_stats_t *mp)
 {
   vl_api_mihomo_dns_stats_reply_t *rmp;
   int rv = 0;
-  REPLY_MACRO2_END (VL_API_MIHOMO_DNS_STATS_REPLY, ({
-		      rmp->enabled = bootstrap.entries != 0;
-		      ip4_address_encode (&bootstrap.server, rmp->server);
-		      rmp->capacity = vec_len (bootstrap.entries);
-		      rmp->timeout_ms = bootstrap.timeout_ms;
-		      rmp->in_use = bootstrap.in_use;
-		      rmp->pending = bootstrap.pending;
-		      rmp->peak = bootstrap.peak;
-		      rmp->queries = bootstrap.queries;
-		      rmp->joined = bootstrap.joined;
-		      rmp->hits = bootstrap.hits;
-		      rmp->resolved = bootstrap.resolved;
-		      rmp->expired = bootstrap.expired;
-		      rmp->timeouts = bootstrap.timeouts;
-		      rmp->late = bootstrap.late;
-		      rmp->invalid = bootstrap.invalid;
-		      rmp->failed = bootstrap.failed;
-		      rmp->full = bootstrap.full;
-		      rmp->send_errors = bootstrap.send_errors;
-		      rmp->queued = vec_len (bootstrap.replies);
-		      rmp->handoff_drops = clib_atomic_load_relax_n (&bootstrap.handoff_drops);
-		      rmp->queue_drops = bootstrap.queue_drops;
-		    }));
+  bootstrap_worker_t *worker;
+  REPLY_MACRO2_ZERO_END (VL_API_MIHOMO_DNS_STATS_REPLY, ({
+			   rmp->enabled = bootstrap.capacity != 0;
+			   ip4_address_encode (&bootstrap.server, rmp->server);
+			   rmp->capacity = bootstrap.capacity;
+			   rmp->timeout_ms = bootstrap.timeout_ms;
+			   rmp->queue_drops = bootstrap.queue_drops;
+			   vec_foreach (worker, bootstrap.workers)
+			     {
+			       rmp->in_use += pool_elts (worker->entries);
+			       rmp->queued += vec_len (worker->commands);
+			       rmp->pending += worker->pending;
+			       rmp->peak += worker->peak;
+			       rmp->queries += worker->queries;
+			       rmp->joined += worker->joined;
+			       rmp->hits += worker->hits;
+			       rmp->resolved += worker->resolved;
+			       rmp->expired += worker->expired;
+			       rmp->timeouts += worker->timeouts;
+			       rmp->late += worker->late;
+			       rmp->invalid += worker->invalid;
+			       rmp->failed += worker->failed;
+			       rmp->full += worker->full;
+			       rmp->send_errors += worker->send_errors;
+			       rmp->handoff_drops += worker->handoff_drops;
+			     }
+			 }));
 }
 
 #include <mihomo_dns/mihomo_dns.api.c>
@@ -296,7 +279,6 @@ vl_api_mihomo_dns_stats_t_handler (vl_api_mihomo_dns_stats_t *mp)
 static clib_error_t *
 mihomo_dns_init (vlib_main_t *vm)
 {
-  bootstrap.handoff_index = ~0;
   msg_id_base = setup_message_id_table ();
   return 0;
 }

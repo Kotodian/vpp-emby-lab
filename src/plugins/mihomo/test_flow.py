@@ -305,8 +305,8 @@ def check_flows(api, workers, capacity):
     assert not tenants()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(check=check_flows, extra_plugins="", description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("build", type=Path)
     parser.add_argument("--workers", type=int, choices=(0, 2), default=0)
     args = parser.parse_args()
@@ -323,7 +323,8 @@ statseg {{ socket-name {runtime}/stats.sock }}
 buffers {{ page-size 4K }}
 plugins {{ path {plugins} plugin default {{ disable }}
           plugin acl_plugin.so {{ enable }} plugin sfdp_services_plugin.so {{ enable }}
-          plugin dpdk_plugin.so {{ enable }} plugin mihomo_plugin.so {{ enable }} }}
+          plugin dpdk_plugin.so {{ enable }} plugin mihomo_plugin.so {{ enable }}
+          {extra_plugins} }}
 dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {tag} }}
 sfdp {{ sessions-log2 {sessions_log2} tenants-log2 4 sessions-per-thread-cache-log2 1
        eviction-sessions-margin 0 timer-interval 0.02 }}
@@ -345,7 +346,7 @@ sfdp {{ sessions-log2 {sessions_log2} tenants-log2 4 sessions-per-thread-cache-l
                 )
                 client.connect("mihomo-flow-test")
                 try:
-                    check_flows(client.api, args.workers, 1 << sessions_log2)
+                    check(client.api, args.workers, 1 << sessions_log2)
                 finally:
                     client.disconnect()
             finally:

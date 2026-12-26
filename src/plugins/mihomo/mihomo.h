@@ -9,10 +9,13 @@
 #include <vlibapi/api_types.h>
 #include <mihomo/mihomo.api_types.h>
 
+/* Internal action outside the legacy API enum. */
+#define MIHOMO_ACTION_SESSION 3
+
 typedef struct
 {
   u8 *name;
-  vl_api_mihomo_action_t action;
+  u8 action;
   u32 memberships;
   u32 flow_refs;
   dpo_id_t dpo;
@@ -74,7 +77,7 @@ typedef struct
 extern mihomo_main_t mihomo_main;
 
 int mihomo_group_add_del (bool is_add, const u8 *name);
-int mihomo_outbound_add_del (bool is_add, const u8 *name, vl_api_mihomo_action_t action);
+int mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action);
 int mihomo_group_member_add_del (bool is_add, const u8 *name, const u8 *outbound);
 int mihomo_group_select (const u8 *name, const u8 *outbound);
 int mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name);

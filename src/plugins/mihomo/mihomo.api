@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-option version = "1.1.0";
+option version = "1.2.0";
 
 import "vnet/ip/ip_types.api";
 
@@ -120,4 +120,28 @@ define mihomo_rule_details
   u32 table_id;
   vl_api_ip4_prefix_t prefix;
   string group[];
+};
+
+/** Session outbounds share the group namespace. Requires the mihomo_session
+    plugin, the Session layer and an SFDP policy chain for delivery.
+*/
+autoreply define mihomo_session_outbound_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  string name[128];
+};
+
+define mihomo_session_outbound_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_session_outbound_details
+{
+  u32 context;
+  u32 outbound_id;
+  string name[128];
 };

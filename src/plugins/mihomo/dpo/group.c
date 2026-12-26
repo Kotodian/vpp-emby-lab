@@ -95,6 +95,13 @@ mihomo_group_next (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
   return MIHOMO_NEXT_SFDP;
 
 stateless:
+  /* Transparent delivery requires an SFDP owner and a pinned selection. */
+  if (group->selected != INDEX_INVALID &&
+      mihomo_main.outbounds[group->selected].action == MIHOMO_ACTION_SESSION)
+    {
+      b->error = node->errors[MIHOMO_ERROR_SERVICES];
+      return MIHOMO_NEXT_DROP;
+    }
   vnet_buffer (b)->ip.adj_index[VLIB_TX] = group->next.dpoi_index;
   return group->next.dpoi_next_node;
 

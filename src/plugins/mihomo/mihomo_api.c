@@ -68,7 +68,12 @@ vl_api_mihomo_outbound_add_del_t_handler (vl_api_mihomo_outbound_add_del_t *mp)
   vl_api_mihomo_outbound_add_del_reply_t *rmp;
   int rv = VNET_API_ERROR_INVALID_VALUE;
   if (valid_outbound (mp->name, sizeof (mp->name)))
-    rv = mihomo_outbound_add_del (mp->is_add, mp->name, mp->action);
+    {
+      if (mp->is_add && mp->action != MIHOMO_ACTION_DIRECT && mp->action != MIHOMO_ACTION_REJECT)
+	rv = VNET_API_ERROR_UNSUPPORTED;
+      else
+	rv = mihomo_outbound_add_del (mp->is_add, mp->name, mp->is_add ? mp->action : 0);
+    }
   REPLY_MACRO_END (VL_API_MIHOMO_OUTBOUND_ADD_DEL_REPLY);
 }
 
@@ -84,9 +89,43 @@ vl_api_mihomo_outbound_dump_t_handler (vl_api_mihomo_outbound_dump_t *mp)
     return;
   pool_foreach (ob, mm->outbounds)
     {
+      if (ob->action == MIHOMO_ACTION_SESSION)
+	continue;
       REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_OUTBOUND_DETAILS, rp, context, ({
 				  rmp->outbound_id = ob - mm->outbounds;
 				  rmp->action = ob->action;
+				  strncpy ((char *) rmp->name, (char *) ob->name,
+					   sizeof (rmp->name));
+				}));
+    }
+}
+
+static void
+vl_api_mihomo_session_outbound_add_del_t_handler (vl_api_mihomo_session_outbound_add_del_t *mp)
+{
+  vl_api_mihomo_session_outbound_add_del_reply_t *rmp;
+  int rv = VNET_API_ERROR_INVALID_VALUE;
+  if (valid_outbound (mp->name, sizeof (mp->name)))
+    rv = mihomo_outbound_add_del (mp->is_add, mp->name, MIHOMO_ACTION_SESSION);
+  REPLY_MACRO_END (VL_API_MIHOMO_SESSION_OUTBOUND_ADD_DEL_REPLY);
+}
+
+static void
+vl_api_mihomo_session_outbound_dump_t_handler (vl_api_mihomo_session_outbound_dump_t *mp)
+{
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  vl_api_mihomo_session_outbound_details_t *rmp;
+  mihomo_main_t *mm = &mihomo_main;
+  mihomo_outbound_t *ob;
+  u32 context = mp->context;
+  if (!rp)
+    return;
+  pool_foreach (ob, mm->outbounds)
+    {
+      if (ob->action != MIHOMO_ACTION_SESSION)
+	continue;
+      REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_SESSION_OUTBOUND_DETAILS, rp, context, ({
+				  rmp->outbound_id = ob - mm->outbounds;
 				  strncpy ((char *) rmp->name, (char *) ob->name,
 					   sizeof (rmp->name));
 				}));

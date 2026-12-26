@@ -4,11 +4,13 @@
 
 From the repository root, run with a native CMake build of dpdk, acl, sfdp_services and mihomo:
 PYTHONPATH=src/vpp-api/python python3 src/plugins/mihomo/test_flow.py build-root/build-m01
-Append --workers 2 to inject reverse traffic on a different worker.
+Append --workers 2 to inject reverse traffic on another worker and exercise
+a drain spanning multiple VLIB frames.
 
 Reserve one SFDP tenant and unique context per policy table, both with the
 table ID. Configure both service chains before sending traffic and drain
-sessions before removing the tenant. Keep SFDP interface input disabled.
+sessions before removing the tenant. Keep SFDP interface input disabled
+on the policy interface. pg2 exercises a separate SFDP tenant.
 Both directions enter policy table 101. Traffic outside a Mihomo DPO bypasses
 the bindings. SFDP owns lookup, handoff and L4 lifecycle.
 Fragments drop before classification. Other protocols use the current selection.
@@ -25,7 +27,7 @@ import time
 from vpp_papi import VPPApiClient
 
 
-def check_flows(api, workers):
+def check_flows(api, workers, capacity):
     def cli(command):
         result = api.cli_inband(cmd=command)
         assert result.retval == 0, (command, result)
@@ -132,6 +134,10 @@ def check_flows(api, workers):
         cli(
             f"set sfdp services tenant 101 sfdp-l4-lifecycle mihomo-output-ip4 {direction}"
         )
+        if direction == "forward":
+            send("old", 0)
+            assert not sessions()
+            assert "Invalid SFDP tenant or service chain" in cli("show errors")
     for timeout in ("embryonic", "established"):
         cli(f"set sfdp timeout tenant 101 {timeout} 2")
     (legacy,) = api.sfdp_tenant_dump()
@@ -143,6 +149,7 @@ def check_flows(api, workers):
     send("outside", 0)
     send("first", 0)
     send("later", 0)
+    assert re.search(r"mihomo-group-ip4\s+IPv4 fragment", cli("show errors"))
     send("other", 3)
     assert not sessions()
     send("old", 3)
@@ -200,23 +207,26 @@ def check_flows(api, workers):
     check(api.sfdp_kill_session(is_all=True))
     wait_empty()
 
+    count = capacity + 8
     cli(
-        "packet-generator new { name fill limit 40 node ip4-input size 64-64 "
+        f"packet-generator new {{ name fill limit {count} node ip4-input size 64-64 "
         "interface pg0 data { UDP: 192.0.2.2 -> 198.51.100.1 "
-        "UDP: 5000-5039 -> 1234 incrementing 100 } }"
+        f"UDP: 5000-{4999 + count} -> 1234 incrementing 100 }} }}"
     )
     forwarded = send("fill", None)
     active = len(sessions())
     print("active", active, cli("show errors"))
     # Per-thread caches can reserve slots on the other worker.
-    assert forwarded == active and 30 <= active <= 32
+    assert forwarded == active and capacity - 2 <= active <= capacity
     assert f"outbound allow refs {active}" in cli("show mihomo flows")
     send("overflow", 0)
     assert "table overflow" in cli("show errors")
     assert len(sessions()) == active
     send("fill", active)
+    assert tenants()[101].active_sessions == active
     check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
     wait_empty()
+    assert tenants()[101].active_sessions == 0
     assert "outbound allow refs 0" in cli("show mihomo flows")
 
     # Independent SFDP interface on pg2, with tenant ID distinct from context.
@@ -226,12 +236,14 @@ def check_flows(api, workers):
     cli("set int state pg2 up")
     cli("set sfdp interface-input pg2 tenant 202")
     cli("set sfdp timeout tenant 202 embryonic 60")
+    cli("set sfdp services tenant 202 sfdp-l4-lifecycle mihomo-output-ip4 forward")
     cli(
         "packet-generator new { name independent limit 1 node ip4-input size 64-64 "
         "interface pg2 data { UDP: 203.0.113.2 -> 198.51.100.1 "
         "UDP: 9876 -> 1234 incrementing 100 } }"
     )
     send("independent", 0)
+    assert "outbound allow refs 0" in cli("show mihomo flows")
     send("old", 3)
     state = tenants()
     assert state[202].context_id == 303
@@ -261,6 +273,37 @@ def check_flows(api, workers):
     check(api.sfdp_tenant_add_del(tenant_id=202, is_del=True))
     assert not tenants()
 
+    # Service chains can also be configured before installing a rule.
+    cli("ip table add 707")
+    cli("create packet-generator interface pg3")
+    cli("set int ip table pg3 707")
+    cli("set int ip address pg3 192.0.2.1/24")
+    cli("set int state pg3 up")
+    check(api.sfdp_tenant_add_del(tenant_id=707, context_id=707, is_del=False))
+    for direction in ("forward", "reverse"):
+        cli(
+            f"set sfdp services tenant 707 sfdp-l4-lifecycle mihomo-output-ip4 {direction}"
+        )
+    check(
+        api.mihomo_fib_rule_add_del(
+            is_add=True, table_id=707, group="media", prefix="198.51.100.0/24"
+        )
+    )
+    cli(
+        "packet-generator new { name second limit 1 node ip4-input size 64-64 "
+        "interface pg3 data { UDP: 192.0.2.2 -> 198.51.100.1 "
+        "UDP: 4321 -> 1234 incrementing 100 } }"
+    )
+    send("second", 1)
+    assert tenants()[707].active_sessions == 1
+    check(api.mihomo_group_select(group="media", outbound="deny"))
+    send("old", 0)
+    send("second", 1)
+    check(api.sfdp_tenant_drain(tenant_id=707, context_id=707))
+    wait_empty()
+    check(api.sfdp_tenant_delete(tenant_id=707, context_id=707))
+    assert not tenants()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -268,6 +311,7 @@ def main():
     parser.add_argument("--workers", type=int, choices=(0, 2), default=0)
     args = parser.parse_args()
     build = args.build.resolve()
+    sessions_log2 = 10 if args.workers else 5
     plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_plugin.so")).parent
     with tempfile.TemporaryDirectory(prefix="mihomo-") as runtime:
         tag = Path(runtime).name
@@ -281,7 +325,7 @@ plugins {{ path {plugins} plugin default {{ disable }}
           plugin acl_plugin.so {{ enable }} plugin sfdp_services_plugin.so {{ enable }}
           plugin dpdk_plugin.so {{ enable }} plugin mihomo_plugin.so {{ enable }} }}
 dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {tag} }}
-sfdp {{ sessions-log2 5 tenants-log2 4 sessions-per-thread-cache-log2 1
+sfdp {{ sessions-log2 {sessions_log2} tenants-log2 4 sessions-per-thread-cache-log2 1
        eviction-sessions-margin 0 timer-interval 0.02 }}
 """
         if args.workers:
@@ -301,7 +345,7 @@ sfdp {{ sessions-log2 5 tenants-log2 4 sessions-per-thread-cache-log2 1
                 )
                 client.connect("mihomo-flow-test")
                 try:
-                    check_flows(client.api, args.workers)
+                    check_flows(client.api, args.workers, 1 << sessions_log2)
                 finally:
                     client.disconnect()
             finally:

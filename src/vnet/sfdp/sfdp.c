@@ -414,6 +414,7 @@ sfdp_set_services (sfdp_main_t *sfdp, u32 tenant_id, sfdp_bitmap_t bitmap,
 
   tenant = sfdp_tenant_at_index (sfdp, kv.value);
   tenant->bitmaps[direction] = bitmap;
+  SFDP_CALLBACKS_CALL (notify_tenant_services, kv.value);
   return 0;
 }
 

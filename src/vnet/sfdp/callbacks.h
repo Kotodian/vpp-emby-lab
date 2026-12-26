@@ -20,7 +20,9 @@
   /* Called after a tenant has been created and added to the tenant table. */                      \
   _ (notify_new_tenant, void, u32)                                                                 \
   /* Called before tenant state is removed. */                                                     \
-  _ (notify_deleted_tenant, void, u32)
+  _ (notify_deleted_tenant, void, u32)                                                             \
+  /* Called after changing a tenant's service bitmap in either direction. */                       \
+  _ (notify_tenant_services, void, u32)
 
 #define SFDP_CB_ELT_LIST_TYPE_DECLARE(fn_ptr_type)                            \
   typedef struct sfdp_cb_elt_list_##fn_ptr_type##_s                           \
@@ -132,6 +134,11 @@ __clib_export extern sfdp_callback_main_t sfdp_callback_main;
   SFDP_REGISTER_CALLBACK (sfdp_notify_new_tenant_cb_t, head_notify_new_tenant, name)
 #define SFDP_BLACKLIST_NEW_TENANT_CALLBACK(name)                                                   \
   SFDP_BLACKLIST_CALLBACK (sfdp_notify_new_tenant_cb_t, head_notify_new_tenant, name)
+
+#define SFDP_REGISTER_TENANT_SERVICES_CALLBACK(name)                                               \
+  SFDP_REGISTER_CALLBACK (sfdp_notify_tenant_services_cb_t, head_notify_tenant_services, name)
+#define SFDP_BLACKLIST_TENANT_SERVICES_CALLBACK(name)                                              \
+  SFDP_BLACKLIST_CALLBACK (sfdp_notify_tenant_services_cb_t, head_notify_tenant_services, name)
 
 #define SFDP_REGISTER_DELETED_TENANT_CALLBACK(name)                                                \
   SFDP_REGISTER_CALLBACK (sfdp_notify_deleted_tenant_cb_t, head_notify_deleted_tenant, name)

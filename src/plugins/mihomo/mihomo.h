@@ -41,8 +41,25 @@ typedef struct
   dpo_id_t next;
 } mihomo_rule_t;
 
+typedef enum
+{
+  MIHOMO_STATELESS,
+  MIHOMO_INVALID_CHAIN,
+  MIHOMO_STATEFUL,
+} mihomo_flow_mode_t;
+
 typedef struct
 {
+  u32 context_id;
+  u16 tenant_index;
+  u16 mode;
+} mihomo_fib_config_t;
+
+typedef struct
+{
+  mihomo_fib_config_t *config_by_fib;
+  /* Each SFDP session owner writes its own outbound slot. */
+  index_t *outbound_by_session;
   mihomo_group_t *groups;
   uword *group_by_name;
   mihomo_outbound_t *outbounds;
@@ -63,6 +80,6 @@ int mihomo_group_select (const u8 *name, const u8 *outbound);
 int mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name);
 void mihomo_group_dpo_init (void);
 void mihomo_rule_dpo_init (void);
-uword mihomo_flow_forward (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame);
+void mihomo_flow_configure_fib (u32 fib_index, u32 table_id);
 
 #endif

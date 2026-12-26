@@ -43,6 +43,8 @@ mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name)
   if (id && mm->rules[*id].next.dpoi_index == *gid)
     return 0;
 
+  mihomo_flow_configure_fib (fib_index, key.table_id);
+
   /* Publish a fully stacked replacement. The last FIB reference retires the old rule. */
   mihomo_rule_t *rule;
   dpo_id_t group_dpo = DPO_INVALID;

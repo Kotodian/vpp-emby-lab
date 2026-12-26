@@ -19,3 +19,18 @@ VLIB_CLI_COMMAND (show_mihomo_groups_command, static) = {
   .short_help = "show mihomo groups",
   .function = show_mihomo_groups,
 };
+
+static clib_error_t *
+show_mihomo_flows (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  mihomo_outbound_t *ob;
+  pool_foreach (ob, mihomo_main.outbounds)
+    vlib_cli_output (vm, "outbound %s refs %u", ob->name, ob->flow_refs);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_mihomo_flows_command, static) = {
+  .path = "show mihomo flows",
+  .short_help = "show mihomo flows",
+  .function = show_mihomo_flows,
+};

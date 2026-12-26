@@ -4,13 +4,33 @@
 #define included_mihomo_forward_h
 
 #include <mihomo/mihomo.h>
+#include <vnet/sfdp/common.h>
 
 typedef enum
 {
   MIHOMO_NEXT_DROP,
   MIHOMO_NEXT_SFDP,
-  MIHOMO_N_NEXT,
+  MIHOMO_N_NEXT
 } mihomo_next_t;
+
+/* The supported synchronous service chain preserves the SFDP opaque header.
+   The originating worker alone can use the DPO selection for a new session. */
+typedef struct
+{
+  sfdp_buffer_opaque_t sfdp;
+  index_t selected;
+  clib_thread_index_t ingress_thread;
+  dpo_type_t source_type;
+} __attribute__ ((may_alias)) mihomo_buffer_opaque_t;
+
+STATIC_ASSERT (sizeof (mihomo_buffer_opaque_t) <= VNET_BUFFER_OPAQUE_SIZE,
+	       "Mihomo metadata exceeds VNET buffer opaque space");
+
+static_always_inline mihomo_buffer_opaque_t *
+mihomo_buffer (vlib_buffer_t *b)
+{
+  return vnet_buffer_get_opaque (b);
+}
 
 typedef struct
 {

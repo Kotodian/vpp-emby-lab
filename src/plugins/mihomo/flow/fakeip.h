@@ -31,17 +31,12 @@ typedef struct
 {
   u64 handle;
   ip4_address_t fake, real;
-  union
-  {
-    struct
-    {
-      u16 original_port, translated_port;
-    };
-    u8 resolver_id;
-  };
+  u16 original_port, translated_port;
   u32 fib;
   u32 published;
-  u32 pending;
+  u16 pending;
+  u8 resolver_id;
+  bool retry;
 } mihomo_fakeip_binding_t;
 
 extern mihomo_fakeip_binding_t *mihomo_fakeip_bindings;

@@ -115,9 +115,12 @@ def check_fakeip(api, workers, capacity, ruleset=None):
             reply = receive(0, lambda p: DNS in p and p[DNS].id == ident)
             return reply[DNS].an.rdata
 
-        def answer(name, address):
+        def answer(name, address, previous_id=None):
             query = receive(
-                1, lambda p: DNS in p and p[DNS].qd.qname == name.encode() + b"."
+                1,
+                lambda p: DNS in p
+                and p[DNS].qd.qname == name.encode() + b"."
+                and p[DNS].id != previous_id,
             )
             send(
                 IP(src=upstream, dst=query.src)
@@ -250,6 +253,10 @@ def check_fakeip(api, workers, capacity, ruleset=None):
         answer("late.example", server)
         time.sleep(0.05)
         assert not any(IP in p and p[IP].id == 112 and p[IP].dst == server for p in packets(1))
+        # The stale completion was discarded. Retry under the current policy.
+        bind([domain(1), action(7, "allow")])
+        send(IP(src=client, dst=delayed, id=114) / UDP(sport=5102, dport=443))
+        receive(1, lambda p: p.dst == server and p.id == 114)
         bind([])
         check(api.mihomo_domain_table_replace(domain_table_id=9, count=0, entries=[]))
         check(api.mihomo_fib_rule_add_del(is_add=False, table_id=101, prefix="203.0.113.0/24"))
@@ -306,6 +313,22 @@ def check_fakeip(api, workers, capacity, ruleset=None):
         receive(1, lambda p: p.dst == server and p.id == 51)
         send(IP(src=client, dst=leased, id=52) / UDP(sport=4501, dport=443))
 
+        # A failed first lookup keeps one lease until SFDP drain. After
+        # expiry only the original tuple can resolve the pinned name again.
+        retry = allocate("retry.example", 8)
+
+        def retry_packet(ident, sport=4502):
+            return IP(src=client, dst=retry, id=ident) / UDP(sport=sport, dport=443)
+
+        send(retry_packet(53))
+        first = receive(1, lambda p: DNS in p and p[DNS].qd.qname == b"retry.example.")
+        time.sleep(1.7)  # 1 s lease and 1.5 s lookup deadline
+        send([retry_packet(54, 4503), retry_packet(55), retry_packet(56)])
+        answer("retry.example", server, first[DNS].id)
+        receive(1, lambda p: p.dst == server and p.id == 55)
+        send(retry_packet(57))
+        receive(1, lambda p: p.dst == server and p.id == 57)
+
         # Drain with a live DNS waiter and allow its late reply after
         # reconfiguration. The old buffer must never be forwarded.
         pool["ttl"] = 30
@@ -325,7 +348,7 @@ def check_fakeip(api, workers, capacity, ruleset=None):
         answer("cancel.example", server)
         receive(1, lambda p: p.dst == server and p.id == 62)
         assert not any(
-            p[IP].id in (52, 60, 61)
+            p[IP].id in (52, 53, 54, 56, 60, 61)
             for p in packets(1)
             if IP in p and p[IP].dst != upstream
         )

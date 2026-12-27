@@ -27,6 +27,7 @@ typedef struct
   void *database;
   void **scratch;
   u32 refs;
+  u64 bytes;
 } domain_program_t;
 
 /* IDs are local to an immutable domain table. A policy maps each ID to
@@ -34,12 +35,25 @@ typedef struct
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
-  domain_key_t *keys;
+  index_t *groups;
+  bool managed;
   domain_fib_index_t *index;
   u32 id;
+  u64 charge;
   domain_program_t *program;
   u32 *pattern_ids;
 } domain_table_t;
+
+typedef struct
+{
+  u32 domain_index;
+  index_t group;
+  ip4_address_t address;
+  u8 len, kind;
+  u16 reserved;
+} domain_slot_t;
+
+STATIC_ASSERT_SIZEOF (domain_slot_t, 16);
 
 typedef struct
 {
@@ -49,9 +63,10 @@ typedef struct
   u32 table_index, first_ip, fallback, first_domain;
   u32 fib;
   u32 id, generation;
-  domain_entry_t *entries;
+  domain_slot_t *entries;
   CLIB_CACHE_LINE_ALIGN_MARK (cache1);
   uword *ip_ranks;
+  u64 charge;
 } domain_policy_t;
 
 STATIC_ASSERT_SIZEOF (domain_table_t, CLIB_CACHE_LINE_BYTES);
@@ -83,7 +98,7 @@ domain_rule (domain_policy_t *p, u32 rank)
 {
   if (rank >= vec_len (p->entries))
     return INDEX_INVALID;
-  domain_entry_t *entry = p->entries + rank;
+  domain_slot_t *entry = p->entries + rank;
   const dpo_id_t *dpo = entry->kind <= DOMAIN_REGEX ?
 			  domain_fib_forwarding_lookup (p->table_index, entry->domain_index) :
 			  p->rules + rank;
@@ -100,4 +115,38 @@ mihomo_should_sniff (domain_policy_t *p, ip4_header_t *ip, bool mapped)
   if (!mihomo_main.sniff_enabled (clib_net_to_host_u16 (tcp->dst_port), mapped))
     return false;
   return mapped || p->first_domain < domain_ip_rank (p, ip->dst_address, false);
+}
+
+void domain_encode_key (domain_table_t *t, u32 i, domain_key_t *key);
+void domain_encode_entry (domain_slot_t *slot, domain_entry_t *entry);
+int domain_target_group (const u8 *name, index_t *group);
+int domain_add_key (domain_table_t *t, domain_key_t *key, index_t group);
+int domain_decode_entry (domain_slot_t *slot, domain_entry_t *entry);
+int domain_compile (domain_table_t *t);
+void domain_free_table (domain_table_t *t);
+void domain_free_policy (domain_policy_t *p);
+int domain_prepare_policy (domain_policy_t *p, domain_table_t *t);
+void domain_publish (domain_table_t *t, domain_policy_t *p);
+bool mihomo_ruleset_active (u32 id);
+
+#define RULESET_PAGE 32
+int ruleset_begin (vl_api_mihomo_ruleset_begin_t *mp, u64 *handle);
+int ruleset_append (vl_api_mihomo_ruleset_append_t *mp);
+int ruleset_finish (u32 client, u64 handle, bool commit);
+int ruleset_get (vl_api_mihomo_ruleset_get_t *mp, vl_api_mihomo_ruleset_get_reply_t *reply);
+
+/* Shared pool occupancy estimates. Exact variable string and Hyperscan
+   byte counts are added once per allocation. */
+/* Heap-backed bihash allocates its first chunk even for a single key. */
+#define RULESET_INDEX_BYTES  (128ULL << 10)
+#define RULESET_DOMAIN_BYTES 400ULL
+#define RULESET_POLICY_BYTES 32ULL
+#define RULESET_ACTION_BYTES 128ULL
+#define RULESET_FIB_BYTES    768ULL
+int ruleset_check_budget (u64 replaced, u64 next, u64 temporary);
+void ruleset_account_change (u64 replaced, u64 next);
+static inline u64
+domain_private_program_bytes (domain_table_t *t)
+{
+  return t && t->program && t->program->refs == 1 ? t->program->bytes : 0;
 }

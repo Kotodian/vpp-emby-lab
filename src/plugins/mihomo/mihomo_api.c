@@ -189,8 +189,19 @@ vl_api_mihomo_fib_rule_add_del_t_handler (vl_api_mihomo_fib_rule_add_del_t *mp)
   ip4_address_decode (mp->prefix.address, &key.address);
   u8 *name = decode_group (mp, sizeof (*mp), &mp->group);
   int rv = VNET_API_ERROR_INVALID_VALUE;
-  if (!mp->is_add || name)
-    rv = mihomo_fib_rule_add_del (mp->is_add, key, name);
+  if (mihomo_ruleset_active (key.table_id))
+    rv = VNET_API_ERROR_RSRC_IN_USE;
+  else if ((!mp->is_add || name) && key.len <= 32)
+    {
+      key.address.as_u32 &= ip4_main.fib_masks[key.len];
+      u64 before = hash_get_mem (mihomo_main.rule_by_key, &key) ? RULESET_FIB_BYTES : 0;
+      u64 after = mp->is_add ? RULESET_FIB_BYTES : 0;
+      rv = ruleset_check_budget (before, after, 0);
+      if (!rv)
+	rv = mihomo_fib_rule_add_del (mp->is_add, key, name);
+      if (!rv)
+	ruleset_account_change (before, after);
+    }
   vec_free (name);
   REPLY_MACRO_END (VL_API_MIHOMO_FIB_RULE_ADD_DEL_REPLY);
 }
@@ -208,14 +219,17 @@ vl_api_mihomo_rule_dump_t_handler (vl_api_mihomo_rule_dump_t *mp)
   /* Only report configured rules, even if another DPO still holds a retired rule. */
   hash_foreach_pair (pair, mm->rule_by_key, ({
 		       mihomo_rule_t *rule = mihomo_rule_get (pair->value[0]);
-		       mihomo_group_t *group = mihomo_group_get (rule->next.dpoi_index);
-		       REPLY_MACRO_DETAILS5_END (
-			 VL_API_MIHOMO_RULE_DETAILS, vec_len (group->name), rp, context, ({
-			   rmp->table_id = rule->key.table_id;
-			   rmp->prefix.len = rule->key.len;
-			   ip4_address_encode (&rule->key.address, rmp->prefix.address);
-			   vl_api_vec_to_api_string (group->name, &rmp->group);
-			 }));
+		       if (!mihomo_ruleset_active (rule->key.table_id))
+			 {
+			   mihomo_group_t *group = mihomo_group_get (rule->next.dpoi_index);
+			   REPLY_MACRO_DETAILS5_END (
+			     VL_API_MIHOMO_RULE_DETAILS, vec_len (group->name), rp, context, ({
+			       rmp->table_id = rule->key.table_id;
+			       rmp->prefix.len = rule->key.len;
+			       ip4_address_encode (&rule->key.address, rmp->prefix.address);
+			       vl_api_vec_to_api_string (group->name, &rmp->group);
+			     }));
+			 }
 		     }));
 }
 
@@ -241,13 +255,14 @@ vl_api_mihomo_domain_table_dump_t_handler (vl_api_mihomo_domain_table_dump_t *mp
     return;
   vec_foreach (item, domain_tables)
     {
-      if (!item->keys)
+      if (!item->groups || item->managed)
 	continue;
-      u32 bytes = vec_bytes (item->keys);
+      u32 bytes = vec_len (item->groups) * sizeof (domain_key_t);
       REPLY_MACRO_DETAILS5_END (VL_API_MIHOMO_DOMAIN_TABLE_DETAILS, bytes, rp, context, ({
 				  rmp->domain_table_id = item->id;
-				  rmp->count = vec_len (item->keys);
-				  clib_memcpy_fast (rmp->entries, item->keys, bytes);
+				  rmp->count = vec_len (item->groups);
+				  for (u32 i = 0; i < rmp->count; i++)
+				    domain_encode_key (item, i, rmp->entries + i);
 				}));
     }
 }
@@ -274,14 +289,60 @@ vl_api_mihomo_domain_policy_dump_t_handler (vl_api_mihomo_domain_policy_dump_t *
     return;
   pool_foreach (item, domain_policies)
     {
-      u32 bytes = vec_bytes (item->entries);
+      if (domain_tables[item->table_index].managed)
+	continue;
+      u32 bytes = vec_len (item->entries) * sizeof (domain_entry_t);
       REPLY_MACRO_DETAILS5_END (VL_API_MIHOMO_DOMAIN_POLICY_DETAILS, bytes, rp, context, ({
 				  rmp->table_id = item->id;
 				  rmp->domain_table_id = domain_tables[item->table_index].id;
 				  rmp->count = vec_len (item->entries);
-				  clib_memcpy_fast (rmp->entries, item->entries, bytes);
+				  for (u32 i = 0; i < rmp->count; i++)
+				    domain_encode_entry (item->entries + i, rmp->entries + i);
 				}));
     }
+}
+
+static void
+vl_api_mihomo_ruleset_get_t_handler (vl_api_mihomo_ruleset_get_t *mp)
+{
+  vl_api_mihomo_ruleset_get_reply_t *rmp;
+  u32 bytes = clib_min (mp->limit, RULESET_PAGE) * sizeof (*rmp->entries);
+  int rv = 0;
+  REPLY_MACRO3_ZERO_END (VL_API_MIHOMO_RULESET_GET_REPLY, bytes,
+			 ({ rmp->retval = ruleset_get (mp, rmp); }));
+}
+
+static void
+vl_api_mihomo_ruleset_begin_t_handler (vl_api_mihomo_ruleset_begin_t *mp)
+{
+  vl_api_mihomo_ruleset_begin_reply_t *rmp;
+  u64 handle = 0;
+  int rv = ruleset_begin (mp, &handle);
+  REPLY_MACRO2_END (VL_API_MIHOMO_RULESET_BEGIN_REPLY, ({ rmp->handle = handle; }));
+}
+
+static void
+vl_api_mihomo_ruleset_append_t_handler (vl_api_mihomo_ruleset_append_t *mp)
+{
+  vl_api_mihomo_ruleset_append_reply_t *rmp;
+  int rv = ruleset_append (mp);
+  REPLY_MACRO_END (VL_API_MIHOMO_RULESET_APPEND_REPLY);
+}
+
+static void
+vl_api_mihomo_ruleset_commit_t_handler (vl_api_mihomo_ruleset_commit_t *mp)
+{
+  vl_api_mihomo_ruleset_commit_reply_t *rmp;
+  int rv = ruleset_finish (mp->client_index, mp->handle, true);
+  REPLY_MACRO_END (VL_API_MIHOMO_RULESET_COMMIT_REPLY);
+}
+
+static void
+vl_api_mihomo_ruleset_abort_t_handler (vl_api_mihomo_ruleset_abort_t *mp)
+{
+  vl_api_mihomo_ruleset_abort_reply_t *rmp;
+  int rv = ruleset_finish (mp->client_index, mp->handle, false);
+  REPLY_MACRO_END (VL_API_MIHOMO_RULESET_ABORT_REPLY);
 }
 
 #include <mihomo/mihomo.api.c>
@@ -293,6 +354,11 @@ mihomo_api_init (vlib_main_t *vm)
   /* Compile on the API main thread. Only publication needs the barrier. */
   vl_api_set_msg_thread_safe (vlibapi_get_main (),
 			      mihomo_main.msg_id_base + VL_API_MIHOMO_DOMAIN_TABLE_REPLACE, 1);
+  u16 messages[] = { VL_API_MIHOMO_RULESET_GET, VL_API_MIHOMO_RULESET_BEGIN,
+		     VL_API_MIHOMO_RULESET_APPEND, VL_API_MIHOMO_RULESET_COMMIT,
+		     VL_API_MIHOMO_RULESET_ABORT };
+  for (u32 i = 0; i < ARRAY_LEN (messages); i++)
+    vl_api_set_msg_thread_safe (vlibapi_get_main (), mihomo_main.msg_id_base + messages[i], 1);
   return 0;
 }
 

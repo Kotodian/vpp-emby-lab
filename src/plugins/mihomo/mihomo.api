@@ -145,3 +145,71 @@ define mihomo_session_outbound_details
   u32 outbound_id;
   string name[128];
 };
+
+/** Independent domain lookup table. Ordered entries own their rule targets. */
+typedef mihomo_domain_key
+{
+  u8 kind;
+  string pattern[256];
+  string group[128];
+};
+
+autoreply define mihomo_domain_table_replace
+{
+  u32 client_index;
+  u32 context;
+  u32 domain_table_id;
+  u32 count;
+  vl_api_mihomo_domain_key_t entries[count];
+};
+
+define mihomo_domain_table_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_domain_table_details
+{
+  u32 context;
+  u32 domain_table_id;
+  u32 count;
+  vl_api_mihomo_domain_key_t entries[count];
+};
+
+/** Ordered policy for flows with a domain. Kinds 1..4 are exact, suffix,
+    keyword and regex. 5/6 are IPv4 CIDR with/without resolution, 7 MATCH.
+    Domain references use zero-based domain_index and an empty group. */
+typedef mihomo_domain_entry
+{
+  u8 kind;
+  u32 domain_index;
+  vl_api_ip4_prefix_t prefix;
+  string group[128];
+};
+
+/** Replace a table's ordered policy. A zero count removes it. */
+autoreply define mihomo_domain_policy_replace
+{
+  u32 client_index;
+  u32 context;
+  u32 table_id;
+  u32 domain_table_id;
+  u32 count;
+  vl_api_mihomo_domain_entry_t entries[count];
+};
+
+define mihomo_domain_policy_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_domain_policy_details
+{
+  u32 context;
+  u32 table_id;
+  u32 domain_table_id;
+  u32 count;
+  vl_api_mihomo_domain_entry_t entries[count];
+};

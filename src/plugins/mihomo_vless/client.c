@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <vnet/plugin/plugin.h>
+#include <vppinfra/mhash.h>
 #include <vnet/session/session.h>
 #include <vpp/app/version.h>
 #include <mihomo_vless/vless.h>
@@ -11,6 +12,7 @@
 #include <mihomo_vless/mihomo_vless.api_types.h>
 
 static u16 msg_id_base;
+static mhash_t config_by_name;
 #define REPLY_MSG_ID_BASE msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
@@ -185,13 +187,8 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
   if (!valid_field (mp->name, sizeof (mp->name), ""))
     return VNET_API_ERROR_INVALID_VALUE;
   const char *name = (const char *) mp->name;
-  vless_config_t *cfg, *old = 0;
-  pool_foreach (cfg, configs)
-    if (!strcmp (name, (const char *) cfg->name))
-      {
-	old = cfg;
-	break;
-      }
+  uword *index = mhash_get (&config_by_name, mp->name);
+  vless_config_t *old = index ? pool_elt_at_index (configs, *index) : 0;
   if (!mp->is_add)
     {
       if (!old)
@@ -200,6 +197,7 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
       if (!rv)
 	{
 	  clib_memset (old, 0, sizeof (*old));
+	  mhash_unset (&config_by_name, mp->name, 0);
 	  pool_put (configs, old);
 	}
       return rv;
@@ -232,7 +230,7 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
       for (u32 i = 0; i < ARRAY_LEN (counters); i++)
 	vlib_validate_simple_counter (&counters[i], 0);
     }
-  cfg = old;
+  vless_config_t *cfg = old;
   if (!cfg)
     pool_get (configs, cfg);
   int rv = set_stream (name, &vft, cfg - configs);
@@ -240,6 +238,8 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
     clib_memcpy_fast (cfg, &next, sizeof (next));
   else if (!old)
     pool_put (configs, cfg);
+  if (!rv && !old)
+    mhash_set (&config_by_name, mp->name, cfg - configs, 0);
   return rv;
 }
 
@@ -283,6 +283,7 @@ vless_init (vlib_main_t *vm)
   target_domain =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_target_domain");
   set_stream = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
+  mhash_init_c_string (&config_by_name, sizeof (uword));
   msg_id_base = setup_message_id_table ();
   /* The generated handler registration enables tracing unconditionally. */
   my_api_main->msg_data[msg_id_base + VL_API_MIHOMO_VLESS_ADD_DEL].trace_enable = 0;

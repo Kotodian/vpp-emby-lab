@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
+#include <vppinfra/mhash.h>
 #include <vpp/app/version.h>
 #include <mihomo_snell/snell.h>
 #include <vlibapi/api.h>
@@ -9,6 +10,7 @@
 #include <mihomo_snell/mihomo_snell.api_types.h>
 
 static u16 msg_id_base;
+static mhash_t config_by_name;
 #define REPLY_MSG_ID_BASE msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
@@ -111,13 +113,8 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
   for (u32 i = n + 1; i < sizeof (mp->name); i++)
     if (mp->name[i])
       return VNET_API_ERROR_INVALID_VALUE;
-  snell_config_t *cfg, *old = 0;
-  pool_foreach (cfg, snell_configs)
-    if (!strcmp (name, (const char *) cfg->name))
-      {
-	old = cfg;
-	break;
-      }
+  uword *index = mhash_get (&config_by_name, mp->name);
+  snell_config_t *old = index ? pool_elt_at_index (snell_configs, *index) : 0;
   if (!mp->is_add)
     {
       if (!old)
@@ -126,6 +123,7 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
       if (!rv)
 	{
 	  explicit_bzero (old, sizeof (*old));
+	  mhash_unset (&config_by_name, mp->name, 0);
 	  pool_put (snell_configs, old);
 	}
       return rv;
@@ -152,7 +150,7 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
     return rv;
   if (snell_profile_init (&next->profile, next->psk, next->psk_len, next->mode))
     return VNET_API_ERROR_INIT_FAILED;
-  cfg = old;
+  snell_config_t *cfg = old;
   if (!cfg)
     pool_get_aligned (snell_configs, cfg, CLIB_CACHE_LINE_BYTES);
   rv = set_stream (name, &vft, cfg - snell_configs);
@@ -160,6 +158,8 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
     *cfg = *next;
   else if (!old)
     pool_put (snell_configs, cfg);
+  if (!rv && !old)
+    mhash_set (&config_by_name, mp->name, cfg - snell_configs, 0);
   return rv;
 }
 
@@ -203,6 +203,7 @@ snell_init (vlib_main_t *vm)
   set_stream = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
   snell_wake_pair = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_wake_pair");
   snell_ip4_lookup = vlib_get_node_by_name (vm, (u8 *) "ip4-lookup")->index;
+  mhash_init_c_string (&config_by_name, sizeof (uword));
   msg_id_base = setup_message_id_table ();
   my_api_main->msg_data[msg_id_base + VL_API_MIHOMO_SNELL_ADD_DEL].trace_enable = 0;
   return 0;

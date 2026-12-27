@@ -99,8 +99,12 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
   u32 size = hello ? sizeof (udp_hello_t) + cfg->userkey_len : sizeof (udp_request_t) + n;
   u32 salt = hello ? p->salt_len : 0;
   u32 seq = record_seq (f->tx_nonce);
-  u32 prefix = snell_prefix (p, seq);
-  u32 pad = snell_padding (p, seq, size, prefix);
+  u32 prefix = 0, pad = 0;
+  if (p->interval)
+    {
+      prefix = snell_prefix (p, seq);
+      pad = snell_padding (p, seq, size, prefix);
+    }
   u32 total = salt + prefix + sizeof (record_header_t) + TAG + pad + size + TAG;
   svm_fifo_t *tx = s->tx_fifo;
   if (svm_fifo_max_enqueue_prod (tx) < total)
@@ -132,12 +136,14 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
   u8 *head = out + salt + prefix;
   u8 *padding = head + sizeof (record_header_t) + TAG;
   u8 *data = padding + pad;
-  snell_fill (p, seq, out + salt, prefix);
+  if (prefix)
+    snell_fill (p, seq, out + salt, prefix);
   record_header_t *header = (record_header_t *) head;
   *header = (record_header_t){ .version = RECORD_VERSION,
 			       .padding = clib_host_to_net_u16 (pad),
 			       .payload = clib_host_to_net_u16 (size) };
-  snell_fill (p, seq, padding, pad);
+  if (pad)
+    snell_fill (p, seq, padding, pad);
   if (hello)
     {
       udp_hello_t *request = (udp_hello_t *) data;
@@ -167,7 +173,8 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
       explicit_bzero (data, size);
       return -1;
     }
-  snell_mix (p, seq, padding, pad, size + TAG);
+  if (pad)
+    snell_mix (p, seq, padding, pad, size + TAG);
   if (out == seg.data)
     svm_fifo_enqueue_nocopy (tx, total);
   else
@@ -283,7 +290,7 @@ read_record (session_t *s, snell_flow_t *f, const snell_profile_t *p, vlib_frame
   u32 seq = record_seq (f->rx_nonce);
   if (!f->payload)
     {
-      u32 prefix = snell_prefix (p, seq);
+      u32 prefix = p->prefix_max ? snell_prefix (p, seq) : 0;
       record_header_t header;
       int rv = receive (s, f, prefix + sizeof (header) + TAG, &region);
       if (rv <= 0)
@@ -299,7 +306,8 @@ read_record (session_t *s, snell_flow_t *f, const snell_profile_t *p, vlib_frame
   int rv = receive (s, f, f->padding + f->payload + TAG, &region);
   if (rv <= 0)
     return rv;
-  snell_mix (p, seq, region.data, f->padding, f->payload + TAG);
+  if (f->padding)
+    snell_mix (p, seq, region.data, f->padding, f->payload + TAG);
   if (f->state == REPLY)
     {
       u8 reply;

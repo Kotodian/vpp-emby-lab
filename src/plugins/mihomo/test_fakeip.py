@@ -11,7 +11,7 @@ from scapy.all import DNS, DNSQR, DNSRR, IP, TCP, UDP, Ether, rdpcap, wrpcap
 from test_flow import main
 
 
-def check_fakeip(api, workers, capacity):
+def check_fakeip(api, workers, capacity, ruleset=None):
     def cli(command):
         result = api.cli_inband(cmd=command)
         assert result.retval == 0, (command, result)
@@ -171,6 +171,11 @@ def check_fakeip(api, workers, capacity):
             checksums(back, proto)
 
         verify_trace()
+        if ruleset:
+            for prefix in ("0.0.0.0/0", server + "/32"):
+                check(api.mihomo_fib_rule_add_del(is_add=False, table_id=101, prefix=prefix))
+            ruleset(allocate, send, answer, receive, packets)
+            return
         cli("trace add pg-input 50")
         # The no-resolve /32 projected into the FIB must be skipped before
         # DNS. The later /24 still wins after the resolver completes.

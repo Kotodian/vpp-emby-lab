@@ -349,7 +349,7 @@ def check_flows(api, workers, capacity):
     assert not tenants()
 
 
-def main(check=check_flows, extra_plugins="", description=__doc__):
+def main(check=check_flows, extra_plugins="", description=__doc__, with_runtime=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("build", type=Path)
     parser.add_argument("--workers", type=int, choices=(0, 2), default=0)
@@ -390,7 +390,8 @@ sfdp {{ sessions-log2 {sessions_log2} tenants-log2 4 sessions-per-thread-cache-l
                 )
                 client.connect("mihomo-flow-test")
                 try:
-                    check(client.api, args.workers, 1 << sessions_log2)
+                    extra = (client, process.pid, runtime) if with_runtime else ()
+                    check(client.api, args.workers, 1 << sessions_log2, *extra)
                 finally:
                     client.disconnect()
             finally:

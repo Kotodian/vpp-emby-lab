@@ -14,7 +14,7 @@ static u16 msg_id_base;
 
 snell_config_t *snell_configs;
 snell_flow_t *snell_flows;
-u8 **snell_scratch;
+snell_worker_t *snell_workers;
 u32 snell_ip4_lookup;
 static mihomo_session_stream_fn *set_stream;
 
@@ -54,12 +54,12 @@ release (u32 id)
     return;
   snell_cancel (f);
   vec_free (f->buffer);
-  vnet_crypto_ctx_t *tx = f->tx.ctx, *rx = f->rx.ctx;
+  vnet_crypto_ctx_t *tx = f->tx_ctx, *rx = f->rx_ctx;
   if (tx->cipher_key_sz)
     vnet_crypto_ctx_set_cipher_key (tx, 0, 0);
   if (rx->cipher_key_sz)
     vnet_crypto_ctx_set_cipher_key (rx, 0, 0);
-  *f = (snell_flow_t){ .tx.ctx = tx, .rx.ctx = rx };
+  *f = (snell_flow_t){ .tx_ctx = tx, .rx_ctx = rx };
   snell_count (SNELL_CLOSED);
 }
 
@@ -89,10 +89,10 @@ initialize (void)
   /* Reserve crypto contexts under the configuration barrier, outside IO. */
   for (u32 i = 1; i < vec_len (snell_flows); i++)
     {
-      snell_flows[i].tx.ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
-      snell_flows[i].rx.ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
+      snell_flows[i].tx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
+      snell_flows[i].rx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
     }
-  vec_validate (snell_scratch, workers - 1);
+  vec_validate_aligned (snell_workers, workers - 1, CLIB_CACHE_LINE_BYTES);
   for (u32 i = 0; i < ARRAY_LEN (snell_counters); i++)
     vlib_validate_simple_counter (&snell_counters[i], 0);
   return 0;
@@ -151,7 +151,7 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
     return VNET_API_ERROR_INIT_FAILED;
   cfg = old;
   if (!cfg)
-    pool_get (snell_configs, cfg);
+    pool_get_aligned (snell_configs, cfg, CLIB_CACHE_LINE_BYTES);
   rv = set_stream (name, &vft, cfg - snell_configs);
   if (!rv)
     *cfg = *next;

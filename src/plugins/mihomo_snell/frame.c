@@ -2,6 +2,7 @@
 #include <mihomo_snell/snell.h>
 #include <vnet/ip/ip4_inlines.h>
 #include <vnet/udp/udp_inlines.h>
+#include <endian.h>
 
 enum
 {
@@ -44,26 +45,48 @@ STATIC_ASSERT_SIZEOF (udp_hello_t, 3);
 STATIC_ASSERT_SIZEOF (udp_endpoint_t, 7);
 STATIC_ASSERT_SIZEOF (udp_request_t, 9);
 
-static bool
-crypt_record (snell_direction_t *dir, bool encrypt, u8 *aad, u16 aad_len, u8 *data, u16 len)
+/* Each packet consumes exactly two consecutive little-endian nonces.
+   Both the even header and odd body nonce identify the same profile step. */
+static inline u32
+record_seq (const u8 nonce[12])
 {
-  vnet_crypto_op_t op;
-  vnet_crypto_op_init (dir->ctx, &op);
-  op.type = encrypt ? VNET_CRYPTO_OP_TYPE_ENCRYPT : VNET_CRYPTO_OP_TYPE_DECRYPT;
-  op.iv = dir->nonce;
-  op.aad = aad;
-  op.aad_len = aad_len;
-  op.src = op.dst = data;
-  op.len = len;
-  op.auth = data + len;
-  op.auth_len = TAG;
-  if (vnet_crypto_process_ops (vlib_get_main (), &op, 0, 1) != 1 ||
-      op.status != VNET_CRYPTO_OP_STATUS_COMPLETED)
-    return false;
-  for (u32 i = 0; i < sizeof (dir->nonce); i++)
-    if (++dir->nonce[i])
+  u64 low;
+  clib_memcpy_fast (&low, nonce, sizeof (low));
+  return le64toh (low) >> 1;
+}
+
+static inline bool
+advance_nonce (u8 nonce[12])
+{
+  for (u32 i = 0; i < 12; i++)
+    if (++nonce[i])
       return true;
   return false;
+}
+
+static inline void
+init_op (vnet_crypto_op_t *op, vnet_crypto_ctx_t *ctx, vnet_crypto_op_type_t type, u8 *nonce,
+	 u8 *aad, u16 aad_len, u8 *dst, u16 len)
+{
+  vnet_crypto_op_init (ctx, op);
+  op->type = type;
+  op->iv = nonce;
+  op->aad = aad;
+  op->aad_len = aad_len;
+  op->src = aad + aad_len;
+  op->dst = dst;
+  op->len = len;
+  op->auth = op->src + len;
+  op->auth_len = TAG;
+}
+
+static bool
+decrypt (snell_flow_t *f, u8 *aad, u16 aad_len, u8 *dst, u16 len)
+{
+  vnet_crypto_op_t op;
+  init_op (&op, f->rx_ctx, VNET_CRYPTO_OP_TYPE_DECRYPT, f->rx_nonce, aad, aad_len, dst, len);
+  return vnet_crypto_process_ops (vlib_get_main (), &op, 0, 1) == 1 &&
+	 op.status == VNET_CRYPTO_OP_STATUS_COMPLETED && advance_nonce (f->rx_nonce);
 }
 
 /* Reserve space for the complete record before consuming either nonce.
@@ -75,7 +98,7 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
   bool hello = f->state == HELLO;
   u32 size = hello ? sizeof (udp_hello_t) + cfg->userkey_len : sizeof (udp_request_t) + n;
   u32 salt = hello ? p->salt_len : 0;
-  u32 seq = f->tx.seq;
+  u32 seq = record_seq (f->tx_nonce);
   u32 prefix = snell_prefix (p, seq);
   u32 pad = snell_padding (p, seq, size, prefix);
   u32 total = salt + prefix + sizeof (record_header_t) + TAG + pad + size + TAG;
@@ -89,9 +112,17 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
 	  return 0;
 	}
     }
-  u8 **scratch = &snell_scratch[s->thread_index];
-  vec_validate (*scratch, total - 1);
-  u8 *out = *scratch;
+  svm_fifo_seg_t seg;
+  if (svm_fifo_provision_chunks (tx, &seg, 1, total) != 1)
+    return -1;
+  u8 *out = seg.data;
+  if (PREDICT_FALSE (seg.len < total))
+    {
+      /* GCM and profile interleaving require contiguous storage. */
+      snell_worker_t *worker = &snell_workers[s->thread_index];
+      vec_validate_aligned (worker->scratch, total - 1, CLIB_CACHE_LINE_BYTES);
+      out = worker->scratch;
+    }
   if (hello)
     {
       clib_memcpy_fast (out, p->salt_block, salt);
@@ -121,17 +152,30 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
 			 .target = { .type = ADDRESS_IP4, .ip = f->target, .port = f->dport } };
       clib_memcpy_fast (request + 1, src, n);
     }
-  if (!crypt_record (&f->tx, true, out + salt, prefix, head, sizeof (record_header_t)) ||
-      !crypt_record (&f->tx, true, padding, pad, data, size))
+  vnet_crypto_op_t ops[2];
+  u8 header_nonce[12];
+  clib_memcpy_fast (header_nonce, f->tx_nonce, sizeof (header_nonce));
+  if (!advance_nonce (f->tx_nonce))
+    return -1;
+  init_op (&ops[0], f->tx_ctx, VNET_CRYPTO_OP_TYPE_ENCRYPT, header_nonce, out + salt, prefix, head,
+	   sizeof (*header));
+  init_op (&ops[1], f->tx_ctx, VNET_CRYPTO_OP_TYPE_ENCRYPT, f->tx_nonce, padding, pad, data, size);
+  if (vnet_crypto_process_ops (vlib_get_main (), ops, 0, 2) != 2 ||
+      ops[0].status != VNET_CRYPTO_OP_STATUS_COMPLETED ||
+      ops[1].status != VNET_CRYPTO_OP_STATUS_COMPLETED || !advance_nonce (f->tx_nonce))
     {
       explicit_bzero (data, size);
       return -1;
     }
   snell_mix (p, seq, padding, pad, size + TAG);
-  f->tx.seq++;
-  svm_fifo_seg_t seg = { .data = out, .len = total };
-  if (svm_fifo_enqueue_segments (tx, &seg, 1, 0) != total)
-    return -1;
+  if (out == seg.data)
+    svm_fifo_enqueue_nocopy (tx, total);
+  else
+    {
+      svm_fifo_seg_t record = { .data = out, .len = total };
+      if (svm_fifo_enqueue_segments (tx, &record, 1, 0) != total)
+	return -1;
+    }
   if (svm_fifo_set_event (tx) && session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX))
     {
       svm_fifo_unset_event (tx);
@@ -140,45 +184,79 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
   return 1;
 }
 
+/* A mapped region remains owned by the consumer until consume_region.
+   Split records drain incrementally, including bodies larger than the FIFO.
+   A zero segment length means that the bytes have already been dequeued. */
 static int
-receive (session_t *s, snell_flow_t *f, u32 need)
+receive (session_t *s, snell_flow_t *f, u32 need, svm_fifo_seg_t *region)
 {
   svm_fifo_t *rx = s->rx_fifo;
-  u32 n = clib_min (need - f->received, svm_fifo_max_dequeue_cons (rx));
-  if (!n)
+  u32 available = svm_fifo_max_dequeue_cons (rx);
+  if (!available)
     return 0;
-  vec_validate (f->buffer, need - 1);
+  if (!f->partial && available >= need)
+    {
+      u32 segments = 1;
+      if (svm_fifo_segments (rx, 0, region, &segments, need) == need)
+	return 1;
+    }
+  u32 n = clib_min (need - f->received, available);
+  vec_validate_aligned (f->buffer, need - 1, CLIB_CACHE_LINE_BYTES);
   if (svm_fifo_dequeue (rx, n, f->buffer + f->received) != n)
     return -1;
-  if (svm_fifo_needs_deq_ntf (rx, n))
-    {
-      svm_fifo_clear_deq_ntf (rx);
-      if (session_program_transport_io_evt (s->handle, SESSION_IO_EVT_RX))
-	return -1;
-    }
   f->received += n;
-  if (f->received < need)
+  f->partial = f->received < need;
+  if (f->partial)
     return 0;
   f->received = 0;
+  *region = (svm_fifo_seg_t){ .data = f->buffer };
   return 1;
 }
 
-static void
-inject (snell_flow_t *f, u8 *data, u32 len)
+static inline bool
+consume_region (session_t *s, const svm_fifo_seg_t *region)
+{
+  return !region->len || svm_fifo_dequeue_drop (s->rx_fifo, region->len) == region->len;
+}
+
+/* Place the seven-byte Snell endpoint in headroom so the UDP payload
+   starts at the aligned buffer data address. Large replies use a chain. */
+static int
+receive_packet (snell_flow_t *f, u8 *body, vlib_frame_t **batch)
 {
   vlib_main_t *vm = vlib_get_main ();
   u32 bi;
-  const udp_endpoint_t *peer = (const udp_endpoint_t *) data;
-  if (len < sizeof (*peer) || peer->type != ADDRESS_IP4 || peer->ip.as_u32 != f->target.as_u32 ||
-      peer->port != f->dport || len - sizeof (*peer) > 65507 || !vlib_buffer_alloc (vm, &bi, 1))
-    goto drop;
-  vlib_buffer_t *b = vlib_get_buffer (vm, bi), *last = b;
-  vlib_buffer_chain_init (b);
-  u32 n = len - sizeof (*peer);
-  if (vlib_buffer_chain_append_data_with_alloc (vm, b, &last, data + sizeof (*peer), n) != n)
+  vlib_buffer_t *b = 0;
+  u8 *data = body + f->padding;
+  bool fits = f->payload <= vlib_buffer_get_default_data_size (vm) + sizeof (udp_endpoint_t);
+  if (f->payload >= sizeof (udp_endpoint_t) && vlib_buffer_alloc (vm, &bi, 1))
     {
-      vlib_buffer_free_one (vm, bi);
-      goto drop;
+      b = vlib_get_buffer (vm, bi);
+      if (fits)
+	data = vlib_buffer_push_uninit (b, sizeof (udp_endpoint_t));
+    }
+  if (!decrypt (f, body, f->padding, data, f->payload))
+    {
+      if (b)
+	vlib_buffer_free_one (vm, bi);
+      return -1;
+    }
+  const udp_endpoint_t *peer = (const udp_endpoint_t *) data;
+  if (!b || peer->type != ADDRESS_IP4 || peer->ip.as_u32 != f->target.as_u32 ||
+      peer->port != f->dport || f->payload - sizeof (*peer) > 65507)
+    goto drop;
+  u32 n = f->payload - sizeof (*peer);
+  if (fits)
+    {
+      b->current_length = f->payload;
+      vlib_buffer_advance (b, sizeof (*peer));
+    }
+  else
+    {
+      vlib_buffer_t *last = b;
+      vlib_buffer_chain_init (b);
+      if (vlib_buffer_chain_append_data_with_alloc (vm, b, &last, data + sizeof (*peer), n) != n)
+	goto drop;
     }
   b->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
   vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
@@ -186,54 +264,54 @@ inject (snell_flow_t *f, u8 *data, u32 len)
   vlib_buffer_push_udp (b, f->dport, f->sport);
   /* DF lets the normal IPv4 rewrite enforce the current route MTU. */
   vlib_buffer_push_ip4 (vm, b, &f->target, &f->client, IP_PROTOCOL_UDP, 0);
-  vlib_frame_t *frame = vlib_get_frame_to_node (vm, snell_ip4_lookup);
-  u32 *buffers = vlib_frame_vector_args (frame);
-  buffers[0] = bi;
-  frame->n_vectors = 1;
-  vlib_put_frame_to_node (vm, snell_ip4_lookup, frame);
-  snell_count (SNELL_RX);
-  return;
+  if (!*batch)
+    *batch = vlib_get_frame_to_node (vm, snell_ip4_lookup);
+  u32 *buffers = vlib_frame_vector_args (*batch);
+  buffers[(*batch)->n_vectors++] = bi;
+  return 1;
 drop:
+  if (b)
+    vlib_buffer_free_one (vm, bi);
   snell_count (SNELL_DROPPED);
+  return 1;
 }
 
 static int
-read_record (session_t *s, snell_flow_t *f, const snell_profile_t *p)
+read_record (session_t *s, snell_flow_t *f, const snell_profile_t *p, vlib_frame_t **batch)
 {
+  svm_fifo_seg_t region;
+  u32 seq = record_seq (f->rx_nonce);
   if (!f->payload)
     {
-      u32 prefix = snell_prefix (p, f->rx.seq);
-      int rv = receive (s, f, prefix + sizeof (record_header_t) + TAG);
+      u32 prefix = snell_prefix (p, seq);
+      record_header_t header;
+      int rv = receive (s, f, prefix + sizeof (header) + TAG, &region);
       if (rv <= 0)
 	return rv;
-      u8 *head = f->buffer + prefix;
-      const record_header_t *header = (const record_header_t *) head;
-      if (!crypt_record (&f->rx, false, f->buffer, prefix, head, sizeof (*header)) ||
-	  header->version != RECORD_VERSION)
+      if (!decrypt (f, region.data, prefix, (u8 *) &header, sizeof (header)) ||
+	  header.version != RECORD_VERSION || !consume_region (s, &region))
 	return -1;
-      f->padding = clib_net_to_host_u16 (header->padding);
-      f->payload = clib_net_to_host_u16 (header->payload);
-      if (!f->payload || (!p->interval && (header->reserved || f->padding)))
+      f->padding = clib_net_to_host_u16 (header.padding);
+      f->payload = clib_net_to_host_u16 (header.payload);
+      if (!f->payload || (!p->interval && (header.reserved || f->padding)))
 	return -1;
     }
-  int rv = receive (s, f, f->padding + f->payload + TAG);
+  int rv = receive (s, f, f->padding + f->payload + TAG, &region);
   if (rv <= 0)
     return rv;
-  snell_mix (p, f->rx.seq++, f->buffer, f->padding, f->payload + TAG);
-  u8 *data = f->buffer + f->padding;
-  if (!crypt_record (&f->rx, false, f->buffer, f->padding, data, f->payload))
-    return -1;
+  snell_mix (p, seq, region.data, f->padding, f->payload + TAG);
   if (f->state == REPLY)
     {
-      if (f->payload != 1 || data[0])
+      u8 reply;
+      if (f->payload != 1 || !decrypt (f, region.data, f->padding, &reply, 1) || reply)
 	return -1;
       f->state = READY;
       snell_count (SNELL_READY);
     }
-  else
-    inject (f, data, f->payload);
+  else if (receive_packet (f, region.data, batch) < 0)
+    return -1;
   f->payload = 0;
-  return 1;
+  return consume_region (s, &region) ? 1 : -1;
 }
 
 static int
@@ -244,7 +322,7 @@ handshake (session_t *s, snell_flow_t *f, const snell_config_t *cfg)
     {
       if (!f->job)
 	return snell_submit (f, cfg, 0);
-      rv = snell_collect (f, f->tx.ctx);
+      rv = snell_collect (f, f->tx_ctx);
       if (rv <= 0)
 	return rv;
       f->state = HELLO;
@@ -259,23 +337,26 @@ handshake (session_t *s, snell_flow_t *f, const snell_config_t *cfg)
   if (f->state == SALT)
     {
       const snell_profile_t *p = &cfg->profile;
-      rv = receive (s, f, p->salt_len);
+      svm_fifo_seg_t region;
+      rv = receive (s, f, p->salt_len, &region);
       if (rv <= 0)
 	return rv;
       u8 salt[16];
       for (u32 i = 0; i < 16; i++)
-	salt[i] = p->mask[i] ^ f->buffer[p->pos[i]];
+	salt[i] = p->mask[i] ^ region.data[p->pos[i]];
+      if (!consume_region (s, &region))
+	return -1;
       f->state = RX_KEY;
       return snell_submit (f, cfg, salt);
     }
   if (f->state == RX_KEY)
     {
-      rv = snell_collect (f, f->rx.ctx);
+      rv = snell_collect (f, f->rx_ctx);
       if (rv <= 0)
 	return rv;
       f->state = REPLY;
     }
-  return read_record (s, f, &cfg->profile);
+  return 1;
 }
 
 int
@@ -283,26 +364,41 @@ snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity
 {
   snell_flow_t *f = &snell_flows[id];
   const snell_config_t *cfg = pool_elt_at_index (snell_configs, f->config);
-  svm_fifo_unset_event (s->rx_fifo);
+  svm_fifo_t *rx = s->rx_fifo;
+  svm_fifo_unset_event (rx);
+  /* Only the consumer moves head. New arrivals can change occupancy. */
+  u32 head = rx->shr->head;
+  int status = 1;
+  if (f->state < REPLY)
+    status = handshake (s, f, cfg);
+  vlib_frame_t *batch = 0;
+  if (status > 0)
+    for (u32 i = 0; i < 32 && svm_fifo_max_dequeue_cons (rx); i++)
+      {
+	status = read_record (s, f, &cfg->profile, &batch);
+	if (status <= 0)
+	  break;
+	*activity = true;
+      }
+  /* Publish earlier authenticated packets even if a later record failed. */
+  if (batch)
+    {
+      vlib_increment_simple_counter (&snell_counters[SNELL_RX], s->thread_index, 0,
+				     batch->n_vectors);
+      vlib_put_frame_to_node (vlib_get_main (), snell_ip4_lookup, batch);
+    }
+  if (status < 0)
+    goto fail;
+  u32 consumed = rx->shr->head - head;
+  if (consumed && svm_fifo_needs_deq_ntf (rx, consumed))
+    {
+      svm_fifo_clear_deq_ntf (rx);
+      if (session_program_transport_io_evt (s->handle, SESSION_IO_EVT_RX))
+	goto fail;
+    }
   if (f->state != READY)
-    {
-      int rv = handshake (s, f, cfg);
-      if (rv < 0)
-	goto fail;
-      if (!rv)
-	return 0;
-      *activity = true;
-    }
-  for (u32 i = 0; i < 32; i++)
-    {
-      int rv = read_record (s, f, &cfg->profile);
-      if (rv < 0)
-	goto fail;
-      if (!rv)
-	break;
-      *activity = true;
-    }
-  if (svm_fifo_max_dequeue_cons (s->rx_fifo))
+    return 0;
+  if (svm_fifo_max_dequeue_cons (rx))
     f->wake (s->thread_index, id);
   if (!payload)
     return 0;

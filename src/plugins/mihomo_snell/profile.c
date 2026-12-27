@@ -141,6 +141,8 @@ snell_profile_init (snell_profile_t *p, const u8 *psk, u8 len, bool unshaped)
 u32
 snell_prefix (const snell_profile_t *p, u32 seq)
 {
+  if (!p->prefix_max)
+    return 0;
   return p->prefix_min + sample (p->prefix, 33, seq, 0) % (1 + p->prefix_max - p->prefix_min);
 }
 
@@ -253,6 +255,8 @@ snell_fill (const snell_profile_t *p, u32 seq, u8 *out, u32 n)
 void
 snell_mix (const snell_profile_t *p, u32 seq, u8 *pad, u32 npad, u32 cipher_len)
 {
+  if (!npad)
+    return;
   u8 *cipher = pad + npad;
   u32 n = clib_min (npad, cipher_len);
   for (u32 r = 0; r < p->rounds; r++)

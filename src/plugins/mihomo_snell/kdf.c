@@ -17,11 +17,17 @@ enum
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  u32 state, thread;
+  u32 state;
+  clib_thread_index_t thread;
+  u8 psk_len;
+  u8 generate : 1, failed : 1;
   mihomo_wake_fn *wake;
-  bool generate, failed;
-  u8 psk_len, psk[255], salt[16], key[32];
+  u8 salt[16], key[32];
+  u8 psk[255];
 } kdf_job_t;
+
+STATIC_ASSERT (STRUCT_OFFSET_OF (kdf_job_t, psk) <= CLIB_CACHE_LINE_BYTES,
+	       "KDF result spans cache lines");
 
 /* Two slots per pair permit reuse during cancellation. The process owns
    a pending slot until it publishes DONE or observes cancellation. */

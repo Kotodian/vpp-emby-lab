@@ -7,6 +7,7 @@
 
 typedef struct
 {
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   snell_profile_t profile;
   ip4_address_t server;
   u16 port;
@@ -16,21 +17,13 @@ typedef struct
 
 typedef struct
 {
-  vnet_crypto_ctx_t *ctx;
-  u32 seq;
-  u8 nonce[12];
-} snell_direction_t;
-
-typedef struct
-{
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  snell_direction_t tx, rx;
-  u8 *buffer;
+  vnet_crypto_ctx_t *tx_ctx, *rx_ctx;
+  u8 tx_nonce[12], rx_nonce[12];
   u32 config;
   ip4_address_t client, target;
   u16 sport, dport;
   u16 padding, payload;
-  u32 received;
   enum
   {
     TX_KEY,
@@ -39,11 +32,28 @@ typedef struct
     RX_KEY,
     REPLY,
     READY
-  } state;
+  } __clib_packed state;
+  bool partial;
+
+  /* Handshake, split records and deferred dispatch only. */
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
+  u8 *buffer;
+  u32 received;
   u32 job;
   mihomo_wake_fn *wake;
   u8 salt[16];
 } snell_flow_t;
+
+STATIC_ASSERT_OFFSET_OF (snell_flow_t, cacheline1, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_SIZEOF (snell_flow_t, 2 * CLIB_CACHE_LINE_BYTES);
+
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  u8 *scratch;
+} snell_worker_t;
+
+STATIC_ASSERT_SIZEOF (snell_worker_t, CLIB_CACHE_LINE_BYTES);
 
 enum
 {
@@ -61,7 +71,7 @@ extern snell_config_t *snell_configs;
 extern snell_flow_t *snell_flows;
 extern vlib_simple_counter_main_t snell_counters[];
 extern u32 snell_ip4_lookup;
-extern u8 **snell_scratch;
+extern snell_worker_t *snell_workers;
 
 static inline void
 snell_count (u32 index)

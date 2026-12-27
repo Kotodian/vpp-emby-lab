@@ -111,21 +111,26 @@ typedef struct
 
 typedef struct
 {
-  dns_counters_t counters;
-  dns_worker_t *workers;
-  dns_resolver_t resolvers[DNS_MAX_RESOLVERS];
-  bool datagrams;
-  u32 capacity, owners;
-} dns_main_t;
-
-typedef struct
-{
   u32 table_id, generation;
   u8 resolver_id;
   bool fakeip;
 } dns_intercept_t;
 
-extern dns_intercept_t *dns_interfaces;
+typedef struct
+{
+  dns_counters_t counters;
+  dns_worker_t *workers;
+  dns_intercept_t *interfaces;
+  dns_resolver_t resolvers[DNS_MAX_RESOLVERS];
+  u16 msg_id_base, fakeip_msg_id_base;
+  bool datagrams;
+  u32 capacity, owners;
+  mihomo_dns_slot_done_fn *slot_done;
+  mihomo_dns_slots_flush_fn *slots_flush;
+  int (*fakeip_route) (bool add, u32 table, ip4_address_t base, u8 len);
+  bool transport_supported[DNS_UPSTREAM_DOH3 + 1];
+} dns_main_t;
+
 int dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, bool fakeip);
 void dns_intercept_finish (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address, u32 ttl,
 			   u8 rcode);

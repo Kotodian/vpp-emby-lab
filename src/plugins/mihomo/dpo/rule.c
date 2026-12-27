@@ -1,9 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo/dpo/forward.h>
-#include <vlib/unix/plugin.h>
 
-static bool (*reserved) (u32 table, ip4_address_t address);
 static char *rule_errors[] = { "Reserved Fake-IP destination" };
 
 static void
@@ -57,10 +55,11 @@ last_stage (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
   id &= ~MIHOMO_RULE_RESUME;
   /* After aggregate withdrawal a cached answer can still hit MATCH.
      SFDP already validated the lease on the resume arc. */
-  if (!resume && reserved)
+  if (!resume && mihomo_main.fakeip_reserved)
     {
       ip4_header_t *ip = vlib_buffer_get_current (b);
-      if (PREDICT_FALSE (reserved (mihomo_rule_get (id)->key.table_id, ip->dst_address)))
+      if (PREDICT_FALSE (
+	    mihomo_main.fakeip_reserved (mihomo_rule_get (id)->key.table_id, ip->dst_address)))
 	{
 	  b->error = node->errors[0];
 	  return 0;
@@ -101,6 +100,5 @@ mihomo_rule_dpo_init (void)
   };
   static const char *const ip4_nodes[] = { "mihomo-rule-ip4", 0 };
   static const char *const *const nodes[DPO_PROTO_NUM] = { [DPO_PROTO_IP4] = ip4_nodes };
-  reserved = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_reserved");
   mihomo_main.rule_type = dpo_register_new_type (&vft, nodes);
 }

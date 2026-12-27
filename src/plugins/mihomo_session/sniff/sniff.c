@@ -7,8 +7,7 @@
 #include <mihomo_session/sniff/mihomo_sniff.api_enum.h>
 #include <mihomo_session/sniff/mihomo_sniff.api_types.h>
 
-static u16 msg_id_base;
-#define REPLY_MSG_ID_BASE msg_id_base
+#define REPLY_MSG_ID_BASE mihomo_session_main.sniff_msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
 static vl_api_mihomo_sniff_config_t config;
@@ -138,7 +137,12 @@ vl_api_mihomo_sniff_set_t_handler (vl_api_mihomo_sniff_set_t *mp)
   else if (next->enable && mihomo_session_main.sniff_prepare)
     rv = mihomo_session_main.sniff_prepare ();
   if (!rv)
-    config = *next;
+    {
+      if (next->enable && !scratch)
+	vec_validate_aligned (scratch, vlib_get_n_threads () * MIHOMO_SNIFF_MAX - 1,
+			      CLIB_CACHE_LINE_BYTES);
+      config = *next;
+    }
   REPLY_MACRO_END (VL_API_MIHOMO_SNIFF_SET_REPLY);
 }
 
@@ -156,14 +160,20 @@ vl_api_mihomo_sniff_dump_t_handler (vl_api_mihomo_sniff_dump_t *mp)
 #include <mihomo_session/sniff/mihomo_sniff.api.c>
 
 static clib_error_t *
-sniff_init (vlib_main_t *vm)
+sniff_api_init (vlib_main_t *vm)
 {
-  msg_id_base = setup_message_id_table ();
-  vec_validate_aligned (scratch, vlib_get_n_threads () * MIHOMO_SNIFF_MAX - 1,
-			CLIB_CACHE_LINE_BYTES);
+  mihomo_session_main.sniff_msg_id_base = setup_message_id_table ();
+  return 0;
+}
+
+VLIB_API_INIT_FUNCTION (sniff_api_init);
+
+static clib_error_t *
+sniff_stats_init (vlib_main_t *vm)
+{
   for (u32 i = 0; i < ARRAY_LEN (counters); i++)
     vlib_validate_simple_counter (&counters[i], 0);
   return 0;
 }
 
-VLIB_API_INIT_FUNCTION (sniff_init);
+VLIB_MAIN_LOOP_ENTER_FUNCTION (sniff_stats_init);

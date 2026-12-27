@@ -92,6 +92,13 @@ typedef struct
 
 typedef struct
 {
+  ingress_worker_t *workers;
+  session_outbound_t *outbounds;
+  session_handle_t listener, udp_listener;
+  uword *outbound_by_name;
+  u32 app_index;
+  u16 sniff_msg_id_base;
+  dpo_type_t ingress_type;
   int (*local_accept) (u32 index);
   int (*sniff_prepare) (void);
   int (*flow_decide) (u32 index, const char *host, const char *destination, ip4_address_t *dst);
@@ -99,12 +106,8 @@ typedef struct
 } mihomo_session_main_t;
 
 extern mihomo_session_main_t mihomo_session_main;
-extern ingress_worker_t *workers;
-extern session_handle_t listener, udp_listener;
-extern u32 app_index;
-extern session_cb_vft_t callbacks;
+extern session_cb_vft_t mihomo_session_callbacks;
 
-extern session_outbound_t *outbounds;
 bool pair_uses_outbound (u32 index);
 void pair_init (void);
 u32 pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index);

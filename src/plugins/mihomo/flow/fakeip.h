@@ -4,7 +4,6 @@
 #include <mihomo/dpo/forward.h>
 #include <vnet/sfdp/sfdp.h>
 #include <vnet/fib/domain_fib.h>
-#include <mihomo_dns/fakeip/fakeip.h>
 
 typedef struct
 {

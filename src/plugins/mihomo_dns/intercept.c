@@ -2,12 +2,8 @@
 #include <mihomo_dns/resolver.h>
 #include <mihomo_dns/fakeip/fakeip.h>
 #include <dns/dns_packet.h>
-#include <vlib/unix/plugin.h>
 #include <vnet/udp/udp_packet.h>
 
-dns_intercept_t *dns_interfaces;
-static mihomo_dns_slot_done_fn *slot_done;
-static mihomo_dns_slots_flush_fn *slots_flush;
 static u32 next_generation, queue_index = ~0;
 static vlib_node_registration_t query_node, reply_node;
 
@@ -52,23 +48,13 @@ finish_list (u32 slot, ip4_address_t address, u32 ttl, u8 rcode)
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (dns_owner_thread (0)), reply_node.index);
 }
 
-static clib_error_t *
-dns_notification_init (vlib_main_t *vm)
-{
-  slot_done = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_slot_done");
-  slots_flush = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_slots_flush");
-  return 0;
-}
-
-VLIB_MAIN_LOOP_ENTER_FUNCTION (dns_notification_init);
-
 void
 dns_intercept_finish (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address, u32 ttl,
 		      u8 rcode)
 {
-  if (slot_done)
-    slot_done (worker - mihomo_dns_main.workers, entry - worker->entries,
-	       ttl && ttl <= 0x7fffffff && !rcode ? address : (ip4_address_t){});
+  if (mihomo_dns_main.slot_done)
+    mihomo_dns_main.slot_done (worker - mihomo_dns_main.workers, entry - worker->entries,
+			       ttl && ttl <= 0x7fffffff && !rcode ? address : (ip4_address_t){});
   if (worker == &mihomo_dns_main.workers[dns_owner_thread (0)])
     finish_list (entry - worker->entries, address, ttl, rcode);
 }
@@ -76,8 +62,8 @@ dns_intercept_finish (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t ad
 void
 dns_intercept_flush (u8 changed)
 {
-  if (slots_flush)
-    slots_flush (changed);
+  if (mihomo_dns_main.slots_flush)
+    mihomo_dns_main.slots_flush (changed);
   if (!pool_elts (waiters))
     return;
   for (u32 i = 0; i < ARRAY_LEN (heads); i++)
@@ -92,10 +78,10 @@ static dns_intercept_t *
 binding (vlib_buffer_t *b)
 {
   u32 rx = vnet_buffer (b)->sw_if_index[VLIB_RX];
-  if (rx >= vec_len (dns_interfaces) || !dns_interfaces[rx].generation ||
-      dns_interfaces[rx].generation != b->flow_id)
+  if (rx >= vec_len (mihomo_dns_main.interfaces) || !mihomo_dns_main.interfaces[rx].generation ||
+      mihomo_dns_main.interfaces[rx].generation != b->flow_id)
     return 0;
-  return &dns_interfaces[rx];
+  return &mihomo_dns_main.interfaces[rx];
 }
 
 /* The API barrier protects the owner lists. Unlink canceled buffers before
@@ -362,7 +348,8 @@ VLIB_NODE_FN (mihomo_dns_input_node)
 	  else if (udp->dst_port == clib_host_to_net_u16 (53))
 	    {
 	      increment (intercepted);
-	      b->flow_id = dns_interfaces[vnet_buffer (b)->sw_if_index[VLIB_RX]].generation;
+	      b->flow_id =
+		mihomo_dns_main.interfaces[vnet_buffer (b)->sw_if_index[VLIB_RX]].generation;
 	      if (vm->thread_index != owner)
 		{
 		  handoff[remote++] = from[i];
@@ -414,8 +401,8 @@ dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, b
 	queue_index = vlib_handoff_alloc_queues (
 	  &(vlib_handoff_alloc_queues_args_t){ .node_index = query_node.index, .queue_size = 64 });
     }
-  vec_validate (dns_interfaces, sw_if_index);
-  dns_intercept_t *cfg = &dns_interfaces[sw_if_index];
+  vec_validate (mihomo_dns_main.interfaces, sw_if_index);
+  dns_intercept_t *cfg = &mihomo_dns_main.interfaces[sw_if_index];
   if (!!cfg->generation != enable)
     {
       int rv =
@@ -440,7 +427,8 @@ dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, b
 static clib_error_t *
 interface_event (vnet_main_t *vnm, u32 index, u32 is_add)
 {
-  if (!is_add && index < vec_len (dns_interfaces) && dns_interfaces[index].generation)
+  if (!is_add && index < vec_len (mihomo_dns_main.interfaces) &&
+      mihomo_dns_main.interfaces[index].generation)
     dns_intercept_set (index, false, 0, 0, false);
   return 0;
 }

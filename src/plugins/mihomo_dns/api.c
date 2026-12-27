@@ -6,8 +6,7 @@
 #include <mihomo_dns/mihomo_dns.api_enum.h>
 #include <mihomo_dns/mihomo_dns.api_types.h>
 #include <mihomo_dns/resolver.h>
-static u16 msg_id_base;
-#define REPLY_MSG_ID_BASE msg_id_base
+#define REPLY_MSG_ID_BASE mihomo_dns_main.msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
 static void
@@ -165,10 +164,10 @@ vl_api_mihomo_dns_intercept_dump_t_handler (vl_api_mihomo_dns_intercept_dump_t *
   if (!rp)
     return;
   dns_intercept_t *cfg;
-  vec_foreach (cfg, dns_interfaces)
+  vec_foreach (cfg, mihomo_dns_main.interfaces)
     if (cfg->generation)
       REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_DNS_INTERCEPT_DETAILS, rp, context, ({
-				  rmp->sw_if_index = cfg - dns_interfaces;
+				  rmp->sw_if_index = cfg - mihomo_dns_main.interfaces;
 				  rmp->table_id = cfg->table_id;
 				  rmp->resolver_id = cfg->resolver_id;
 				  rmp->fakeip = cfg->fakeip;
@@ -178,10 +177,10 @@ vl_api_mihomo_dns_intercept_dump_t_handler (vl_api_mihomo_dns_intercept_dump_t *
 #include <mihomo_dns/mihomo_dns.api.c>
 
 static clib_error_t *
-mihomo_dns_init (vlib_main_t *vm)
+mihomo_dns_api_init (vlib_main_t *vm)
 {
-  msg_id_base = setup_message_id_table ();
+  mihomo_dns_main.msg_id_base = setup_message_id_table ();
   return 0;
 }
 
-VLIB_API_INIT_FUNCTION (mihomo_dns_init);
+VLIB_API_INIT_FUNCTION (mihomo_dns_api_init);

@@ -4,6 +4,7 @@
 #include <mihomo_session/pair.h>
 #include <mihomo_snell/profile.h>
 #include <vnet/crypto/crypto.h>
+#include <vppinfra/mhash.h>
 
 typedef struct
 {
@@ -66,20 +67,29 @@ enum
   SNELL_TX,
   SNELL_RX,
   SNELL_BLOCKED,
-  SNELL_DROPPED
+  SNELL_DROPPED,
+  SNELL_N_COUNTERS,
 };
 
-extern mihomo_wake_fn *snell_wake_pair;
-extern snell_config_t *snell_configs;
-extern snell_flow_t *snell_flows;
-extern vlib_simple_counter_main_t snell_counters[];
-extern u32 snell_ip4_lookup;
-extern snell_worker_t *snell_workers;
+typedef struct
+{
+  snell_config_t *configs;
+  snell_flow_t *flows;
+  snell_worker_t *workers;
+  mihomo_wake_fn *wake_pair;
+  mihomo_session_stream_fn *set_stream;
+  u32 ip4_lookup;
+  u16 msg_id_base;
+  mhash_t config_by_name;
+  vlib_simple_counter_main_t counters[SNELL_N_COUNTERS];
+} snell_main_t;
+
+extern snell_main_t snell_main;
 
 static inline void
 snell_count (u32 index)
 {
-  vlib_increment_simple_counter (&snell_counters[index], vlib_get_thread_index (), 0, 1);
+  vlib_increment_simple_counter (&snell_main.counters[index], vlib_get_thread_index (), 0, 1);
 }
 
 void snell_kdf_init (void);

@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_dns/stream.h>
-#include <vlib/unix/plugin.h>
 #include <vnet/ip/ip_sas.h>
 #include <sys/random.h>
 
@@ -134,22 +133,6 @@ unlisten_channel (u32 thread)
   channel->retry = false;
 }
 
-static int
-check_transport (dns_transport_t transport)
-{
-  if ((transport == DNS_UPSTREAM_DOH || transport == DNS_UPSTREAM_DOH3) &&
-      !vlib_get_plugin_symbol ("http_plugin.so", "vlib_plugin_registration"))
-    return VNET_API_ERROR_UNSUPPORTED;
-  if ((transport == DNS_UPSTREAM_DOT || transport == DNS_UPSTREAM_DOH) &&
-      !vlib_get_plugin_symbol ("tlsopenssl_plugin.so", "vlib_plugin_registration"))
-    return VNET_API_ERROR_UNSUPPORTED;
-  if ((transport == DNS_UPSTREAM_DOQ || transport == DNS_UPSTREAM_DOH3) &&
-      (!vlib_get_plugin_symbol ("quic_plugin.so", "vlib_plugin_registration") ||
-       !vlib_get_plugin_symbol ("quic_quicly_plugin.so", "vlib_plugin_registration")))
-    return VNET_API_ERROR_UNSUPPORTED;
-  return 0;
-}
-
 int
 dns_channels_configure (u32 owners, dns_resolver_t *resolvers, bool datagrams, u8 changed)
 {
@@ -159,8 +142,8 @@ dns_channels_configure (u32 owners, dns_resolver_t *resolvers, bool datagrams, u
   dns_endpoint_t *ep;
   for (u32 id = 0; id < DNS_MAX_RESOLVERS; id++)
     vec_foreach (ep, resolvers[id].endpoints)
-      if ((rv = check_transport (ep->transport)))
-	return rv;
+      if (!mihomo_dns_main.transport_supported[ep->transport])
+	return VNET_API_ERROR_UNSUPPORTED;
   if (owners && app_index == APP_INVALID_INDEX)
     {
       rv = attach ();

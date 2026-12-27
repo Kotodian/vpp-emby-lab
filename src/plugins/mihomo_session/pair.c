@@ -157,7 +157,7 @@ bool
 pair_uses_outbound (u32 index)
 {
   ingress_worker_t *w;
-  vec_foreach (w, workers)
+  vec_foreach (w, mihomo_session_main.workers)
     if (w->outbound_refs[index - 1])
       return true;
   return false;
@@ -170,13 +170,13 @@ wake (u32 thread, u32 id)
 {
   ASSERT (id && id < vec_len (pairs));
   if (thread == vlib_get_thread_index ())
-    clib_interrupt_set (workers[thread].pending, id);
+    clib_interrupt_set (mihomo_session_main.workers[thread].pending, id);
   else
     {
       /* Both interrupt bitmaps use relaxed RMWs. Publish the route and
 	 payload before the pair bit, and the pair bit before the node. */
       clib_atomic_fence_rel ();
-      clib_interrupt_set_atomic (workers[thread].pending, id);
+      clib_interrupt_set_atomic (mihomo_session_main.workers[thread].pending, id);
       clib_atomic_fence_rel ();
     }
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread), pair_node.index);
@@ -201,8 +201,9 @@ wake_upstream (u32 id)
 void
 pair_init (void)
 {
+  mihomo_session_main_t *sm = &mihomo_session_main;
   u32 n = vlib_get_n_threads ();
-  vec_validate_aligned (workers, n - 1, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (sm->workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
   for (u32 side = 0; side < 2; side++)
     vec_validate_aligned (payloads[side], n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
@@ -211,19 +212,19 @@ pair_init (void)
   vec_validate (pair_by_flow, sfdp_num_sessions () - 1);
   for (u32 i = 0; i < n; i++)
     {
-      ASSERT (pointer_is_aligned (&workers[i], CLIB_CACHE_LINE_BYTES));
+      ASSERT (pointer_is_aligned (&sm->workers[i], CLIB_CACHE_LINE_BYTES));
       ASSERT (pointer_is_aligned (&pairs[i * PAIRS_PER_WORKER + 1], CLIB_CACHE_LINE_BYTES));
       ASSERT (pointer_is_aligned (&targets[i * PAIRS_PER_WORKER], CLIB_CACHE_LINE_BYTES));
       ASSERT (pointer_is_aligned (&target_workers[i], CLIB_CACHE_LINE_BYTES));
-      if (vec_len (outbounds))
-	vec_validate_aligned (workers[i].outbound_refs, vec_len (outbounds) - 1,
+      if (vec_len (sm->outbounds))
+	vec_validate_aligned (sm->workers[i].outbound_refs, vec_len (sm->outbounds) - 1,
 			      CLIB_CACHE_LINE_BYTES);
-      clib_interrupt_init (&workers[i].pending, vec_len (pairs));
+      clib_interrupt_init (&sm->workers[i].pending, vec_len (pairs));
       for (u32 j = 1; j <= PAIRS_PER_WORKER; j++)
 	{
 	  u32 id = i * PAIRS_PER_WORKER + j;
 	  pairs[id].upstream = UP_IDLE;
-	  vec_add1 (workers[i].free_slots, id);
+	  vec_add1 (sm->workers[i].free_slots, id);
 	}
     }
 }
@@ -246,7 +247,7 @@ set_timeout (session_pair_t *p, u32 timeout)
 u32
 pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index)
 {
-  ingress_worker_t *w = &workers[vlib_get_thread_index ()];
+  ingress_worker_t *w = &mihomo_session_main.workers[vlib_get_thread_index ()];
   if (pair_by_flow[index])
     {
       /* A listener may reject a SYN before it creates the child. Retry
@@ -293,7 +294,7 @@ release_outbound (u32 id)
   u32 index = pairs[id].outbound_index;
   if (index)
     {
-      u16 *refs = workers[mihomo_pair_owner (id)].outbound_refs;
+      u16 *refs = mihomo_session_main.workers[mihomo_pair_owner (id)].outbound_refs;
       ASSERT (refs[index - 1]);
       refs[index - 1]--;
     }
@@ -309,7 +310,7 @@ pair_unreserve (u32 index)
   pairs[id].outbound_index = 0;
   pairs[id].state = PAIR_FREE;
   pair_by_flow[index] = 0;
-  vec_add1 (workers[mihomo_pair_owner (id)].free_slots, id);
+  vec_add1 (mihomo_session_main.workers[mihomo_pair_owner (id)].free_slots, id);
 }
 
 bool
@@ -344,6 +345,7 @@ cancel_pair (u32 id)
 static u32
 flows_deleted (const u32 *indices, u32 count)
 {
+  mihomo_session_main_t *sm = &mihomo_session_main;
   if (!pair_by_flow)
     return count;
   for (u32 i = 0; i < count; i++)
@@ -361,7 +363,7 @@ flows_deleted (const u32 *indices, u32 count)
 	{
 	  session_t *s = session_get_from_handle_if_valid (p->client);
 	  if (s && s->opaque == id && s->session_state == SESSION_STATE_ACCEPTING &&
-	      s->listener_handle == (p->udp ? udp_listener : listener))
+	      s->listener_handle == (p->udp ? sm->udp_listener : sm->listener))
 	    p->state = PAIR_CLOSING;
 	}
       /* tcp4-listen can have created a child before the first ACK. */
@@ -374,7 +376,7 @@ flows_deleted (const u32 *indices, u32 count)
 	  if (tc && tcp_get_connection_from_transport (tc)->state == TCP_STATE_SYN_RCVD)
 	    {
 	      session_t *s = session_get (tc->s_index, mihomo_pair_owner (id));
-	      if (s->listener_handle == listener && (!s->opaque || s->opaque == id))
+	      if (s->listener_handle == sm->listener && (!s->opaque || s->opaque == id))
 		{
 		  /* Reset posts a deferred transport cleanup. Hold this slot
 		     until SESSION_CLEANUP_SESSION even before accept. */
@@ -398,7 +400,8 @@ request_upstream (u32 id)
   session_pair_t *p = &pairs[id];
   if (p->outbound_index)
     {
-      const mihomo_stream_vft_t *stream = outbounds[p->outbound_index - 1].stream;
+      const mihomo_stream_vft_t *stream =
+	mihomo_session_main.outbounds[p->outbound_index - 1].stream;
       if (!p->udp || (stream && stream->datagram))
 	{
 	  p->connecting = true;
@@ -479,6 +482,7 @@ sniff_stop (u32 id)
 __clib_export void
 mihomo_session_decided (u32 index, int result, ip4_address_t dst)
 {
+  mihomo_session_main_t *sm = &mihomo_session_main;
   u32 id = pair_by_flow[index];
   if (!id)
     return;
@@ -486,9 +490,10 @@ mihomo_session_decided (u32 index, int result, ip4_address_t dst)
   if (p->state != PAIR_ACCEPTED || p->flow_index != index || clib_atomic_load_acq_n (&p->cancelled))
     return;
   if (result < 0 ||
-      (result && (pool_is_free_index (outbounds, result - 1) ||
-		  (!outbounds[result - 1].connect_fn && !outbounds[result - 1].stream) ||
-		  (outbounds[result - 1].stream && outbounds[result - 1].stream->datagram))))
+      (result &&
+       (pool_is_free_index (sm->outbounds, result - 1) ||
+	(!sm->outbounds[result - 1].connect_fn && !sm->outbounds[result - 1].stream) ||
+	(sm->outbounds[result - 1].stream && sm->outbounds[result - 1].stream->datagram))))
     {
       cancel_pair (id);
       return;
@@ -497,7 +502,7 @@ mihomo_session_decided (u32 index, int result, ip4_address_t dst)
     {
       release_outbound (id);
       p->outbound_index = result;
-      workers[mihomo_pair_owner (id)].outbound_refs[result - 1]++;
+      sm->workers[mihomo_pair_owner (id)].outbound_refs[result - 1]++;
     }
   p->pending.dst = dst;
   request_upstream (id);
@@ -506,16 +511,16 @@ mihomo_session_decided (u32 index, int result, ip4_address_t dst)
 static void
 decide_upstream (u32 id, const char *host)
 {
+  mihomo_session_main_t *sm = &mihomo_session_main;
   session_pair_t *p = &pairs[id];
-  if (outbounds[p->outbound_index - 1].name[0])
+  if (sm->outbounds[p->outbound_index - 1].name[0])
     {
       request_upstream (id);
       return;
     }
   ip4_address_t dst = p->pending.dst;
-  int result = mihomo_session_main.flow_decide ?
-		 mihomo_session_main.flow_decide (p->flow_index, host,
-						  mihomo_session_target_domain (id), &dst) :
+  int result = sm->flow_decide ?
+		 sm->flow_decide (p->flow_index, host, mihomo_session_target_domain (id), &dst) :
 		 -1;
   if (result != -2)
     mihomo_session_decided (p->flow_index, result, dst);
@@ -524,6 +529,7 @@ decide_upstream (u32 id, const char *host)
 static int
 accept_session (session_t *s)
 {
+  mihomo_session_main_t *sm = &mihomo_session_main;
   u32 id = s->opaque;
   if (!id || id >= vec_len (pairs) || mihomo_pair_owner (id) != s->thread_index)
     return -1;
@@ -532,7 +538,7 @@ accept_session (session_t *s)
     return -1;
   p->state = PAIR_CLOSING;
   if (p->flow_index == ~0 || clib_atomic_load_acq_n (&p->cancelled) ||
-      (!p->udp && mihomo_session_main.local_accept (p->flow_index)))
+      (!p->udp && sm->local_accept (p->flow_index)))
     {
       cancel_pair (id);
       session_close (s);
@@ -543,16 +549,15 @@ accept_session (session_t *s)
       sfdp_session_at_index (p->flow_index)->state = SFDP_SESSION_STATE_ESTABLISHED;
       set_timeout (p, SFDP_TIMEOUT_INDEX (ESTABLISHED));
     }
-  workers[s->thread_index].accepted++;
+  sm->workers[s->thread_index].accepted++;
   p->state = PAIR_ACCEPTED;
   s->session_state = SESSION_STATE_READY;
   if (p->outbound_index && !p->udp)
     {
       pair_target_t *target = &targets[id - 1];
       char mapped[254];
-      if (mihomo_session_main.flow_domain &&
-	  !mihomo_session_main.flow_domain (sfdp_mk_flow_index (p->flow_index, SFDP_FLOW_FORWARD),
-					    mapped))
+      if (sm->flow_domain &&
+	  !sm->flow_domain (sfdp_mk_flow_index (p->flow_index, SFDP_FLOW_FORWARD), mapped))
 	set_domain (id, mapped);
       if (mihomo_sniff_start (&target->sniff, clib_net_to_host_u16 (p->pending.dport),
 			      target->domain_plus_one != 0))
@@ -574,7 +579,7 @@ datagram_adapter (session_pair_t *p)
 {
   if (!p->udp || !p->outbound_index)
     return 0;
-  const mihomo_stream_vft_t *stream = outbounds[p->outbound_index - 1].stream;
+  const mihomo_stream_vft_t *stream = mihomo_session_main.outbounds[p->outbound_index - 1].stream;
   return stream ? stream->datagram : 0;
 }
 
@@ -621,7 +626,7 @@ connect_upstream (u32 id)
   ip4_address_t dst = p->pending.dst;
   u16 dport = p->pending.dport;
   clib_memset (p->progress, 0, sizeof (p->progress));
-  session_outbound_t *ob = &outbounds[p->outbound_index - 1];
+  session_outbound_t *ob = &mihomo_session_main.outbounds[p->outbound_index - 1];
   if (clib_atomic_load_acq_n (&p->cancelled))
     {
       upstream_done (id);
@@ -635,7 +640,7 @@ connect_upstream (u32 id)
 	upstream_done (id);
       return;
     }
-  vnet_connect_args_t a = { .app_index = app_index,
+  vnet_connect_args_t a = { .app_index = mihomo_session_main.app_index,
 			    .api_context = id,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
@@ -705,9 +710,9 @@ disconnected (session_t *s)
       session_close (s);
       return;
     }
-  if (s->listener_handle == listener && !p->connecting)
+  if (s->listener_handle == mihomo_session_main.listener && !p->connecting)
     set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
-  pair_side_t *side = &p->sides[s->listener_handle != listener];
+  pair_side_t *side = &p->sides[s->listener_handle != mihomo_session_main.listener];
   if (side->rx_state == RX_OPEN)
     clib_atomic_store_rel_n (&side->rx_state, RX_FIN);
   wake (s->thread_index, id);
@@ -724,6 +729,7 @@ reset_session (session_t *s)
 static void
 cleanup (session_t *s, session_cleanup_ntf_t ntf)
 {
+  mihomo_session_main_t *sm = &mihomo_session_main;
   if (!s->opaque)
     return;
   u32 id = s->opaque;
@@ -738,14 +744,14 @@ cleanup (session_t *s, session_cleanup_ntf_t ntf)
       return;
     }
   session_pair_t *p = &pairs[id];
-  if (s->listener_handle == listener || s->listener_handle == udp_listener)
+  if (s->listener_handle == sm->listener || s->listener_handle == sm->udp_listener)
     {
       if (p->client != s->handle)
 	return;
       p->client = SESSION_INVALID_HANDLE;
       if (p->state == PAIR_ACCEPTED)
 	{
-	  workers[s->thread_index].released++;
+	  sm->workers[s->thread_index].released++;
 	  p->state = PAIR_RELEASED;
 	}
       else
@@ -762,7 +768,7 @@ segment_event (u32 wrk, u64 handle)
   return 0;
 }
 
-session_cb_vft_t callbacks = {
+session_cb_vft_t mihomo_session_callbacks = {
   .add_segment_callback = segment_event,
   .del_segment_callback = segment_event,
   .session_accept_callback = accept_session,
@@ -861,7 +867,7 @@ write_block (session_t *s, u32 id, bool active)
   session_pair_t *p = &pairs[id];
   pair_side_t *in = &p->sides[!active];
   pair_side_t *side = &p->sides[active];
-  ingress_worker_t *w = &workers[s->thread_index];
+  ingress_worker_t *w = &mihomo_session_main.workers[s->thread_index];
   svm_fifo_t *tx = s->tx_fifo;
   u32 length = clib_atomic_load_acq_n (&p->length[!active]);
   if (length)
@@ -923,7 +929,7 @@ static void
 service_stream (u32 id)
 {
   session_pair_t *p = &pairs[id];
-  const mihomo_stream_vft_t *vft = outbounds[p->outbound_index - 1].stream;
+  const mihomo_stream_vft_t *vft = mihomo_session_main.outbounds[p->outbound_index - 1].stream;
   bool cancelled = clib_atomic_load_acq_n (&p->cancelled);
   if (p->sides[1].rx_state == RX_FIN)
     {
@@ -944,7 +950,7 @@ service_stream (u32 id)
       if (n < 0)
 	goto close;
       progress->offset += n;
-      ingress_worker_t *w = &workers[vlib_get_thread_index ()];
+      ingress_worker_t *w = &mihomo_session_main.workers[vlib_get_thread_index ()];
       w->forwarded += n;
       if (progress->offset == length)
 	{
@@ -977,6 +983,7 @@ close:
 static void
 service_side (u32 id, session_handle_t sh, bool active)
 {
+  mihomo_session_main_t *sm = &mihomo_session_main;
   session_pair_t *p = &pairs[id];
   session_t *s = session_get_from_handle_if_valid (sh);
   if (!s || s->opaque != id || (s->flags & SESSION_F_APP_CLOSED))
@@ -1006,7 +1013,7 @@ service_side (u32 id, session_handle_t sh, bool active)
   /* After remote stream EOF there is no upload consumer. Reject any
      trailing client data instead of pinning a block until SFDP expiry. */
   if (!active && clib_atomic_load_acq_n (&p->upstream) == UP_DONE &&
-      outbounds[p->outbound_index - 1].stream &&
+      sm->outbounds[p->outbound_index - 1].stream &&
       (clib_atomic_load_acq_n (&p->length[0]) || svm_fifo_max_dequeue_cons (s->rx_fifo)))
     {
       cancel_pair (id);
@@ -1028,12 +1035,12 @@ service_side (u32 id, session_handle_t sh, bool active)
 	cancel_pair (id);
       else if (length && rv)
 	{
-	  workers[s->thread_index].forwarded += length - header;
+	  sm->workers[s->thread_index].forwarded += length - header;
 	  clib_atomic_store_rel_n (&p->length[0], 0);
 	  wake (mihomo_pair_owner (id), id);
 	}
       else if (length)
-	workers[s->thread_index].blocked++;
+	sm->workers[s->thread_index].blocked++;
       return;
     }
   read_block (s, id, active);
@@ -1061,7 +1068,7 @@ service_owner (u32 id)
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
 	}
       if (up == UP_DONE && !p->sides[0].shutdown &&
-	  (!outbounds[p->outbound_index - 1].stream ||
+	  (!mihomo_session_main.outbounds[p->outbound_index - 1].stream ||
 	   clib_atomic_load_acq_n (&p->sides[1].rx_state) != RX_EOF))
 	clib_atomic_store_rel_n (&p->cancelled, true);
       if (up == UP_IDLE && p->outbound_index && !clib_atomic_load_acq_n (&p->cancelled))
@@ -1127,13 +1134,13 @@ service_owner (u32 id)
   clib_memset (&p->client, 0,
 	       STRUCT_OFFSET_OF (session_pair_t, cancelled) -
 		 STRUCT_OFFSET_OF (session_pair_t, client));
-  vec_add1 (workers[mihomo_pair_owner (id)].free_slots, id);
+  vec_add1 (mihomo_session_main.workers[mihomo_pair_owner (id)].free_slots, id);
 }
 
 VLIB_NODE_FN (pair_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  ingress_worker_t *w = &workers[vm->thread_index];
+  ingress_worker_t *w = &mihomo_session_main.workers[vm->thread_index];
   int id = -1;
   u32 processed = 0;
   while ((id = clib_interrupt_get_next_and_clear (w->pending, id)) != -1)
@@ -1177,7 +1184,7 @@ VLIB_REGISTER_NODE (pair_node, static) = {
 void
 pair_show (vlib_main_t *vm, u32 thread)
 {
-  ingress_worker_t *w = &workers[thread];
+  ingress_worker_t *w = &mihomo_session_main.workers[thread];
   vlib_cli_output (vm, "thread %u pairs %u blocked %llu forwarded %llu full %llu", thread,
 		   PAIRS_PER_WORKER - vec_len (w->free_slots), w->blocked, w->forwarded, w->full);
 }

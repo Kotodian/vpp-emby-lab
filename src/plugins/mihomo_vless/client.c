@@ -11,22 +11,12 @@
 #include <mihomo_vless/mihomo_vless.api_enum.h>
 #include <mihomo_vless/mihomo_vless.api_types.h>
 
-static u16 msg_id_base;
-static mhash_t config_by_name;
-#define REPLY_MSG_ID_BASE msg_id_base
-#include <vlibapi/api_helper_macros.h>
-
 typedef struct
 {
   mihomo_xhttp_endpoint_t endpoint;
   u8 uuid[16];
   u8 name[128];
 } vless_config_t;
-
-static vless_config_t *configs;
-static vless_flow_t *flows;
-static mihomo_session_stream_fn *set_stream;
-static mihomo_session_target_domain_fn *target_domain;
 
 enum
 {
@@ -35,26 +25,43 @@ enum
   ERRORS,
   TX_BYTES,
   RX_BYTES,
+  N_COUNTERS,
 };
 
-static vlib_simple_counter_main_t counters[] = {
-  [OPENED] = { .stat_segment_name = "/mihomo/vless/opened" },
-  [CLOSED] = { .stat_segment_name = "/mihomo/vless/closed" },
-  [ERRORS] = { .stat_segment_name = "/mihomo/vless/errors" },
-  [TX_BYTES] = { .stat_segment_name = "/mihomo/vless/tx-bytes" },
-  [RX_BYTES] = { .stat_segment_name = "/mihomo/vless/rx-bytes" },
+typedef struct
+{
+  vless_config_t *configs;
+  vless_flow_t *flows;
+  mihomo_session_stream_fn *set_stream;
+  mihomo_session_target_domain_fn *target_domain;
+  u16 msg_id_base;
+  mhash_t config_by_name;
+  vlib_simple_counter_main_t counters[N_COUNTERS];
+} vless_main_t;
+
+static vless_main_t vless_main = {
+  .counters = {
+    [OPENED] = { .stat_segment_name = "/mihomo/vless/opened" },
+    [CLOSED] = { .stat_segment_name = "/mihomo/vless/closed" },
+    [ERRORS] = { .stat_segment_name = "/mihomo/vless/errors" },
+    [TX_BYTES] = { .stat_segment_name = "/mihomo/vless/tx-bytes" },
+    [RX_BYTES] = { .stat_segment_name = "/mihomo/vless/rx-bytes" },
+  },
 };
+
+#define REPLY_MSG_ID_BASE vless_main.msg_id_base
+#include <vlibapi/api_helper_macros.h>
 
 static inline void
 count (u32 metric, u32 n)
 {
-  vlib_increment_simple_counter (&counters[metric], vlib_get_thread_index (), 0, n);
+  vlib_increment_simple_counter (&vless_main.counters[metric], vlib_get_thread_index (), 0, n);
 }
 
 static void
 finish (u32 id, bool error, bool notify)
 {
-  vless_flow_t *f = &flows[id];
+  vless_flow_t *f = &vless_main.flows[id];
   mihomo_stream_notify_fn *callback = f->notify;
   if (error)
     count (ERRORS, 1);
@@ -69,10 +76,10 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 {
   /* Session pins the pair index until finish or close. A READY callback
    * hands it to the RX owner, which supplies the handle on later events. */
-  if (PREDICT_FALSE (!cookie || cookie >= vec_len (flows)))
+  if (PREDICT_FALSE (!cookie || cookie >= vec_len (vless_main.flows)))
     return;
   u32 id = cookie;
-  vless_flow_t *f = &flows[id];
+  vless_flow_t *f = &vless_main.flows[id];
   if (PREDICT_FALSE (!f->notify || (f->handle != SESSION_INVALID_HANDLE && f->handle != handle)))
     return;
   switch (event)
@@ -97,7 +104,8 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
     {
       if (event == XHTTP_READABLE)
 	return;
-      const char *domain = f->request.address_type == VLESS_ADDRESS_DOMAIN ? target_domain (id) : 0;
+      const char *domain =
+	f->request.address_type == VLESS_ADDRESS_DOMAIN ? vless_main.target_domain (id) : 0;
       int rv = vless_write_request (f, domain);
       if (rv < 0)
 	{
@@ -115,11 +123,12 @@ static int
 open_stream (u32 index, u32 id, const ip4_address_t *target, u16 port,
 	     mihomo_stream_notify_fn *notify)
 {
-  vless_config_t *cfg = pool_elt_at_index (configs, index);
-  vless_flow_t *f = &flows[id];
+  vless_config_t *cfg = pool_elt_at_index (vless_main.configs, index);
+  vless_flow_t *f = &vless_main.flows[id];
   f->handle = SESSION_INVALID_HANDLE;
   f->notify = notify;
-  vless_init_request (f, cfg->uuid, target, port, target_domain ? target_domain (id) : 0);
+  vless_init_request (f, cfg->uuid, target, port,
+		      vless_main.target_domain ? vless_main.target_domain (id) : 0);
   count (OPENED, 1);
   int rv = mihomo_xhttp_open (&cfg->endpoint, id, on_event);
   if (rv)
@@ -130,7 +139,7 @@ open_stream (u32 index, u32 id, const ip4_address_t *target, u16 port,
 static int
 read_stream (u32 id, u8 *dst, u32 size)
 {
-  vless_flow_t *f = &flows[id];
+  vless_flow_t *f = &vless_main.flows[id];
   int n = vless_read_payload (f, dst, size);
   if (n < 0)
     f->failed = true;
@@ -142,7 +151,7 @@ read_stream (u32 id, u8 *dst, u32 size)
 static int
 write_stream (u32 id, const u8 *src, u32 size)
 {
-  vless_flow_t *f = &flows[id];
+  vless_flow_t *f = &vless_main.flows[id];
   if (f->blocked)
     return 0;
   int n = mihomo_xhttp_write (f->handle, src, size);
@@ -157,7 +166,7 @@ write_stream (u32 id, const u8 *src, u32 size)
 static void
 close_stream (u32 id)
 {
-  vless_flow_t *f = &flows[id];
+  vless_flow_t *f = &vless_main.flows[id];
   mihomo_xhttp_close (f->handle);
   finish (id, f->failed, false);
 }
@@ -187,18 +196,18 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
   if (!valid_field (mp->name, sizeof (mp->name), ""))
     return VNET_API_ERROR_INVALID_VALUE;
   const char *name = (const char *) mp->name;
-  uword *index = mhash_get (&config_by_name, mp->name);
-  vless_config_t *old = index ? pool_elt_at_index (configs, *index) : 0;
+  uword *index = vless_main.flows ? mhash_get (&vless_main.config_by_name, mp->name) : 0;
+  vless_config_t *old = index ? pool_elt_at_index (vless_main.configs, *index) : 0;
   if (!mp->is_add)
     {
       if (!old)
 	return 0;
-      int rv = set_stream (name, 0, old - configs);
+      int rv = vless_main.set_stream (name, 0, old - vless_main.configs);
       if (!rv)
 	{
 	  clib_memset (old, 0, sizeof (*old));
-	  mhash_unset (&config_by_name, mp->name, 0);
-	  pool_put (configs, old);
+	  mhash_unset (&vless_main.config_by_name, mp->name, 0);
+	  pool_put (vless_main.configs, old);
 	}
       return rv;
     }
@@ -220,26 +229,28 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
   clib_memcpy_fast (next.uuid, mp->uuid, sizeof (next.uuid));
   if (old && !memcmp (old, &next, sizeof (next)))
     return 0;
-  if (!set_stream || !session_main_is_enabled ())
+  if (!vless_main.set_stream || !session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
-  if (!flows)
+  if (!vless_main.flows)
     {
       if (mihomo_xhttp_attach ())
 	return VNET_API_ERROR_INIT_FAILED;
-      vec_validate_aligned (flows, vlib_get_n_threads () * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
-      for (u32 i = 0; i < ARRAY_LEN (counters); i++)
-	vlib_validate_simple_counter (&counters[i], 0);
+      mhash_init_c_string (&vless_main.config_by_name, sizeof (uword));
+      vec_validate_aligned (vless_main.flows, vlib_get_n_threads () * PAIRS_PER_WORKER,
+			    CLIB_CACHE_LINE_BYTES);
+      for (u32 i = 0; i < ARRAY_LEN (vless_main.counters); i++)
+	vlib_validate_simple_counter (&vless_main.counters[i], 0);
     }
   vless_config_t *cfg = old;
   if (!cfg)
-    pool_get (configs, cfg);
-  int rv = set_stream (name, &vft, cfg - configs);
+    pool_get (vless_main.configs, cfg);
+  int rv = vless_main.set_stream (name, &vft, cfg - vless_main.configs);
   if (!rv)
     clib_memcpy_fast (cfg, &next, sizeof (next));
   else if (!old)
-    pool_put (configs, cfg);
+    pool_put (vless_main.configs, cfg);
   if (!rv && !old)
-    mhash_set (&config_by_name, mp->name, cfg - configs, 0);
+    mhash_set (&vless_main.config_by_name, mp->name, cfg - vless_main.configs, 0);
   return rv;
 }
 
@@ -260,7 +271,7 @@ vl_api_mihomo_vless_dump_t_handler (vl_api_mihomo_vless_dump_t *mp)
   vless_config_t *cfg;
   if (!rp)
     return;
-  pool_foreach (cfg, configs)
+  pool_foreach (cfg, vless_main.configs)
     {
       mihomo_xhttp_endpoint_t *ep = &cfg->endpoint;
       REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_VLESS_DETAILS, rp, context, ({
@@ -280,18 +291,26 @@ vl_api_mihomo_vless_dump_t_handler (vl_api_mihomo_vless_dump_t *mp)
 static clib_error_t *
 vless_init (vlib_main_t *vm)
 {
-  target_domain =
+  vless_main.target_domain =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_target_domain");
-  set_stream = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
-  mhash_init_c_string (&config_by_name, sizeof (uword));
-  msg_id_base = setup_message_id_table ();
-  /* The generated handler registration enables tracing unconditionally. */
-  my_api_main->msg_data[msg_id_base + VL_API_MIHOMO_VLESS_ADD_DEL].trace_enable = 0;
-  my_api_main->msg_data[msg_id_base + VL_API_MIHOMO_VLESS_DETAILS].trace_enable = 0;
+  vless_main.set_stream =
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
   return 0;
 }
 
-VLIB_API_INIT_FUNCTION (vless_init);
+VLIB_INIT_FUNCTION (vless_init);
+
+static clib_error_t *
+vless_api_init (vlib_main_t *vm)
+{
+  vless_main.msg_id_base = setup_message_id_table ();
+  /* The generated handler registration enables tracing unconditionally. */
+  my_api_main->msg_data[vless_main.msg_id_base + VL_API_MIHOMO_VLESS_ADD_DEL].trace_enable = 0;
+  my_api_main->msg_data[vless_main.msg_id_base + VL_API_MIHOMO_VLESS_DETAILS].trace_enable = 0;
+  return 0;
+}
+
+VLIB_API_INIT_FUNCTION (vless_api_init);
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,

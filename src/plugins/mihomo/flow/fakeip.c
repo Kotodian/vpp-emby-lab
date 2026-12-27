@@ -2,9 +2,6 @@
 
 #include <mihomo/flow/fakeip.h>
 #include <mihomo/policy/domain.h>
-#include <mihomo_dns/resolve.h>
-#include <mihomo_dns/fakeip/fakeip.h>
-#include <vlib/unix/plugin.h>
 #include <vnet/dpo/load_balance.h>
 #include <vnet/fib/ip4_fib.h>
 #include <vnet/sfdp/sfdp_funcs.h>
@@ -44,22 +41,12 @@ STATIC_ASSERT_OFFSET_OF (worker_t, requests, 0);
 
 mihomo_fakeip_binding_t *mihomo_fakeip_bindings;
 static worker_t *workers;
-static typeof (mihomo_fakeip_hold) *hold;
-static typeof (mihomo_fakeip_release) *release;
-static typeof (mihomo_fakeip_held_name) *held_name;
-static typeof (mihomo_dns_resolve_slot) *resolve;
-static void (*session_decided) (u32 index, int result, ip4_address_t dst);
 
 void
 mihomo_fakeip_prepare (void)
 {
   if (mihomo_fakeip_bindings)
     return;
-  hold = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_hold");
-  release = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_release");
-  held_name = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_held_name");
-  session_decided = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_decided");
-  resolve = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_dns_resolve_slot");
   vec_validate_aligned (mihomo_fakeip_bindings, sfdp_num_sessions () - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (workers, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   worker_t *worker;
@@ -75,10 +62,10 @@ __clib_export int
 mihomo_fakeip_flow_domain (u32 flow_index, char *name)
 {
   u32 index = sfdp_session_from_flow_index (flow_index);
-  if (!name || !held_name || index >= vec_len (mihomo_fakeip_bindings) ||
+  if (!name || !mihomo_main.fakeip_held_name || index >= vec_len (mihomo_fakeip_bindings) ||
       !mihomo_fakeip_bindings[index].handle)
     return -1;
-  return held_name (mihomo_fakeip_bindings[index].handle, name);
+  return mihomo_main.fakeip_held_name (mihomo_fakeip_bindings[index].handle, name);
 }
 
 /* One-based links allow cancellation from either list in constant time.
@@ -171,7 +158,7 @@ mihomo_fakeip_cleanup (u32 index, clib_thread_index_t owner)
       pool_put (worker->requests, p);
       binding->pending = 0;
     }
-  release (binding->handle);
+  mihomo_main.fakeip_release (binding->handle);
   binding->handle = 0;
 }
 
@@ -461,7 +448,7 @@ mihomo_sniff_decide (u32 index, const char *host, const char *destination, ip4_a
   if (!mapped)
     return finish_sniff (index, policy, rank, *dst, false);
   mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
-  if (!destination || !session_decided || !mihomo_fakeip_enabled (policy->fib))
+  if (!destination || !mihomo_main.session_decided || !mihomo_fakeip_enabled (policy->fib))
     return -1;
   dst->as_u32 = 0;
   if (policy->first_ip < rank ||
@@ -470,7 +457,7 @@ mihomo_sniff_decide (u32 index, const char *host, const char *destination, ip4_a
       vlib_main_t *vm = vlib_get_main ();
       mihomo_dns_result_t result = { 0 };
       u32 slot;
-      if (!resolve (vm, binding->resolver_id, destination, &result, &slot))
+      if (!mihomo_main.dns_resolve_slot (vm, binding->resolver_id, destination, &result, &slot))
 	{
 	  if (result.state == MIHOMO_DNS_STATE_PENDING)
 	    return queue_resolution (vm, index, binding, policy, rank, binding->resolver_id,
@@ -500,7 +487,7 @@ resolve_mapping (vlib_main_t *vm, vlib_buffer_t *b, u32 index, mihomo_fakeip_res
     }
   mihomo_dns_result_t result = { 0 };
   u32 slot;
-  int rv = resolve (vm, mapping->resolver_id, mapping->name, &result, &slot);
+  int rv = mihomo_main.dns_resolve_slot (vm, mapping->resolver_id, mapping->name, &result, &slot);
   if (rv || result.state != MIHOMO_DNS_STATE_PENDING)
     {
       ip4_address_t real =
@@ -533,8 +520,9 @@ mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t 
   ip4_header_t *ip = vlib_buffer_get_current (b);
   mihomo_fakeip_result_t *mapping = batch->mappings + batch->count;
   if ((b->flow_id & 1) || mihomo_main.bindings[index].outbound != INDEX_INVALID ||
-      !mihomo_fakeip_conflict (fib, ip->dst_address, 32) || !hold || !release || !held_name ||
-      !resolve || hold (table, ip->dst_address, mapping))
+      !mihomo_fakeip_conflict (fib, ip->dst_address, 32) || !mihomo_main.fakeip_hold ||
+      !mihomo_main.fakeip_release || !mihomo_main.fakeip_held_name ||
+      !mihomo_main.dns_resolve_slot || mihomo_main.fakeip_hold (table, ip->dst_address, mapping))
     return MIHOMO_NEXT_DROP;
   binding->handle = mapping->handle;
   binding->fib = fib;
@@ -623,7 +611,7 @@ VLIB_NODE_FN (mihomo_fakeip_sched_node)
 	  if (policy && p->policy_generation == policy->generation && mihomo_fakeip_enabled (fib))
 	    result = finish_sniff (index, policy, rank, real, true);
 	  pool_put (worker->requests, p);
-	  session_decided (index, result, real);
+	  mihomo_main.session_decided (index, result, real);
 	  continue;
 	}
       vlib_buffer_t *b = vlib_get_buffer (vm, p->buffer);

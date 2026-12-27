@@ -6,8 +6,7 @@
 #include <vnet/ip/ip_types_api.h>
 #include <mihomo/mihomo.api_enum.h>
 
-static u16 mihomo_msg_id_base;
-#define REPLY_MSG_ID_BASE mihomo_msg_id_base
+#define REPLY_MSG_ID_BASE mihomo_main.msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
 static u8 *
@@ -290,10 +289,10 @@ vl_api_mihomo_domain_policy_dump_t_handler (vl_api_mihomo_domain_policy_dump_t *
 static clib_error_t *
 mihomo_api_init (vlib_main_t *vm)
 {
-  mihomo_msg_id_base = setup_message_id_table ();
+  mihomo_main.msg_id_base = setup_message_id_table ();
   /* Compile on the API main thread. Only publication needs the barrier. */
   vl_api_set_msg_thread_safe (vlibapi_get_main (),
-			      mihomo_msg_id_base + VL_API_MIHOMO_DOMAIN_TABLE_REPLACE, 1);
+			      mihomo_main.msg_id_base + VL_API_MIHOMO_DOMAIN_TABLE_REPLACE, 1);
   return 0;
 }
 

@@ -8,8 +8,12 @@
    and returns before the selected thread processes its interrupt. */
 static struct
 {
-  __typeof__ (mihomo_dns_resolve) *resolve;
-  __typeof__ (mihomo_dns_resolve_in) *resolve_in;
+  typeof (mihomo_dns_resolve) *resolve;
+  typeof (mihomo_dns_resolve_in) *resolve_in;
+  typeof (mihomo_fakeip_held_name) *held_name;
+  typeof (mihomo_fakeip_release) *release;
+  typeof (mihomo_fakeip_lookup) *lookup;
+  typeof (mihomo_fakeip_hold) *hold;
   u8 *name;
   u32 group, poll;
   bool pending;
@@ -80,29 +84,24 @@ mapping_command (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *c
   mihomo_fakeip_result_t result;
   if (held && unformat (input, "name"))
     {
-      __typeof__ (mihomo_fakeip_held_name) *held_name =
-	vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_held_name");
       char name[254];
-      if (!held_name || held_name (held, name))
+      if (!probe.held_name || probe.held_name (held, name))
 	return clib_error_return (0, "missing held name");
       vlib_cli_output (vm, "%s", name);
       return 0;
     }
   if (held && unformat (input, "release"))
     {
-      __typeof__ (mihomo_fakeip_release) *release =
-	vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_release");
-      if (!release)
+      if (!probe.release)
 	return clib_error_return (0, "missing release symbol");
-      release (held);
+      probe.release (held);
       held = 0;
       return 0;
     }
   bool hold = unformat (input, "hold");
   if ((hold && held) || !unformat (input, "%u %U", &table, unformat_ip4_address, &addr))
     return clib_error_return (0, "expected [hold] table address or release");
-  __typeof__ (mihomo_fakeip_lookup) *lookup = vlib_get_plugin_symbol (
-    "mihomo_dns_plugin.so", hold ? "mihomo_fakeip_hold" : "mihomo_fakeip_lookup");
+  typeof (mihomo_fakeip_lookup) *lookup = hold ? probe.hold : probe.lookup;
   if (!lookup || lookup (table, addr, &result))
     vlib_cli_output (vm, "missing");
   else
@@ -122,6 +121,10 @@ VLIB_CLI_COMMAND (mapping_probe_command, static) = {
 static clib_error_t *
 probe_init (vlib_main_t *vm)
 {
+  probe.held_name = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_held_name");
+  probe.release = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_release");
+  probe.lookup = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_lookup");
+  probe.hold = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_hold");
   probe.resolve = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_dns_resolve");
   probe.resolve_in = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_dns_resolve_in");
   if (!probe.resolve || !probe.resolve_in)

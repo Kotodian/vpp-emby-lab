@@ -8,6 +8,8 @@
 #include <vnet/fib/fib_table.h>
 #include <vlibapi/api_types.h>
 #include <mihomo/mihomo.api_types.h>
+#include <mihomo_dns/fakeip/fakeip.h>
+#include <mihomo_dns/resolve.h>
 
 /* Internal action outside the legacy API enum. */
 #define MIHOMO_ACTION_SESSION 3
@@ -86,10 +88,17 @@ typedef struct
   uword *outbound_by_name;
   mihomo_rule_t *rules;
   uword *rule_by_key;
+  u16 msg_id_base;
   fib_source_t source;
   dpo_type_t group_type;
   dpo_type_t rule_type;
   int (*session_get_dpo) (dpo_id_t *parent, const u8 *name);
+  void (*session_decided) (u32 index, int result, ip4_address_t dst);
+  typeof (mihomo_fakeip_reserved) *fakeip_reserved;
+  typeof (mihomo_fakeip_hold) *fakeip_hold;
+  typeof (mihomo_fakeip_release) *fakeip_release;
+  typeof (mihomo_fakeip_held_name) *fakeip_held_name;
+  typeof (mihomo_dns_resolve_slot) *dns_resolve_slot;
 } mihomo_main_t;
 
 extern mihomo_main_t mihomo_main;

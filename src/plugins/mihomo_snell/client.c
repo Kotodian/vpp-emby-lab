@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
-#include <vppinfra/mhash.h>
 #include <vpp/app/version.h>
 #include <mihomo_snell/snell.h>
 #include <vlibapi/api.h>
@@ -9,35 +8,28 @@
 #include <mihomo_snell/mihomo_snell.api_enum.h>
 #include <mihomo_snell/mihomo_snell.api_types.h>
 
-static u16 msg_id_base;
-static mhash_t config_by_name;
-#define REPLY_MSG_ID_BASE msg_id_base
+#define REPLY_MSG_ID_BASE snell_main.msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
-mihomo_wake_fn *snell_wake_pair;
-snell_config_t *snell_configs;
-snell_flow_t *snell_flows;
-snell_worker_t *snell_workers;
-u32 snell_ip4_lookup;
-static mihomo_session_stream_fn *set_stream;
-
-vlib_simple_counter_main_t snell_counters[] = {
-  [SNELL_OPENED] = { .stat_segment_name = "/mihomo/snell/opened" },
-  [SNELL_CLOSED] = { .stat_segment_name = "/mihomo/snell/closed" },
-  [SNELL_READY] = { .stat_segment_name = "/mihomo/snell/ready" },
-  [SNELL_ERRORS] = { .stat_segment_name = "/mihomo/snell/errors" },
-  [SNELL_TX] = { .stat_segment_name = "/mihomo/snell/tx-packets" },
-  [SNELL_RX] = { .stat_segment_name = "/mihomo/snell/rx-packets" },
-  [SNELL_BLOCKED] = { .stat_segment_name = "/mihomo/snell/blocked" },
-  [SNELL_DROPPED] = { .stat_segment_name = "/mihomo/snell/dropped" },
+snell_main_t snell_main = {
+  .counters = {
+    [SNELL_OPENED] = { .stat_segment_name = "/mihomo/snell/opened" },
+    [SNELL_CLOSED] = { .stat_segment_name = "/mihomo/snell/closed" },
+    [SNELL_READY] = { .stat_segment_name = "/mihomo/snell/ready" },
+    [SNELL_ERRORS] = { .stat_segment_name = "/mihomo/snell/errors" },
+    [SNELL_TX] = { .stat_segment_name = "/mihomo/snell/tx-packets" },
+    [SNELL_RX] = { .stat_segment_name = "/mihomo/snell/rx-packets" },
+    [SNELL_BLOCKED] = { .stat_segment_name = "/mihomo/snell/blocked" },
+    [SNELL_DROPPED] = { .stat_segment_name = "/mihomo/snell/dropped" },
+  },
 };
 
 static void
 prepare (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src, u16 sport,
 	 const ip4_address_t *dst, u16 dport)
 {
-  snell_config_t *cfg = pool_elt_at_index (snell_configs, config);
-  snell_flow_t *f = &snell_flows[id];
+  snell_config_t *cfg = pool_elt_at_index (snell_main.configs, config);
+  snell_flow_t *f = &snell_main.flows[id];
   f->config_index = config;
   f->client = *src;
   f->target = *dst;
@@ -51,7 +43,7 @@ prepare (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *sr
 static bool
 release (u32 id)
 {
-  snell_flow_t *f = &snell_flows[id];
+  snell_flow_t *f = &snell_main.flows[id];
   if (f->config_index == ~0u)
     return true;
   if (!snell_cancel (id))
@@ -77,9 +69,9 @@ static const mihomo_stream_vft_t vft = { .datagram = &datagram };
 static int
 initialize (void)
 {
-  if (!set_stream || !snell_wake_pair || !session_main_is_enabled ())
+  if (!snell_main.set_stream || !snell_main.wake_pair || !session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
-  if (snell_flows)
+  if (snell_main.flows)
     return 0;
   vnet_crypto_ctx_t *probe = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
   bool supported = probe->handlers[VNET_CRYPTO_OP_TYPE_ENCRYPT][VNET_CRYPTO_HANDLER_TYPE_SIMPLE] &&
@@ -88,18 +80,19 @@ initialize (void)
   if (!supported)
     return VNET_API_ERROR_INIT_FAILED;
   u32 workers = vlib_get_n_threads ();
-  vec_validate_aligned (snell_flows, workers * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (snell_main.flows, workers * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  mhash_init_c_string (&snell_main.config_by_name, sizeof (uword));
   snell_kdf_init ();
   /* Reserve crypto contexts under the configuration barrier, outside IO. */
-  for (u32 i = 1; i < vec_len (snell_flows); i++)
+  for (u32 i = 1; i < vec_len (snell_main.flows); i++)
     {
-      snell_flows[i].config_index = ~0u;
-      snell_flows[i].tx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
-      snell_flows[i].rx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
+      snell_main.flows[i].config_index = ~0u;
+      snell_main.flows[i].tx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
+      snell_main.flows[i].rx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
     }
-  vec_validate_aligned (snell_workers, workers - 1, CLIB_CACHE_LINE_BYTES);
-  for (u32 i = 0; i < ARRAY_LEN (snell_counters); i++)
-    vlib_validate_simple_counter (&snell_counters[i], 0);
+  vec_validate_aligned (snell_main.workers, workers - 1, CLIB_CACHE_LINE_BYTES);
+  for (u32 i = 0; i < ARRAY_LEN (snell_main.counters); i++)
+    vlib_validate_simple_counter (&snell_main.counters[i], 0);
   return 0;
 }
 
@@ -113,18 +106,18 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
   for (u32 i = n + 1; i < sizeof (mp->name); i++)
     if (mp->name[i])
       return VNET_API_ERROR_INVALID_VALUE;
-  uword *index = mhash_get (&config_by_name, mp->name);
-  snell_config_t *old = index ? pool_elt_at_index (snell_configs, *index) : 0;
+  uword *index = snell_main.flows ? mhash_get (&snell_main.config_by_name, mp->name) : 0;
+  snell_config_t *old = index ? pool_elt_at_index (snell_main.configs, *index) : 0;
   if (!mp->is_add)
     {
       if (!old)
 	return 0;
-      int rv = set_stream (name, 0, old - snell_configs);
+      int rv = snell_main.set_stream (name, 0, old - snell_main.configs);
       if (!rv)
 	{
 	  explicit_bzero (old, sizeof (*old));
-	  mhash_unset (&config_by_name, mp->name, 0);
-	  pool_put (snell_configs, old);
+	  mhash_unset (&snell_main.config_by_name, mp->name, 0);
+	  pool_put (snell_main.configs, old);
 	}
       return rv;
     }
@@ -152,14 +145,14 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
     return VNET_API_ERROR_INIT_FAILED;
   snell_config_t *cfg = old;
   if (!cfg)
-    pool_get_aligned (snell_configs, cfg, CLIB_CACHE_LINE_BYTES);
-  rv = set_stream (name, &vft, cfg - snell_configs);
+    pool_get_aligned (snell_main.configs, cfg, CLIB_CACHE_LINE_BYTES);
+  rv = snell_main.set_stream (name, &vft, cfg - snell_main.configs);
   if (!rv)
     *cfg = *next;
   else if (!old)
-    pool_put (snell_configs, cfg);
+    pool_put (snell_main.configs, cfg);
   if (!rv && !old)
-    mhash_set (&config_by_name, mp->name, cfg - snell_configs, 0);
+    mhash_set (&snell_main.config_by_name, mp->name, cfg - snell_main.configs, 0);
   return rv;
 }
 
@@ -184,7 +177,7 @@ vl_api_mihomo_snell_dump_t_handler (vl_api_mihomo_snell_dump_t *mp)
   snell_config_t *cfg;
   if (!rp)
     return;
-  pool_foreach (cfg, snell_configs)
+  pool_foreach (cfg, snell_main.configs)
     {
       REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_SNELL_DETAILS, rp, context, ({
 				  clib_memcpy_fast (rmp->name, cfg->name, sizeof (cfg->name));
@@ -200,16 +193,25 @@ vl_api_mihomo_snell_dump_t_handler (vl_api_mihomo_snell_dump_t *mp)
 static clib_error_t *
 snell_init (vlib_main_t *vm)
 {
-  set_stream = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
-  snell_wake_pair = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_wake_pair");
-  snell_ip4_lookup = vlib_get_node_by_name (vm, (u8 *) "ip4-lookup")->index;
-  mhash_init_c_string (&config_by_name, sizeof (uword));
-  msg_id_base = setup_message_id_table ();
-  my_api_main->msg_data[msg_id_base + VL_API_MIHOMO_SNELL_ADD_DEL].trace_enable = 0;
+  snell_main.set_stream =
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
+  snell_main.wake_pair =
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_wake_pair");
+  snell_main.ip4_lookup = vlib_get_node_by_name (vm, (u8 *) "ip4-lookup")->index;
   return 0;
 }
 
-VLIB_API_INIT_FUNCTION (snell_init);
+VLIB_INIT_FUNCTION (snell_init);
+
+static clib_error_t *
+snell_api_init (vlib_main_t *vm)
+{
+  snell_main.msg_id_base = setup_message_id_table ();
+  my_api_main->msg_data[snell_main.msg_id_base + VL_API_MIHOMO_SNELL_ADD_DEL].trace_enable = 0;
+  return 0;
+}
+
+VLIB_API_INIT_FUNCTION (snell_api_init);
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
   .description = "Mihomo Snell v6 UDP",

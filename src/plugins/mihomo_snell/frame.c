@@ -123,7 +123,7 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
   if (PREDICT_FALSE (seg.len < total))
     {
       /* GCM and profile interleaving require contiguous storage. */
-      snell_worker_t *worker = &snell_workers[s->thread_index];
+      snell_worker_t *worker = &snell_main.workers[s->thread_index];
       vec_validate_aligned (worker->scratch, total - 1, CLIB_CACHE_LINE_BYTES);
       out = worker->scratch;
     }
@@ -272,7 +272,7 @@ receive_packet (snell_flow_t *f, u8 *body, vlib_frame_t **batch)
   /* DF lets the normal IPv4 rewrite enforce the current route MTU. */
   vlib_buffer_push_ip4 (vm, b, &f->target, &f->client, IP_PROTOCOL_UDP, 0);
   if (!*batch)
-    *batch = vlib_get_frame_to_node (vm, snell_ip4_lookup);
+    *batch = vlib_get_frame_to_node (vm, snell_main.ip4_lookup);
   u32 *buffers = vlib_frame_vector_args (*batch);
   buffers[(*batch)->n_vectors++] = bi;
   return 1;
@@ -325,7 +325,7 @@ read_record (session_t *s, snell_flow_t *f, const snell_profile_t *p, vlib_frame
 static int
 handshake (session_t *s, u32 pair_index, const snell_config_t *cfg)
 {
-  snell_flow_t *f = &snell_flows[pair_index];
+  snell_flow_t *f = &snell_main.flows[pair_index];
   int rv;
   if (f->state == TX_KEY)
     {
@@ -367,8 +367,8 @@ handshake (session_t *s, u32 pair_index, const snell_config_t *cfg)
 int
 snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
 {
-  snell_flow_t *f = &snell_flows[id];
-  const snell_config_t *cfg = pool_elt_at_index (snell_configs, f->config_index);
+  snell_flow_t *f = &snell_main.flows[id];
+  const snell_config_t *cfg = pool_elt_at_index (snell_main.configs, f->config_index);
   svm_fifo_t *rx = s->rx_fifo;
   svm_fifo_unset_event (rx);
   /* Only the consumer moves head. New arrivals can change occupancy. */
@@ -388,9 +388,9 @@ snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity
   /* Publish earlier authenticated packets even if a later record failed. */
   if (batch)
     {
-      vlib_increment_simple_counter (&snell_counters[SNELL_RX], s->thread_index, 0,
+      vlib_increment_simple_counter (&snell_main.counters[SNELL_RX], s->thread_index, 0,
 				     batch->n_vectors);
-      vlib_put_frame_to_node (vlib_get_main (), snell_ip4_lookup, batch);
+      vlib_put_frame_to_node (vlib_get_main (), snell_main.ip4_lookup, batch);
     }
   if (status < 0)
     goto fail;
@@ -404,7 +404,7 @@ snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity
   if (f->state != READY)
     return 0;
   if (svm_fifo_max_dequeue_cons (rx))
-    snell_wake_pair (s->thread_index, id);
+    snell_main.wake_pair (s->thread_index, id);
   if (!payload)
     return 0;
   if (size > MAX_REQUEST - sizeof (udp_request_t))

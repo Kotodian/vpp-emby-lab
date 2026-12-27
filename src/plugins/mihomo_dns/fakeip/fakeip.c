@@ -4,13 +4,12 @@
 #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
-#include <vnet/plugin/plugin.h>
+#include <mihomo_dns/resolver.h>
 #include <vnet/ip/ip_interface.h>
 #include <mihomo_dns/fakeip/mihomo_fakeip.api_enum.h>
 #include <mihomo_dns/fakeip/mihomo_fakeip.api_types.h>
 
-static u16 msg_id_base;
-#define REPLY_MSG_ID_BASE msg_id_base
+#define REPLY_MSG_ID_BASE mihomo_dns_main.fakeip_msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
 typedef vl_api_mihomo_fakeip_pool_t config_t;
@@ -110,7 +109,6 @@ static vlib_simple_counter_main_t pins, unpins;
 #define REF_MASK	 (WAIT_FOR_RELEASE - 1)
 static __clib_aligned (CLIB_CACHE_LINE_BYTES)
 u32 released_head = ~0u;
-static int (*route) (bool, u32, ip4_address_t, u8);
 
 #define foreach_fakeip_counter(_)                                                                  \
   _ (allocated)                                                                                    \
@@ -566,7 +564,9 @@ configure (vl_api_mihomo_fakeip_config_t *mp)
 	  vlib_get_simple_counter (&unpins, m - mappings))
 	return VNET_API_ERROR_INSTANCE_IN_USE;
       addr.as_u32 = clib_host_to_net_u32 (m->base);
-      int rv = route ? route (false, cfg->table_id, addr, m->cfg.prefix_len) : 0;
+      int rv = mihomo_dns_main.fakeip_route ?
+		 mihomo_dns_main.fakeip_route (false, cfg->table_id, addr, m->cfg.prefix_len) :
+		 0;
       if (rv)
 	return rv;
       m->enabled = false;
@@ -608,20 +608,20 @@ configure (vl_api_mihomo_fakeip_config_t *mp)
   if (!m || total > (1u << 18))
     return VNET_API_ERROR_LIMIT_EXCEEDED;
   bool replace = m->enabled && (m->base != base || m->cfg.prefix_len != cfg->prefix_len);
-  if (route && (!m->enabled || replace))
+  if (mihomo_dns_main.fakeip_route && (!m->enabled || replace))
     {
       ip4_address_t old = { .as_u32 = clib_host_to_net_u32 (m->base) };
       if (replace)
 	{
-	  int rv = route (false, cfg->table_id, old, m->cfg.prefix_len);
+	  int rv = mihomo_dns_main.fakeip_route (false, cfg->table_id, old, m->cfg.prefix_len);
 	  if (rv)
 	    return rv;
 	}
-      int rv = route (true, cfg->table_id, addr, cfg->prefix_len);
+      int rv = mihomo_dns_main.fakeip_route (true, cfg->table_id, addr, cfg->prefix_len);
       if (rv)
 	{
 	  if (replace)
-	    route (true, cfg->table_id, old, m->cfg.prefix_len);
+	    mihomo_dns_main.fakeip_route (true, cfg->table_id, old, m->cfg.prefix_len);
 	  return rv;
 	}
     }
@@ -677,7 +677,7 @@ vl_api_mihomo_fakeip_dump_t_handler (vl_api_mihomo_fakeip_dump_t *mp)
 static clib_error_t *
 fakeip_api_init (vlib_main_t *vm)
 {
-  msg_id_base = setup_message_id_table ();
+  mihomo_dns_main.fakeip_msg_id_base = setup_message_id_table ();
   return 0;
 }
 
@@ -690,7 +690,6 @@ fakeip_start (vlib_main_t *vm)
      different workers. Only the configuration barrier compares totals. */
   vlib_validate_simple_counter (&pins, ARRAY_LEN (mappings) - 1);
   vlib_validate_simple_counter (&unpins, ARRAY_LEN (mappings) - 1);
-  route = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_route");
 #define _(name)                                                                                    \
   name.stat_segment_name = "/mihomo/fakeip/" #name;                                                \
   vlib_validate_simple_counter (&name, ARRAY_LEN (mappings) - 1);

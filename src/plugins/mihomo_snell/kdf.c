@@ -23,18 +23,18 @@ static vlib_node_registration_t kdf_process;
 void
 snell_kdf_init (void)
 {
-  clib_interrupt_init (&pending, vec_len (snell_flows));
+  clib_interrupt_init (&pending, vec_len (snell_main.flows));
 }
 
 static void
 derive (u32 pair_index)
 {
-  snell_flow_t *f = &snell_flows[pair_index];
+  snell_flow_t *f = &snell_main.flows[pair_index];
   if (clib_atomic_load_acq_n (&f->kdf_state) == KDF_PENDING)
     {
       /* The pair pins the outbound through release. Resolve the pool index
 	 on main and finish using the configuration before yielding. */
-      const snell_config_t *cfg = pool_elt_at_index (snell_configs, f->config_index);
+      const snell_config_t *cfg = pool_elt_at_index (snell_main.configs, f->config_index);
       clib_thread_index_t thread_index = f->thread_index;
       bool failed = f->state == TX_KEY &&
 		    getrandom (f->salt, sizeof (f->salt), GRND_NONBLOCK) != sizeof (f->salt);
@@ -47,7 +47,7 @@ derive (u32 pair_index)
       /* The TCP owner can consume or release the flow immediately after publication. */
       if (clib_atomic_bool_cmp_and_swap (&f->kdf_state, KDF_PENDING, result))
 	{
-	  snell_wake_pair (thread_index, pair_index);
+	  snell_main.wake_pair (thread_index, pair_index);
 	  return;
 	}
     }
@@ -57,7 +57,7 @@ derive (u32 pair_index)
   ASSERT (clib_atomic_load_acq_n (&f->kdf_state) == KDF_CANCELLED);
   explicit_bzero (f->key, sizeof (f->key));
   clib_atomic_store_rel_n (&f->kdf_state, KDF_IDLE);
-  snell_wake_pair (mihomo_pair_owner (pair_index), pair_index);
+  snell_main.wake_pair (mihomo_pair_owner (pair_index), pair_index);
 }
 
 /* Marshal indices on main without the worker barrier taken by the
@@ -110,7 +110,7 @@ VLIB_REGISTER_NODE (kdf_process, static) = {
 int
 snell_derive_key (u32 pair_index)
 {
-  snell_flow_t *f = &snell_flows[pair_index];
+  snell_flow_t *f = &snell_main.flows[pair_index];
   u16 state = clib_atomic_load_acq_n (&f->kdf_state);
   if (state == KDF_IDLE)
     {
@@ -138,7 +138,7 @@ snell_derive_key (u32 pair_index)
 bool
 snell_cancel (u32 pair_index)
 {
-  snell_flow_t *f = &snell_flows[pair_index];
+  snell_flow_t *f = &snell_main.flows[pair_index];
   if (clib_atomic_load_acq_n (&f->kdf_state) == KDF_IDLE)
     return true;
   u16 state = clib_atomic_cmp_and_swap (&f->kdf_state, KDF_PENDING, KDF_CANCELLED);

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_dns/resolver.h>
+#include <mihomo_dns/policy.h>
 #include <vnet/plugin/plugin.h>
 #include <vlib/unix/plugin.h>
 #include <vpp/app/version.h>
@@ -144,6 +144,13 @@ validate_resolver (dns_resolver_t *resolver, bool *datagrams)
 int
 dns_configure (dns_resolver_t *resolvers, u32 capacity)
 {
+  dns_policy_t empty = {};
+  return dns_configure_policy (resolvers, capacity, &empty);
+}
+
+int
+dns_configure_policy (dns_resolver_t *resolvers, u32 capacity, dns_policy_t *policy)
+{
   dns_main_t *dm = &mihomo_dns_main;
   bool datagrams = false;
   u8 changed = 0;
@@ -159,7 +166,13 @@ dns_configure (dns_resolver_t *resolvers, u32 capacity)
     }
   if (capacity != dm->capacity)
     changed = 0xff;
-  if (!changed)
+  /* Requests are cached by logical resolver, while transport queues
+     belong to the selected peer. Retire both ends of a changed route. */
+  u8 dependencies = dns_policy.dependencies | policy->dependencies;
+  bool changed_policy = !dns_policy_equal (&dns_policy, policy);
+  if (changed_policy || (changed & dependencies))
+    changed |= dependencies;
+  if (!changed && !changed_policy)
     return 0;
 
   if (!dm->workers)
@@ -192,6 +205,10 @@ dns_configure (dns_resolver_t *resolvers, u32 capacity)
 	dm->resolvers[i] = resolvers[i];
 	resolvers[i].endpoints = 0;
       }
+  dns_policy_free (&dns_policy);
+  dns_policy = *policy;
+  *policy = (dns_policy_t){};
+  dns_policy_published ();
   dm->owners = owners;
   dm->capacity = capacity;
   dm->datagrams = datagrams;

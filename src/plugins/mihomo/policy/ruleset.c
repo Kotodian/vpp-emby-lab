@@ -18,7 +18,7 @@ enum
    The live domain keys and policy rows belong to the native tables. */
 typedef struct
 {
-  u64 generation, charge;
+  u64 charge;
   u32 id, domain_id;
   domain_slot_t *prefixes;
 } ruleset_t;
@@ -36,7 +36,9 @@ typedef struct
 
 static ruleset_t *sets;
 static upload_t *uploads;
-static u64 serial;
+/* Main owns one read cursor per API client. A publication invalidates
+   readers of the affected table before they can copy another row. */
+static uword *readers;
 static uword resident_limit = 64 << 20, peak_limit = 96 << 20;
 static u64 resident, staging, peak, failures, reclaimed;
 static u32 current_stat, peak_stat, failure_stat, reclaim_stat, staging_stat;
@@ -126,13 +128,18 @@ ruleset_get (vl_api_mihomo_ruleset_get_t *mp, vl_api_mihomo_ruleset_get_reply_t 
   if (!mp->table_id || mp->table_id == ~0 || mp->limit > RULESET_PAGE ||
       (mp->limit && (mp->stream_id < KEYS || mp->stream_id > PREFIXES)))
     return VNET_API_ERROR_INVALID_VALUE;
-  if (mp->generation && (!set || set->generation != mp->generation))
-    return VNET_API_ERROR_RSRC_IN_USE;
+  if (!mp->stream_id && !mp->offset && !mp->limit)
+    hash_set (readers, mp->client_index, mp->table_id);
+  else
+    {
+      uword *table = hash_get (readers, mp->client_index);
+      if (!table || *table != mp->table_id)
+	return VNET_API_ERROR_RSRC_IN_USE;
+    }
   domain_policy_t *p = live_policy (set);
   u32 end = length (set, p, mp->stream_id);
   if (mp->offset > end)
     return VNET_API_ERROR_INVALID_VALUE;
-  reply->generation = set ? set->generation : 0;
   reply->domain_table_id = set ? set->domain_id : 0;
   reply->domain_count = length (set, p, KEYS);
   reply->policy_count = length (set, p, POLICY);
@@ -167,11 +174,11 @@ ruleset_get (vl_api_mihomo_ruleset_get_t *mp, vl_api_mihomo_ruleset_get_reply_t 
 static upload_t *
 find_upload (u32 client, u64 handle)
 {
-  upload_t *u;
-  pool_foreach (u, uploads)
-    if (u->client == client && u->handle == handle)
-      return u;
-  return 0;
+  u32 index = (u32) handle - 1;
+  if (index >= vec_len (uploads) || pool_is_free_index (uploads, index))
+    return 0;
+  upload_t *u = pool_elt_at_index (uploads, index);
+  return u->client == client && u->handle == handle ? u : 0;
 }
 
 static void
@@ -208,6 +215,7 @@ release (upload_t *u, bool published)
 static clib_error_t *
 ruleset_reap (u32 client)
 {
+  hash_unset (readers, client);
   upload_t *u;
   pool_foreach (u, uploads)
     if (u->client == client)
@@ -222,11 +230,21 @@ ruleset_expire (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *frame)
 {
   while (1)
     {
-      vlib_process_suspend (vm, 1);
+      f64 now = vlib_time_now (vm);
+      f64 next = now + RULESET_IDLE;
       upload_t *u;
       pool_foreach (u, uploads)
-	if (vlib_time_now (vm) >= u->expires)
-	  release (u, false);
+	{
+	  if (now >= u->expires)
+	    release (u, false);
+	  else
+	    next = clib_min (next, u->expires);
+	}
+      if (pool_elts (uploads))
+	vlib_process_wait_for_event_or_clock (vm, next - now);
+      else
+	vlib_process_wait_for_event (vm);
+      vlib_process_get_events (vm, 0);
     }
   return 0;
 }
@@ -240,18 +258,53 @@ VLIB_REGISTER_NODE (ruleset_expiry_node) = {
 /* Charge shared FIB pools by logical occupancy. Reserve the native entry,
    source, child, LB and vector slots up front, then charge variable strings
    and the measured HS database/scratch sizes as they become known. */
-int
-ruleset_check_budget (u64 replaced, u64 next, u64 temporary)
+static int
+check_limits (u64 final, u64 transient)
 {
-  u64 growth = next > replaced ? next - replaced : 0;
-  if (resident - replaced + next > resident_limit ||
-      resident + staging + temporary + growth > peak_limit)
+  if (final > resident_limit || resident + staging + transient > peak_limit)
     {
       failures++;
       account ();
       return VNET_API_ERROR_LIMIT_EXCEEDED;
     }
   return 0;
+}
+
+int
+ruleset_check_budget (u64 replaced, u64 next, u64 temporary)
+{
+  u64 growth = next > replaced ? next - replaced : 0;
+  return check_limits (resident - replaced + next, temporary + growth);
+}
+
+/* FIB slots can be reused during publication. A freshly compiled program
+   must coexist with the old one and is already part of the final charge. */
+int
+ruleset_check_publish (u64 replaced, u64 next, u64 temporary, domain_table_t *old,
+		       domain_table_t *table)
+{
+  u64 program = domain_private_program_bytes (table);
+  u64 growth = next > replaced ? next - replaced : 0;
+  u64 final = resident - replaced - domain_private_program_bytes (old) + next + program;
+  u64 transient = temporary + growth + program;
+  int rv = check_limits (final, transient);
+  if (!rv)
+    peak = clib_max (peak, resident + staging + transient);
+  return rv;
+}
+
+/* Synchronous compile work is owned by main. It cannot overlap another
+   upload callback, but all open uploads and live tables still count. */
+int
+ruleset_check_workspace (u64 bytes)
+{
+  int rv = ruleset_check_budget (0, 0, bytes);
+  if (!rv && resident + staging + bytes > peak)
+    {
+      peak = resident + staging + bytes;
+      vlib_stats_set_gauge (peak_stat, peak);
+    }
+  return rv;
 }
 
 void
@@ -285,7 +338,8 @@ ruleset_begin (vl_api_mihomo_ruleset_begin_t *mp, u64 *handle)
       mp->fib_count > RULESET_MAX)
     return VNET_API_ERROR_INVALID_VALUE;
   ruleset_t *old = lookup (mp->table_id);
-  if (mp->generation != (old ? old->generation : 0) ||
+  uword *table = hash_get (readers, mp->client_index);
+  if (!table || *table != mp->table_id ||
       (old && old->domain_id && mp->domain_count && old->domain_id != mp->domain_table_id))
     return VNET_API_ERROR_RSRC_IN_USE;
   upload_t *u;
@@ -304,6 +358,8 @@ ruleset_begin (vl_api_mihomo_ruleset_begin_t *mp, u64 *handle)
   u64 charge = RULESET_DOMAIN_BYTES * mp->domain_count + RULESET_POLICY_BYTES * mp->policy_count +
 	       RULESET_FIB_BYTES * mp->fib_count;
   u64 temp = 1024 + 96ULL * mp->domain_count + 32ULL * mp->policy_count + 80ULL * mp->fib_count;
+  /* Reserve both publication bitmaps, including a full withdrawal. */
+  temp += (mp->fib_count + (old ? vec_len (old->prefixes) : 0) + 7) / 8;
   if (mp->domain_count)
     {
       charge += RULESET_INDEX_BYTES;
@@ -324,7 +380,9 @@ ruleset_begin (vl_api_mihomo_ruleset_begin_t *mp, u64 *handle)
     }
   if (mp->fib_count)
     vec_alloc (u->prefixes, mp->fib_count);
-  *handle = u->handle = ++serial;
+  if (pool_elts (uploads) == 1)
+    vlib_process_signal_event (vlib_get_main (), ruleset_expiry_node.index, 1, 0);
+  *handle = u->handle = ((u64) mp->context << 32) | (1 + (u - uploads));
   return 0;
 }
 
@@ -389,7 +447,7 @@ append_row (upload_t *u, u8 stream, vl_api_mihomo_ruleset_entry_t *row, ruleset_
       u64 prefix = ((u64) slot.len << 32) | slot.address.as_u32;
       if (slot.kind != DOMAIN_IP || hash_get (u->seen, prefix))
 	return VNET_API_ERROR_INVALID_VALUE;
-      hash_set (u->seen, prefix, 1);
+      hash_set (u->seen, prefix, vec_len (u->prefixes));
       vec_add1 (u->prefixes, slot);
     }
   else
@@ -509,42 +567,62 @@ prepare (upload_t *u, ruleset_t *old)
   return rv ? rv : domain_compile (&u->table);
 }
 
-/* All fallible input checks precede the barrier. The native IPv4 helper
-   skips an already-installed prefix with the same group. */
+/* Compare the two projections on main before stopping workers. The upload
+   hash maps each unique prefix to its row, independent of row order. */
 static void
 publish (upload_t *u, ruleset_t *set, u64 removed, u64 added)
 {
-  u64 growth = added > removed ? added - removed : 0;
-  peak = clib_max (peak, resident + staging + growth);
+  u32 n_old = vec_len (set->prefixes), n_new = vec_len (u->prefixes);
+  uword *deletes = 0, *updates = 0;
+  if (n_new)
+    updates = clib_bitmap_set_region (updates, 0, 1, n_new);
+  for (u32 i = 0; i < n_old; i++)
+    {
+      domain_slot_t *e = set->prefixes + i;
+      uword *row = hash_get (u->seen, ((u64) e->len << 32) | e->address.as_u32);
+      if (!row)
+	deletes = clib_bitmap_set (deletes, i, 1);
+      else if (u->prefixes[*row].group == e->group)
+	clib_bitmap_set_no_check (updates, *row, 0);
+    }
   vlib_main_t *vm = vlib_get_main ();
+  domain_table_t retired = {};
   vlib_worker_thread_barrier_sync (vm);
   /* The last old prefix may be the last reference to this IPv4 FIB. */
   fib_table_lock (u->policy.fib, FIB_PROTOCOL_IP4, mihomo_main.source);
-  domain_slot_t *e;
-  vec_foreach (e, set->prefixes)
-    if (!hash_get (u->seen, ((u64) e->len << 32) | e->address.as_u32))
-      {
-	mihomo_rule_key_t key = { set->id, e->address, e->len };
-	int rv = mihomo_fib_rule_add_del (false, key, 0);
-	ASSERT (!rv);
-      }
-  vec_foreach (e, u->prefixes)
+  uword i;
+  clib_bitmap_foreach (i, deletes)
     {
+      domain_slot_t *e = set->prefixes + i;
+      mihomo_rule_key_t key = { set->id, e->address, e->len };
+      int rv = mihomo_fib_rule_add_del (false, key, 0);
+      ASSERT (!rv);
+    }
+  clib_bitmap_foreach (i, updates)
+    {
+      domain_slot_t *e = u->prefixes + i;
       mihomo_rule_key_t key = { set->id, e->address, e->len };
       int rv = mihomo_fib_rule_add_del (true, key, mihomo_group_get (e->group)->name);
       ASSERT (!rv);
     }
   if (!u->table.index)
     u->table.id = set->domain_id;
-  domain_publish (&u->table, &u->policy);
+  domain_publish (&u->table, &u->policy, &retired);
   fib_table_unlock (u->policy.fib, FIB_PROTOCOL_IP4, mihomo_main.source);
   vlib_worker_thread_barrier_release (vm);
+  domain_free_table (&retired);
+  clib_bitmap_free (deletes);
+  clib_bitmap_free (updates);
   vec_free (set->prefixes);
   resident = resident - removed + added;
   set->charge = u->charge;
   set->prefixes = u->prefixes;
   set->domain_id = u->table.index ? u->table.id : 0;
-  set->generation = ++serial;
+  hash_pair_t *reader;
+  hash_foreach_pair (reader, readers, ({
+		       if (reader->value[0] == set->id)
+			 reader->value[0] = 0;
+		     }));
   if (!set->charge)
     vec_del1 (sets, set - sets);
 }
@@ -565,10 +643,11 @@ ruleset_finish (u32 client, u64 handle, bool commit)
 	{
 	  /* Another table may have committed since our last append. */
 	  domain_policy_t *p = live_policy (old);
-	  u64 removed = (old ? old->charge : 0) +
-			domain_private_program_bytes (p ? domain_tables + p->table_index : 0);
+	  domain_table_t *prior = p ? domain_tables + p->table_index : 0;
+	  u64 charge = old ? old->charge : 0;
+	  u64 removed = charge + domain_private_program_bytes (prior);
 	  u64 bytes = domain_private_program_bytes (&u->table);
-	  rv = ruleset_check_budget (removed, u->charge + bytes, bytes);
+	  rv = ruleset_check_publish (charge, u->charge, 0, prior, &u->table);
 	  if (!rv)
 	    {
 	      if (!old)

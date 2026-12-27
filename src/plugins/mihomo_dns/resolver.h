@@ -57,6 +57,7 @@ typedef struct __clib_aligned (32)
   u16 id, prev, next;
   u8 state, resolver_id, upstream, attempts;
   bool stream;
+  u8 fallback;
 }
 dns_entry_t;
 
@@ -80,6 +81,8 @@ STATIC_ASSERT_OFFSET_OF (dns_worker_t, entries, 0);
 STATIC_ASSERT (sizeof (dns_worker_t) % CLIB_CACHE_LINE_BYTES == 0, "worker stride");
 
 #define foreach_dns_counter(_)                                                                     \
+  _ (policy_hits)                                                                                  \
+  _ (fallback_queries)                                                                             \
   _ (queries)                                                                                      \
   _ (joined)                                                                                       \
   _ (hits)                                                                                         \
@@ -110,9 +113,9 @@ typedef struct
 
 typedef struct
 {
-  u32 table_id, generation;
+  u32 table_id;
   u8 resolver_id;
-  bool fakeip;
+  bool fakeip, enabled;
 } dns_intercept_t;
 
 typedef struct

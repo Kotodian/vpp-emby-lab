@@ -54,10 +54,10 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         return ok(api.mihomo_ruleset_get(table_id=101, **kwargs))
 
     def begin(n, m, f):
+        get()
         return ok(
             api.mihomo_ruleset_begin(
                 table_id=101,
-                generation=get().generation,
                 domain_table_id=101 if n else 0,
                 domain_count=n,
                 policy_count=m,
@@ -112,7 +112,7 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         assert not list(api.mihomo_domain_policy_dump())
         assert not list(api.mihomo_rule_dump())
         assert api.mihomo_fib_rule_add_del(table_id=101, prefix="0.0.0.0/0").retval < 0
-        current = get().generation
+        current = get().domain_count
         assert get(stream_id=2, offset=65536, limit=1).entries[0].domain_index == 65536
         assert get(stream_id=1, offset=size - 1, limit=32).count == 1
 
@@ -139,7 +139,7 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         handle = begin(size, size + 3, 2)
         copy_all(handle)
         commit(handle)
-        assert get().generation == current
+        assert get().domain_count == current
         measure("equivalent")
         handle = begin(size, size + 3, 2)
         assert api.mihomo_ruleset_commit(handle=handle).retval < 0
@@ -164,14 +164,13 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         assert (
             api.mihomo_ruleset_begin(
                 table_id=101,
-                generation=current,
                 domain_table_id=101,
                 domain_count=200000,
                 policy_count=200001,
             ).retval
             < 0
         )
-        assert get().generation == current
+        assert get().domain_count == current
         stats.refresh()
         assert stats["/mihomo/rules/staging-bytes"] == 0
         assert stats["/mihomo/rules/allocation-failures"] > 0
@@ -181,7 +180,7 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         client.disconnect()
         client.connect("rules-reconnect")
         api = client.api
-        assert get().generation == current
+        assert get().domain_count == current
         stats.refresh()
         assert stats["/mihomo/rules/staging-bytes"] == 0
         measure("reconnect")
@@ -194,7 +193,8 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         measure("head staged")
         commit(handle)
         measure("head commit")
-        assert api.mihomo_ruleset_get(table_id=101, generation=current).retval < 0
+        assert api.mihomo_ruleset_get(table_id=101, stream_id=1, limit=1).retval < 0
+        assert get().domain_count == current + 1
         packet(fake, 904)
         forwarded(904)
         packet(fake, 905, 5102)
@@ -223,6 +223,7 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
                 )
             append(handle, 3, 0, count=2)
             commit(handle)
+            assert get().domain_count == new
             assert (
                 get(stream_id=2, offset=pos + 1, limit=1).entries[0].domain_index
                 == pos + 1
@@ -242,6 +243,7 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         handles = []
         count = 90016
         for table in (101, 102):
+            ok(api.mihomo_ruleset_get(table_id=table))
             handle = ok(
                 api.mihomo_ruleset_begin(
                     table_id=table,

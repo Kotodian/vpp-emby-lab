@@ -2,6 +2,7 @@
 add_vpp_plugin(mihomo_dns
   SOURCES
   api.c
+  policy.c
   intercept.c
   fakeip/fakeip.c
   resolver.c

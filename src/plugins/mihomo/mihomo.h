@@ -45,7 +45,7 @@ typedef struct
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
-  u32 position;
+  u32 position, stateless_position;
 } mihomo_cursor_t;
 STATIC_ASSERT_SIZEOF (mihomo_cursor_t, CLIB_CACHE_LINE_BYTES);
 
@@ -101,7 +101,7 @@ typedef struct
 typedef struct
 {
   index_t outbound;
-  u32 sniff_generation;
+  u32 sniff_slot;
 } mihomo_flow_binding_t;
 STATIC_ASSERT_SIZEOF (mihomo_flow_binding_t, 8);
 
@@ -115,6 +115,7 @@ typedef struct
   /* Keep lifecycle refs unnamed and private to avoid stats segment resets.
      SFDP owners update their own row. Read totals under the worker barrier. */
   vlib_simple_counter_main_t flow_refs;
+  vlib_combined_counter_main_t traffic;
   mihomo_group_t *groups;
   uword *group_by_name;
   mihomo_outbound_t *outbounds;

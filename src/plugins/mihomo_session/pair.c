@@ -12,6 +12,31 @@
    producer grows the allocation, while the published length is zero. */
 static u8 **payloads[2];
 
+#define PAIR_BLOCK_SIZE (16 << 10)
+
+enum
+{
+  PAIR_ACCEPTS,
+  PAIR_RELEASES,
+  PAIR_BLOCKED,
+  PAIR_FORWARDED,
+  PAIR_FULL,
+};
+
+static vlib_simple_counter_main_t pair_counters[] = {
+  [PAIR_ACCEPTS] = { .stat_segment_name = "/mihomo/session/accepted" },
+  [PAIR_RELEASES] = { .stat_segment_name = "/mihomo/session/released" },
+  [PAIR_BLOCKED] = { .stat_segment_name = "/mihomo/session/blocked" },
+  [PAIR_FORWARDED] = { .stat_segment_name = "/mihomo/session/forwarded-bytes" },
+  [PAIR_FULL] = { .stat_segment_name = "/mihomo/session/full" },
+};
+
+static_always_inline void
+pair_count (u32 counter, u32 amount)
+{
+  vlib_increment_simple_counter (&pair_counters[counter], vlib_get_thread_index (), 0, amount);
+}
+
 typedef struct
 {
   u32 capacity;
@@ -203,6 +228,8 @@ pair_init (void)
 {
   mihomo_session_main_t *sm = &mihomo_session_main;
   u32 n = vlib_get_n_threads ();
+  for (u32 i = 0; i < ARRAY_LEN (pair_counters); i++)
+    vlib_validate_simple_counter (&pair_counters[i], 0);
   vec_validate_aligned (sm->workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
   for (u32 side = 0; side < 2; side++)
@@ -264,7 +291,7 @@ pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index)
     }
   if (!vec_len (w->free_slots))
     {
-      w->full++;
+      pair_count (PAIR_FULL, 1);
       return 0;
     }
   u32 id = vec_pop (w->free_slots);
@@ -549,7 +576,7 @@ accept_session (session_t *s)
       sfdp_session_at_index (p->flow_index)->state = SFDP_SESSION_STATE_ESTABLISHED;
       set_timeout (p, SFDP_TIMEOUT_INDEX (ESTABLISHED));
     }
-  sm->workers[s->thread_index].accepted++;
+  pair_count (PAIR_ACCEPTS, 1);
   p->state = PAIR_ACCEPTED;
   s->session_state = SESSION_STATE_READY;
   if (p->outbound_index && !p->udp)
@@ -751,7 +778,7 @@ cleanup (session_t *s, session_cleanup_ntf_t ntf)
       p->client = SESSION_INVALID_HANDLE;
       if (p->state == PAIR_ACCEPTED)
 	{
-	  sm->workers[s->thread_index].released++;
+	  pair_count (PAIR_RELEASES, 1);
 	  p->state = PAIR_RELEASED;
 	}
       else
@@ -791,6 +818,25 @@ wake_peer (u32 id, bool active)
     wake_upstream (id);
 }
 
+/* Reuse only full stream blocks on the current worker. A published block
+   belongs to its pair until the consumer has acknowledged the last byte. */
+static_always_inline u8 *
+take_block (ingress_worker_t *w)
+{
+  if (w->n_spare)
+    return w->spare[--w->n_spare];
+  return clib_mem_alloc_aligned (PAIR_BLOCK_SIZE, CLIB_CACHE_LINE_BYTES);
+}
+
+static_always_inline void
+put_block (ingress_worker_t *w, u8 *data, u32 capacity)
+{
+  if (capacity == PAIR_BLOCK_SIZE && w->n_spare < ARRAY_LEN (w->spare))
+    w->spare[w->n_spare++] = data;
+  else
+    clib_mem_free (data);
+}
+
 static_always_inline u8 *
 ensure_payload (u32 id, bool active, u32 n)
 {
@@ -798,10 +844,13 @@ ensure_payload (u32 id, bool active, u32 n)
   u8 **data = &payloads[active][id - 1];
   if (PREDICT_FALSE (n > progress->capacity))
     {
+      ingress_worker_t *w = &mihomo_session_main.workers[vlib_get_thread_index ()];
       if (*data)
-	clib_mem_free (*data);
+	put_block (w, *data, progress->capacity);
       progress->capacity = max_pow2 (n);
-      *data = clib_mem_alloc_aligned (progress->capacity, CLIB_CACHE_LINE_BYTES);
+      *data = progress->capacity == PAIR_BLOCK_SIZE ?
+		take_block (w) :
+		clib_mem_alloc_aligned (progress->capacity, CLIB_CACHE_LINE_BYTES);
     }
   return *data;
 }
@@ -827,7 +876,7 @@ read_block (session_t *s, u32 id, bool active)
       return;
     }
 
-  u32 n = clib_min (available, 16384);
+  u32 n = clib_min (available, PAIR_BLOCK_SIZE);
   if (p->udp)
     {
       session_dgram_pre_hdr_t hdr;
@@ -867,7 +916,6 @@ write_block (session_t *s, u32 id, bool active)
   session_pair_t *p = &pairs[id];
   pair_side_t *in = &p->sides[!active];
   pair_side_t *side = &p->sides[active];
-  ingress_worker_t *w = &mihomo_session_main.workers[s->thread_index];
   svm_fifo_t *tx = s->tx_fifo;
   u32 length = clib_atomic_load_acq_n (&p->length[!active]);
   if (length)
@@ -877,7 +925,7 @@ write_block (session_t *s, u32 id, bool active)
       u32 space = svm_fifo_max_enqueue_prod (tx);
       if (!space || (p->udp && space < remaining))
 	{
-	  w->blocked++;
+	  pair_count (PAIR_BLOCKED, 1);
 	  svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
 	  return;
 	}
@@ -889,7 +937,7 @@ write_block (session_t *s, u32 id, bool active)
 	  return;
 	}
       progress->offset += n;
-      w->forwarded += n - (p->udp ? sizeof (session_dgram_hdr_t) : 0);
+      pair_count (PAIR_FORWARDED, n - (p->udp ? sizeof (session_dgram_hdr_t) : 0));
       if (!active)
 	set_timeout (p, p->udp ? SFDP_TIMEOUT_INDEX (ESTABLISHED) :
 				 SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
@@ -901,7 +949,7 @@ write_block (session_t *s, u32 id, bool active)
 	}
       if (progress->offset < length)
 	{
-	  w->blocked++;
+	  pair_count (PAIR_BLOCKED, 1);
 	  svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
 	  return;
 	}
@@ -950,8 +998,7 @@ service_stream (u32 id)
       if (n < 0)
 	goto close;
       progress->offset += n;
-      ingress_worker_t *w = &mihomo_session_main.workers[vlib_get_thread_index ()];
-      w->forwarded += n;
+      pair_count (PAIR_FORWARDED, n);
       if (progress->offset == length)
 	{
 	  progress->offset = 0;
@@ -959,12 +1006,19 @@ service_stream (u32 id)
 	  wake (mihomo_pair_owner (id), id);
 	}
       else
-	w->blocked++;
+	pair_count (PAIR_BLOCKED, 1);
     }
   if (!clib_atomic_load_acq_n (&p->length[1]))
     {
-      u8 *data = ensure_payload (id, true, 16384);
-      int n = vft->read (id, data, p->progress[1].capacity);
+      u8 *data = ensure_payload (id, true, PAIR_BLOCK_SIZE);
+      int n = vft->read (id, data, PAIR_BLOCK_SIZE);
+      if (n <= 0)
+	{
+	  ingress_worker_t *w = &mihomo_session_main.workers[vlib_get_thread_index ()];
+	  put_block (w, data, p->progress[1].capacity);
+	  payloads[1][id - 1] = 0;
+	  p->progress[1].capacity = 0;
+	}
       if (n < 0)
 	goto close;
       if (n)
@@ -1035,12 +1089,12 @@ service_side (u32 id, session_handle_t sh, bool active)
 	cancel_pair (id);
       else if (length && rv)
 	{
-	  sm->workers[s->thread_index].forwarded += length - header;
+	  pair_count (PAIR_FORWARDED, length - header);
 	  clib_atomic_store_rel_n (&p->length[0], 0);
 	  wake (mihomo_pair_owner (id), id);
 	}
       else if (length)
-	sm->workers[s->thread_index].blocked++;
+	pair_count (PAIR_BLOCKED, 1);
       return;
     }
   read_block (s, id, active);
@@ -1116,7 +1170,8 @@ service_owner (u32 id)
     for (int i = 0; i < 2; i++)
       if (payloads[i][id - 1])
 	{
-	  clib_mem_free (payloads[i][id - 1]);
+	  put_block (&mihomo_session_main.workers[mihomo_pair_owner (id)], payloads[i][id - 1],
+		     p->progress[i].capacity);
 	  payloads[i][id - 1] = 0;
 	}
   if (!p->udp && p->outbound_index)
@@ -1193,6 +1248,12 @@ void
 pair_show (vlib_main_t *vm, u32 thread)
 {
   ingress_worker_t *w = &mihomo_session_main.workers[thread];
+  vlib_cli_output (vm, "thread %u accepted %llu released %llu", thread,
+		   pair_counters[PAIR_ACCEPTS].counters[thread][0],
+		   pair_counters[PAIR_RELEASES].counters[thread][0]);
   vlib_cli_output (vm, "thread %u pairs %u blocked %llu forwarded %llu full %llu", thread,
-		   PAIRS_PER_WORKER - vec_len (w->free_slots), w->blocked, w->forwarded, w->full);
+		   PAIRS_PER_WORKER - vec_len (w->free_slots),
+		   pair_counters[PAIR_BLOCKED].counters[thread][0],
+		   pair_counters[PAIR_FORWARDED].counters[thread][0],
+		   pair_counters[PAIR_FULL].counters[thread][0]);
 }

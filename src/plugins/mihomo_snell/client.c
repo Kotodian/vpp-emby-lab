@@ -226,6 +226,10 @@ static clib_error_t *
 snell_api_init (vlib_main_t *vm)
 {
   snell_main.msg_id_base = setup_message_id_table ();
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+			      snell_main.msg_id_base + VL_API_MIHOMO_SNELL_MATCHES, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+			      snell_main.msg_id_base + VL_API_MIHOMO_SNELL_DUMP, 1);
   my_api_main->msg_data[snell_main.msg_id_base + VL_API_MIHOMO_SNELL_ADD_DEL].trace_enable = 0;
   my_api_main->msg_data[snell_main.msg_id_base + VL_API_MIHOMO_SNELL_MATCHES].trace_enable = 0;
   return 0;

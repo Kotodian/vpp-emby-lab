@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_dns/resolver.h>
+#include <mihomo_dns/policy.h>
 #include <dns/dns_packet.h>
 static inline u8
 dns_lower (u8 c)
@@ -94,7 +94,8 @@ read_name (const u8 *msg, u32 size, u32 pos, u8 *out)
 /* Follow in-answer CNAMEs in wire order and cap the first A's TTL by
    the shortest alias lifetime. Ignore unrelated owners and glue. */
 static int
-answer (const u8 *msg, u32 size, u32 pos, u32 count, u8 *target, ip4_address_t *address, u32 *ttl)
+answer (const u8 *msg, u32 size, u32 pos, u32 count, u8 *target, ip4_address_t *address, u32 *ttl,
+	bool filter)
 {
   u8 owner[255];
   bool found = false;
@@ -109,11 +110,11 @@ answer (const u8 *msg, u32 size, u32 pos, u32 count, u8 *target, ip4_address_t *
       pos += sizeof (*rr);
       if (pos + len > size)
 	return -1;
-      if (!found && rr->class == clib_host_to_net_u16 (DNS_CLASS_IN) &&
+      if ((!found || filter) && rr->class == clib_host_to_net_u16 (DNS_CLASS_IN) &&
 	  !strcmp ((char *) target, (char *) owner))
 	{
 	  u32 seconds = clib_net_to_host_u32 (rr->ttl);
-	  if (rr->type == clib_host_to_net_u16 (DNS_TYPE_CNAME))
+	  if (!found && rr->type == clib_host_to_net_u16 (DNS_TYPE_CNAME))
 	    {
 	      if (read_name (msg, size, pos, target) != pos + len)
 		return -1;
@@ -123,9 +124,16 @@ answer (const u8 *msg, u32 size, u32 pos, u32 count, u8 *target, ip4_address_t *
 	    {
 	      if (len != sizeof (*address))
 		return -1;
-	      clib_memcpy (address, rr->rdata, len);
-	      *ttl = clib_min (*ttl, seconds);
-	      found = true;
+	      ip4_address_t candidate;
+	      clib_memcpy_fast (&candidate, rr->rdata, sizeof (candidate));
+	      if (filter && dns_policy_filtered (candidate))
+		return 2;
+	      if (!found)
+		{
+		  *address = candidate;
+		  *ttl = clib_min (*ttl, seconds);
+		  found = true;
+		}
 	    }
 	}
       pos += len;
@@ -180,9 +188,14 @@ dns_receive (vlib_main_t *vm, dns_worker_t *worker, ip4_address_t local, const u
   if (!(flags & (DNS_TC | DNS_RCODE_MASK)))
     {
       int result = answer (msg, size, pos + sizeof (*q), clib_net_to_host_u16 (dns->anscount), name,
-			   &address, &ttl);
+			   &address, &ttl, entry->fallback && dns_policy.lengths);
       if (result < 0)
 	goto invalid;
+      if (result == 2)
+	{
+	  dns_complete (vm, worker, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE, false);
+	  return;
+	}
       if (!result)
 	ttl = 0;
     }

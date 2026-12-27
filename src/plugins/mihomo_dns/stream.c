@@ -20,7 +20,7 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u16 head, tail; /* Pool indices plus one, zero terminates the list. */
-  u32 context, state, cancelled;
+  u32 slot, state, cancelled;
   u16 owner;
   u8 resolver_id, upstream;
   transport_proto_t protocol;
@@ -39,6 +39,7 @@ STATIC_ASSERT (__alignof__ (exchange_t) == CLIB_CACHE_LINE_BYTES, "exchange pool
 typedef struct
 {
   void *pending;
+  u8 *linear;
   int cursor;
 } stream_runtime_t;
 
@@ -50,10 +51,6 @@ typedef struct
 STATIC_ASSERT (sizeof (stream_runtime_t) <= VLIB_NODE_RUNTIME_DATA_SIZE, "stream runtime");
 STATIC_ASSERT (sizeof (idle_runtime_t) <= VLIB_NODE_RUNTIME_DATA_SIZE, "idle runtime");
 
-/* At most 4096 owners and 64 peers. Stable slot numbers preserve the
-   Session contexts and pending interrupts of unchanged resolvers. */
-#define DNS_SLOT_BITS 18
-#define DNS_SLOT_MASK ((1u << DNS_SLOT_BITS) - 1)
 /* Only the configuration barrier can move the pool. Session callbacks,
    runtime bitmaps and owner queues retain logical slots, never pool pointers. */
 static u32 *exchange_by_slot;
@@ -68,11 +65,11 @@ wake (exchange_t *x, u32 thread)
   stream_runtime_t *rt = vlib_node_get_runtime_data (vm, stream_node.index);
   void *pending = rt->pending;
   if (thread == vlib_get_thread_index ())
-    clib_interrupt_set (pending, x->context & DNS_SLOT_MASK);
+    clib_interrupt_set (pending, x->slot);
   else
     {
       clib_atomic_fence_rel ();
-      clib_interrupt_set_atomic (pending, x->context & DNS_SLOT_MASK);
+      clib_interrupt_set_atomic (pending, x->slot);
       clib_atomic_fence_rel ();
     }
   vlib_node_set_interrupt_pending (vm, stream_node.index);
@@ -103,13 +100,6 @@ slot_exchange (u32 slot)
   if (slot >= vec_len (exchange_by_slot) || exchange_by_slot[slot] == ~0u)
     return 0;
   return pool_elt_at_index (exchanges, exchange_by_slot[slot]);
-}
-
-static exchange_t *
-find_exchange (u32 context)
-{
-  exchange_t *x = slot_exchange (context & DNS_SLOT_MASK);
-  return x && x->context == context ? x : 0;
 }
 
 static void
@@ -158,7 +148,10 @@ reset_exchange (exchange_t *x)
   if (x->state == CONNECTING && x->half_open != SESSION_INVALID_HANDLE)
     {
       session_t *ho = session_get_from_handle_if_valid (x->half_open);
-      if (ho && (ho->flags & SESSION_F_HALF_OPEN) && ho->opaque == x->context &&
+      if (ho &&
+	  ho->app_wrk_index ==
+	    application_get_default_worker (application_get (app_index))->wrk_index &&
+	  (ho->flags & SESSION_F_HALF_OPEN) && ho->opaque == x->slot &&
 	  ho->session_state == SESSION_STATE_CONNECTING)
 	session_cleanup_half_open (x->half_open);
     }
@@ -177,6 +170,7 @@ configure_runtime (u32 slots)
       if (vlib_node_is_scheduled (vm, idle_node.index))
 	vlib_node_set_interrupt_pending (vm, idle_node.index);
       clib_interrupt_free (&rt->pending);
+      vec_free (rt->linear);
       clib_bitmap_free (idle->idle);
       if (slots && (!vlib_num_workers () || i))
 	{
@@ -194,11 +188,7 @@ dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed
 {
   ASSERT (!vlib_get_thread_index () &&
 	  (!vlib_num_workers () || vlib_worker_thread_barrier_held ()));
-  /* The opaque Session context rejects callbacks from retired dials. */
-  static u32 context_tag;
-  context_tag += 1u << DNS_SLOT_BITS;
-  if ((context_tag | DNS_SLOT_MASK) == ~0u) /* Detached Session opaque. */
-    context_tag = 0;
+  uword *cancelled = 0;
   u32 slots = owners * DNS_MAX_PEERS;
   u32 slot;
   vec_foreach_index (slot, exchange_by_slot)
@@ -216,9 +206,17 @@ dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed
 	      vlib_node_set_interrupt_pending (vm, idle_node.index);
 	    }
 	}
+      if (x->state == CONNECTING)
+	cancelled = clib_bitmap_set (cancelled, slot, 1);
       exchange_by_slot[slot] = ~0u;
       reset_exchange (x);
       pool_put (exchanges, x);
+    }
+  if (cancelled)
+    {
+      app_worker_t *worker = application_get_default_worker (application_get (app_index));
+      app_worker_invalidate_connects (worker, cancelled);
+      clib_bitmap_free (cancelled);
     }
   if (slots != vec_len (exchange_by_slot))
     {
@@ -245,7 +243,7 @@ dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed
 	      exchange_t *x;
 	      pool_get_aligned (exchanges, x, CLIB_CACHE_LINE_BYTES);
 	      *x = (exchange_t){
-		.context = context_tag | slot,
+		.slot = slot,
 		.owner = thread,
 		.resolver_id = id,
 		.upstream = j,
@@ -335,7 +333,7 @@ finish (exchange_t *x, bool success)
 	  vlib_main_t *vm = vlib_get_main ();
 	  x->idle_until = vlib_time_now (vm) + 30;
 	  idle_runtime_t *rt = vlib_node_get_runtime_data (vm, idle_node.index);
-	  clib_bitmap_set_no_check (rt->idle, x->context & DNS_SLOT_MASK, 1);
+	  clib_bitmap_set_no_check (rt->idle, x->slot, 1);
 	  if (!vlib_node_is_scheduled (vm, idle_node.index))
 	    vlib_node_schedule (vm, idle_node.index, 30);
 	}
@@ -352,7 +350,7 @@ start_request (exchange_t *x)
   session_handle_t handle = x->parent;
   if (x->multiplexed)
     {
-      vnet_connect_args_t a = { .app_index = app_index, .api_context = x->context };
+      vnet_connect_args_t a = { .app_index = app_index, .api_context = x->slot };
       a.sep_ext.parent_handle = handle;
       a.sep_ext.transport_proto = x->protocol;
       if (vnet_connect_stream (&a))
@@ -391,7 +389,7 @@ fail:
 int
 dns_stream_connected (u32 app_worker, u32 context, session_t *s, session_error_t error)
 {
-  exchange_t *x = find_exchange (context);
+  exchange_t *x = slot_exchange (context);
   if (!x || clib_atomic_load_acq_n (&x->state) != CONNECTING)
     return -1;
   if (error || !s)
@@ -416,7 +414,7 @@ dial (exchange_t *x)
 {
   const dns_endpoint_t *ep = endpoint (x);
   vnet_connect_args_t a = { .app_index = app_index,
-			    .api_context = x->context,
+			    .api_context = x->slot,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
   a.sep.ip.ip4 = ep->server;
@@ -544,7 +542,7 @@ wake_after_close (exchange_t *x)
 int
 dns_stream_rx (session_t *s)
 {
-  exchange_t *x = find_exchange (s->opaque);
+  exchange_t *x = slot_exchange (s->opaque);
   if (!x || !svm_fifo_max_dequeue_cons (s->rx_fifo))
     return 0;
   if (clib_atomic_load_acq_n (&x->state) == RECEIVING)
@@ -564,7 +562,7 @@ dns_stream_rx (session_t *s)
 static void
 closed (session_t *s, bool reset, bool cleanup)
 {
-  exchange_t *x = find_exchange (s->opaque);
+  exchange_t *x = slot_exchange (s->opaque);
   if (!x)
     return;
   bool parent = s->handle == x->parent;
@@ -634,12 +632,14 @@ run_owner (exchange_t *x, vlib_main_t *vm)
 	      u8 *msg = vlib_buffer_get_current (first);
 	      if (first->flags & VLIB_BUFFER_NEXT_PRESENT)
 		{
-		  msg = clib_mem_alloc (x->received);
+		  /* Only this owner reads the assembled message. dns_receive
+		     consumes it synchronously before the next exchange. */
+		  stream_runtime_t *rt = vlib_node_get_runtime_data (vm, stream_node.index);
+		  vec_validate_aligned (rt->linear, x->received - 1, CLIB_CACHE_LINE_BYTES);
+		  msg = rt->linear;
 		  vlib_buffer_contents (vm, x->reply_head, msg);
 		}
 	      dns_receive (vm, w, entry->source, msg, x->received, entry, 0, x->age);
-	      if (first->flags & VLIB_BUFFER_NEXT_PRESENT)
-		clib_mem_free (msg);
 	    }
 	  if (x->head == head)
 	    dns_complete (vm, w, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE, true);

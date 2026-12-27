@@ -8,7 +8,6 @@
 typedef struct
 {
   ip4_address_t base;
-  u32 generation;
   u8 len;
 } mihomo_fakeip_route_t;
 
@@ -23,6 +22,10 @@ mihomo_fakeip_enabled (u32 fib)
 
 bool mihomo_fakeip_conflict (u32 fib, ip4_address_t address, u8 len);
 void mihomo_fakeip_prepare (void);
+void mihomo_flow_workers_init (void);
+void mihomo_sniff_wait (u32 index, u32 fib);
+void mihomo_sniff_unlink (u32 index, clib_thread_index_t owner);
+void mihomo_policy_invalidate (u32 fib);
 void mihomo_fakeip_cleanup (u32 index, clib_thread_index_t owner);
 bool mihomo_fakeip_reverse (vlib_buffer_t *b, u32 context);
 /* Only the SFDP owner accesses a binding. The return feature on another

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-option version = "0.1.0";
+option version = "0.3.0";
 import "vnet/ip/ip_types.api";
 
 /** Enable VPP Session first. Configure a unicast IPv4 server (UDP/53, table 0), 1..4096 names
@@ -107,6 +107,88 @@ define mihomo_dns_resolver_details
   u32 context;
   u32 capacity;
   vl_api_mihomo_dns_resolver_endpoint_t item;
+};
+
+/** Kinds 1 exact, 2 suffix including apex, 3 subdomains, 4 one child
+    label, 5 IPv4 fallback filter. Patterns omit wildcard prefixes.
+    First matching policy wins. Filters apply only to unmatched normal
+    queries. A domain filter routes straight to the fallback group. */
+typedef mihomo_dns_policy_rule
+{
+  u8 kind;
+  u8 resolver_id;
+  bool fallback;
+  string pattern[254];
+  vl_api_ip4_prefix_t prefix;
+};
+
+/** Stage one inverse IPv4 filter. Only its API client may restart at offset zero.
+    Up to 1024 prefixes per call, 131072 total. Idle expiry 30 seconds. */
+autoreply define mihomo_dns_geo_append
+{
+  u32 client_index;
+  u32 context;
+  u32 offset;
+  u16 count;
+  vl_api_ip4_prefix_t prefixes[count];
+};
+
+/** Atomic resolver and policy replacement. Up to 96 rules. Zero
+    direct_id or fallback_id disables that role. Nonzero geo_count
+    consumes this client's staged prefixes and selects fallback when
+    any primary A answer is outside that set. Zero clears the set. */
+autoreply define mihomo_dns_policy_replace
+{
+  u32 client_index;
+  u32 context;
+  u32 capacity;
+  u8 normal_id;
+  u8 direct_id;
+  bool direct_follow;
+  u8 fallback_id;
+  u32 geo_count;
+  u8 endpoint_count;
+  vl_api_mihomo_dns_resolver_endpoint_t endpoints[64];
+  u16 count;
+  vl_api_mihomo_dns_policy_rule_t rules[count];
+};
+
+define mihomo_dns_policy_get
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_dns_policy_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 capacity;
+  u8 normal_id;
+  u8 direct_id;
+  bool direct_follow;
+  u8 fallback_id;
+  u32 geo_count;
+  u8 endpoint_count;
+  vl_api_mihomo_dns_resolver_endpoint_t endpoints[64];
+  u16 count;
+  vl_api_mihomo_dns_policy_rule_t rules[count];
+};
+
+/** Read after policy_get. A policy change invalidates the read. */
+define mihomo_dns_geo_get
+{
+  u32 client_index;
+  u32 context;
+  u32 offset;
+};
+
+define mihomo_dns_geo_get_reply
+{
+  u32 context;
+  i32 retval;
+  u16 count;
+  vl_api_ip4_prefix_t prefixes[count];
 };
 
 /** Intercept ingress IPv4 UDP/53. resolver_id selects the upstream for

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <mihomo/mihomo.h>
 #include <mihomo_vless/vless.h>
+#include <mihomo_vless/xhttp/cancel.h>
 #include <http/http.h>
 #include <vlib/api/api.h>
 #include <vlib/unix/plugin.h>
@@ -18,20 +19,30 @@ enum
   PROBE_FAILED,
   PROBE_TIMEOUT,
   PROBE_CANCELLED,
+  PROBE_LOCAL_ERROR,
+  PROBE_N_STATES,
 };
 
-/* Main assigns a generation-tagged slot. After dispatch only the Session
-   callback owner touches the transport state. Main cancels under barrier. */
+/* Main publishes a start to CL. A fast RX owner can finish the request
+   before CL records the half-open returned by vnet_connect. */
+enum
+{
+  DISPATCH_READY,
+  DISPATCH_QUEUED,
+  DISPATCH_DONE,
+};
+
+/* Main pins the slot until CL and all Session owners have detached. */
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
   u64 id;
-  u32 client, tag, outbound, state;
+  u32 client, outbound, state;
   f64 started, deadline;
   u32 delay_ms, dispatch;
   u16 status, port;
   bool proxy, consumed, dns_started;
-  u32 closing;
+  u32 closing, dial;
   CLIB_CACHE_LINE_ALIGN_MARK (io);
   session_handle_t session, half_open;
   ip4_address_t address;
@@ -45,24 +56,22 @@ typedef struct
 
 STATIC_ASSERT_OFFSET_OF (probe_t, session, CLIB_CACHE_LINE_BYTES);
 STATIC_ASSERT (sizeof (probe_t) % CLIB_CACHE_LINE_BYTES == 0, "probe slot alignment");
-STATIC_ASSERT ((PROBE_LIMIT & (PROBE_LIMIT - 1)) == 0, "probe index mask");
 
 static u16 probe_base;
 #define REPLY_MSG_ID_BASE probe_base
 #include <vlibapi/api_helper_macros.h>
 
 static probe_t *jobs;
-static u32 app_index = APP_INVALID_INDEX, generation, occupied, peak;
-static u32 current_stat, peak_stat, full_stat, completed_stat[5];
-static u64 full, completed[5];
+static u32 app_index = APP_INVALID_INDEX, occupied, peak;
+static u32 current_stat, peak_stat, full_stat, completed_stat[PROBE_N_STATES];
+static u64 full, completed[PROBE_N_STATES];
 static const vless_probe_vft_t *vless;
 static typeof (mihomo_dns_resolve) *resolve;
 
 static_always_inline probe_t *
-by_tag (u32 tag)
+by_index (u64 index)
 {
-  probe_t *p = &jobs[tag & (PROBE_LIMIT - 1)];
-  return p->id && p->tag == tag ? p : 0;
+  return index < vec_len (jobs) && jobs[index].id ? jobs + index : 0;
 }
 
 static probe_t *
@@ -79,7 +88,7 @@ static void
 finish (probe_t *p, u32 state, u16 status)
 {
   f64 now = vlib_time_now (vlib_get_main ());
-  if (now >= p->deadline && state != PROBE_CANCELLED)
+  if (now >= p->deadline && state != PROBE_CANCELLED && state != PROBE_LOCAL_ERROR)
     state = PROBE_TIMEOUT;
   p->delay_ms = clib_max (1, (u32) ((clib_min (now, p->deadline) - p->started) * 1000 + 0.5));
   p->status = state == PROBE_HTTP ? status : 0;
@@ -117,7 +126,7 @@ status_line (const u8 *s)
 static int
 direct_rx (session_t *s)
 {
-  probe_t *p = by_tag (s->opaque);
+  probe_t *p = by_index (s->opaque);
   if (!p || p->state || p->session != s->handle)
     return 0;
   http_msg_t msg;
@@ -136,7 +145,7 @@ direct_rx (session_t *s)
 static void
 direct_closed (session_t *s)
 {
-  probe_t *p = by_tag (s->opaque);
+  probe_t *p = by_index (s->opaque);
   if (p && !p->state && p->session == s->handle)
     direct_done (p, s, 0);
 }
@@ -144,26 +153,36 @@ direct_closed (session_t *s)
 static void
 direct_cleanup (session_t *s, session_cleanup_ntf_t ntf)
 {
-  probe_t *p = by_tag (s->opaque);
-  if (p && !p->state && p->session == s->handle)
+  probe_t *p = by_index (s->opaque);
+  if (p && p->session == s->handle)
     {
+      s->opaque = ~0;
       p->session = SESSION_INVALID_HANDLE;
-      finish (p, PROBE_FAILED, 0);
+      if (!p->state)
+	finish (p, PROBE_FAILED, 0);
     }
 }
 
 static int
-connected (u32 app, u32 tag, session_t *s, session_error_t error)
+connected (u32 app, u32 index, session_t *s, session_error_t error)
 {
-  probe_t *p = by_tag (tag);
+  probe_t *p = by_index (index);
   if (!p || p->state)
-    return -1;
+    {
+      if (s)
+	s->opaque = ~0;
+      return -1;
+    }
   if (error || !s)
     {
-      finish (p, error == SESSION_E_TIMEDOUT ? PROBE_TIMEOUT : PROBE_FAILED, 0);
+      finish (p,
+	      error == SESSION_E_TIMEDOUT	    ? PROBE_TIMEOUT :
+	      mihomo_session_resource_error (error) ? PROBE_LOCAL_ERROR :
+						      PROBE_FAILED,
+	      0);
       return 0;
     }
-  s->opaque = tag;
+  s->opaque = index;
   p->session = s->handle;
   http_msg_t msg = { .type = HTTP_MSG_REQUEST, .method_type = HTTP_REQ_HEAD };
   msg.data.type = HTTP_MSG_DATA_INLINE;
@@ -181,7 +200,10 @@ connected (u32 app, u32 tag, session_t *s, session_error_t error)
   int n = svm_fifo_enqueue_segments (s->tx_fifo, segs, ARRAY_LEN (segs), 0);
   if (n != sizeof (msg) + msg.data.len ||
       (svm_fifo_set_event (s->tx_fifo) && session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX)))
-    direct_done (p, s, 0);
+    {
+      disconnect (s);
+      finish (p, PROBE_LOCAL_ERROR, 0);
+    }
   return 0;
 }
 
@@ -200,8 +222,6 @@ reject_accept (session_t *s)
 static int
 attach_direct (void)
 {
-  if (app_index != APP_INVALID_INDEX)
-    return 0;
   session_cb_vft_t cb = {
     .session_accept_callback = reject_accept,
     .add_segment_callback = segment,
@@ -263,26 +283,37 @@ response_status (probe_t *p)
 static void
 proxy_io (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 {
-  probe_t *p = by_tag (cookie);
-  if (!p || p->state)
+  probe_t *p = by_index (cookie);
+  bool terminal = event == XHTTP_TIMEOUT || event == XHTTP_FAILED || event == XHTTP_EOF ||
+		  event == XHTTP_LOCAL_ERROR;
+  if (!p)
+    return;
+  if (p->state)
     {
-      if (event == XHTTP_READY)
-	vless->close (handle);
-      /* A terminal event can beat the queued owner close. Do not close
-	 a new stream that subsequently reuses the same Session handle. */
-      else if (p && p->closing &&
-	       (event == XHTTP_TIMEOUT || event == XHTTP_FAILED || event == XHTTP_EOF))
-	p->session = SESSION_INVALID_HANDLE;
+      /* A terminal notification may precede the queued close command.
+	 Both owners must release their references before slot reuse. */
+      if (terminal)
+	{
+	  p->session = SESSION_INVALID_HANDLE;
+	  clib_atomic_fetch_sub_rel (&p->closing, 1);
+	}
       return;
     }
-  if (event == XHTTP_TIMEOUT || event == XHTTP_FAILED || event == XHTTP_EOF)
+  if (terminal)
     {
       p->session = SESSION_INVALID_HANDLE;
-      finish (p, event == XHTTP_TIMEOUT ? PROBE_TIMEOUT : PROBE_FAILED, 0);
+      finish (p,
+	      event == XHTTP_TIMEOUT	 ? PROBE_TIMEOUT :
+	      event == XHTTP_LOCAL_ERROR ? PROBE_LOCAL_ERROR :
+					   PROBE_FAILED,
+	      0);
       return;
     }
-  if (event == XHTTP_READY)
-    p->session = p->flow.handle = handle;
+  if (event == XHTTP_BOUND)
+    {
+      p->session = p->flow.handle = handle;
+      return;
+    }
   if (p->session != handle)
     return;
   int status = 0;
@@ -316,74 +347,80 @@ proxy_io (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 	break;
     }
 done:
+  p->closing = 1; /* xh_release returns the stream credit. */
   vless->close (handle);
   p->session = SESSION_INVALID_HANDLE;
   finish (p, status > 0 ? PROBE_HTTP : PROBE_FAILED, status);
 }
 
-static void
+static u32
 dispatch (probe_t *p)
 {
   if (p->proxy)
     {
-      if (vless->open (&p->endpoint, p->tag, proxy_io))
-	finish (p, PROBE_FAILED, 0);
-      return;
+      if (vless->open (&p->endpoint, p - jobs, proxy_io, (u32) (u64) (p->deadline * 1000) ?: 1,
+		       &p->dial))
+	finish (p, PROBE_LOCAL_ERROR, 0);
+      return DISPATCH_DONE;
     }
   if (!p->address.as_u32)
     {
       mihomo_dns_result_t result;
-      if (!resolve || resolve (vlib_get_main (), p->host, p->dns_started, &result) ||
-	  result.state == MIHOMO_DNS_STATE_MISSING)
+      int rv = resolve ? resolve (vlib_get_main (), p->host, p->dns_started, &result) :
+			 VNET_API_ERROR_FEATURE_DISABLED;
+      if (rv || result.state == MIHOMO_DNS_STATE_MISSING)
 	{
-	  finish (p, PROBE_FAILED, 0);
-	  return;
+	  finish (
+	    p, rv && rv != VNET_API_ERROR_NO_MATCHING_INTERFACE ? PROBE_LOCAL_ERROR : PROBE_FAILED,
+	    0);
+	  return DISPATCH_DONE;
 	}
       if (result.state == MIHOMO_DNS_STATE_PENDING)
 	{
 	  p->dns_started = true;
-	  clib_atomic_store_rel_n (&p->dispatch, 1);
-	  return;
+	  return DISPATCH_READY;
 	}
       p->address = result.address;
     }
   vnet_connect_args_t a = { .app_index = app_index,
-			    .api_context = p->tag,
+			    .api_context = p - jobs,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
   a.sep.ip.ip4 = p->address;
   a.sep.port = clib_host_to_net_u16 (p->port);
   a.sep.transport_proto = TRANSPORT_PROTO_HTTP;
+  a.sep.transport_flags |= TRANSPORT_CFG_F_BOUNDED_CONNECT;
   transport_endpt_ext_cfg_t *ext = session_endpoint_add_ext_cfg (
     &a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE, sizeof (u32));
   ext->opaque = (u32) (u64) (p->deadline * 1000);
   int rv = vnet_connect (&a);
   session_endpoint_free_ext_cfgs (&a.sep_ext);
   if (rv)
-    finish (p, PROBE_FAILED, 0);
+    finish (p, mihomo_session_resource_error (rv) ? PROBE_LOCAL_ERROR : PROBE_FAILED, 0);
   else
     p->half_open = a.sh;
+  return DISPATCH_DONE;
 }
 
 static void
 close_owner (probe_t *p)
 {
-  if (p->proxy)
+  if (p->session != SESSION_INVALID_HANDLE)
     {
-      if (p->session != SESSION_INVALID_HANDLE)
-	vless->close (p->session);
+      if (p->proxy)
+	vless->cancel (p->dial, p - jobs, p->session);
+      else
+	{
+	  session_t *s = session_get_from_handle_if_valid (p->session);
+	  if (s && s->opaque == p - jobs)
+	    disconnect (s);
+	}
     }
-  else
-    {
-      session_t *s = session_get_from_handle_if_valid (p->session);
-      if (s && s->opaque == p->tag)
-	disconnect (s);
-    }
-  clib_atomic_store_rel_n (&p->closing, 0);
+  clib_atomic_fetch_sub_rel (&p->closing, 1);
 }
 
-/* One pending bit per slot and command. Dispatch is withdrawn under the
-   barrier before slot reuse. Close pins the slot until the owner acks it. */
+/* One pending bit per slot and command. Close pins the slot until the
+   owner acknowledges it. */
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
@@ -404,7 +441,10 @@ VLIB_NODE_FN (probe_owner_node)
   foreach_set_bit_index (slot, close)
     close_owner (&jobs[slot]);
   foreach_set_bit_index (slot, start)
-    dispatch (&jobs[slot]);
+    {
+      u32 next = dispatch (&jobs[slot]);
+      clib_atomic_store_rel_n (&jobs[slot].dispatch, next);
+    }
   return 0;
 }
 
@@ -423,27 +463,52 @@ schedule_owner (probe_t *p, u32 owner, bool close)
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (owner), probe_owner_node.index);
 }
 
-/* Called under the barrier. Pending dials may still deliver a tagged
-   callback after cancellation. A stale READY releases its own stream. */
 static void
-stop_probe (probe_t *p, u32 state)
+direct_drained (session_t *arg)
 {
+  u32 index = pointer_to_uword (arg);
+  clib_atomic_fetch_sub_rel (&jobs[index].closing, 1);
+}
+
+/* Claim an unstarted command by clearing its bit before CL takes it.
+   Once dispatched, owner selection and half-open cleanup need a stable
+   view of the Session pools and callback queues. Batch that barrier. */
+static void
+stop_probe (probe_t *p, u32 state, bool *barrier)
+{
+  if (clib_atomic_load_acq_n (&p->state))
+    return;
+  u32 index = p - jobs;
+  u32 phase = clib_atomic_load_acq_n (&p->dispatch);
+  u32 bit = 1u << index;
+  if (phase == DISPATCH_READY ||
+      (phase == DISPATCH_QUEUED &&
+       (clib_atomic_fetch_and (&commands[transport_cl_thread ()].start, ~bit) & bit)))
+    {
+      clib_atomic_store_rel_n (&p->dispatch, DISPATCH_DONE);
+      finish (p, state, 0);
+      return;
+    }
+  if (!*barrier)
+    {
+      vlib_worker_thread_barrier_sync (vlib_get_main ());
+      *barrier = true;
+    }
   if (p->state)
     return;
-  commands[transport_cl_thread ()].start &= ~(1u << (p - jobs));
   finish (p, state, 0);
   if (p->session != SESSION_INVALID_HANDLE)
     {
-      p->closing = 1;
+      p->closing = 1 + p->proxy;
       schedule_owner (p, session_thread_from_handle (p->session), true);
     }
-  else if (p->half_open != SESSION_INVALID_HANDLE)
+  else if (p->proxy && p->dial != INDEX_INVALID)
     {
-      session_t *ho = session_get_from_handle_if_valid (p->half_open);
-      if (ho && (ho->flags & SESSION_F_HALF_OPEN) && ho->opaque == p->tag &&
-	  ho->session_state == SESSION_STATE_CONNECTING)
-	session_cleanup_half_open (p->half_open);
+      p->closing = 1;
+      vless->cancel (p->dial, index, SESSION_INVALID_HANDLE);
     }
+  else if (p->half_open != SESSION_INVALID_HANDLE)
+    p->closing = mihomo_http_cancel_connect (app_index, p->half_open, index, direct_drained);
 }
 
 static void
@@ -458,7 +523,8 @@ retire (probe_t *p)
       vec_free (p->request);
       clib_memset (&p->flow, 0, sizeof (p->flow));
     }
-  if (p->consumed && !clib_atomic_load_acq_n (&p->closing))
+  if (p->consumed && clib_atomic_load_acq_n (&p->dispatch) != DISPATCH_QUEUED &&
+      !clib_atomic_load_acq_n (&p->closing))
     {
       p->id = 0;
       vlib_stats_set_gauge (current_stat, --occupied);
@@ -497,19 +563,18 @@ probe_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *frame)
 	  u32 state = clib_atomic_load_acq_n (&p->state);
 	  if (!state && !p->consumed && now < p->deadline)
 	    {
-	      if (clib_atomic_swap_acq_n (&p->dispatch, 0))
-		schedule_owner (p, transport_cl_thread (), false);
+	      if (clib_atomic_load_acq_n (&p->dispatch) == DISPATCH_READY)
+		{
+		  clib_atomic_store_rel_n (&p->dispatch, DISPATCH_QUEUED);
+		  schedule_owner (p, transport_cl_thread (), false);
+		}
 	      continue;
 	    }
 	  if (state && p->outbound == INDEX_INVALID && !p->consumed &&
 	      now < p->started + p->delay_ms * 0.001 + 60)
 	    continue;
-	  if (!barrier)
-	    {
-	      vlib_worker_thread_barrier_sync (vm);
-	      barrier = true;
-	    }
-	  stop_probe (p, p->consumed ? PROBE_CANCELLED : PROBE_TIMEOUT);
+	  if (!state)
+	    stop_probe (p, p->consumed ? PROBE_CANCELLED : PROBE_TIMEOUT, &barrier);
 	  if (now >= p->started + p->delay_ms * 0.001 + 60)
 	    p->consumed = true;
 	  retire (p);
@@ -570,15 +635,24 @@ start_probe (vl_api_mihomo_probe_start_t *mp)
     p++;
   clib_memset (p, 0, sizeof (*p));
   p->session = p->half_open = SESSION_INVALID_HANDLE;
+  p->dial = INDEX_INVALID;
   p->proxy = ob->action == MIHOMO_ACTION_SESSION;
   p->port = mp->port;
   clib_memcpy_fast (&p->address, mp->address, sizeof (p->address));
   clib_memcpy_fast (p->host, mp->host, sizeof (p->host));
   clib_memcpy_fast (p->path, mp->path, sizeof (p->path));
-  int rv = p->proxy ?
-	     vless->prepare (mp->outbound, &p->flow, &p->endpoint, &p->address,
-			     clib_host_to_net_u16 (p->port), p->address.as_u32 ? 0 : p->host) :
-	     attach_direct ();
+  int rv = 0;
+  if (p->proxy)
+    rv = vless->prepare (mp->outbound, &p->flow, &p->endpoint, &p->address,
+			 clib_host_to_net_u16 (p->port), p->address.as_u32 ? 0 : p->host);
+  else if (app_index == APP_INVALID_INDEX)
+    {
+      /* transport_reserve_client can grow every worker's Session pool. */
+      vlib_main_t *vm = vlib_get_main ();
+      vlib_worker_thread_barrier_sync (vm);
+      rv = attach_direct ();
+      vlib_worker_thread_barrier_release (vm);
+    }
   if (rv)
     return rv;
   p->authority = format (0, "%s", p->host);
@@ -589,14 +663,11 @@ start_probe (vl_api_mihomo_probe_start_t *mp)
 			 p->authority);
   p->id = mp->id;
   p->client = mp->client_index;
-  p->tag = ++generation * PROBE_LIMIT + (p - jobs);
-  if (p->tag == ~0u)
-    p->tag = ++generation * PROBE_LIMIT + (p - jobs);
   p->outbound = *index;
   ob->memberships++;
   p->started = vlib_time_now (vlib_get_main ());
   p->deadline = p->started + mp->timeout_ms * 0.001;
-  p->dispatch = 1;
+  p->dispatch = DISPATCH_READY;
   peak = clib_max (peak, occupied + 1);
   vlib_stats_set_gauge (current_stat, ++occupied);
   vlib_stats_set_gauge (peak_stat, peak);
@@ -620,7 +691,10 @@ vl_api_mihomo_probe_cancel_t_handler (vl_api_mihomo_probe_cancel_t *mp)
   int rv = p ? 0 : VNET_API_ERROR_NO_SUCH_ENTRY;
   if (p)
     {
-      stop_probe (p, PROBE_CANCELLED);
+      bool barrier = false;
+      stop_probe (p, PROBE_CANCELLED, &barrier);
+      if (barrier)
+	vlib_worker_thread_barrier_release (vlib_get_main ());
       retire (p);
     }
   REPLY_MACRO_END (VL_API_MIHOMO_PROBE_CANCEL_REPLY);
@@ -632,15 +706,20 @@ vl_api_mihomo_probe_get_t_handler (vl_api_mihomo_probe_get_t *mp)
   vl_api_mihomo_probe_get_reply_t *rmp;
   probe_t *p = by_id (mp->client_index, mp->id);
   int rv = p ? 0 : VNET_API_ERROR_NO_SUCH_ENTRY;
+  /* finish publishes the result after the last use of the request.
+     Outstanding CL/close acknowledgements separately pin the slot. */
+  u32 state = p ? clib_atomic_load_acq_n (&p->state) : 0;
+  u16 status = state ? p->status : 0;
+  u32 delay = state ? p->delay_ms : 0;
+  if (state)
+    {
+      p->consumed = true;
+      retire (p);
+    }
   REPLY_MACRO2_END (VL_API_MIHOMO_PROBE_GET_REPLY, ({
-		      rmp->state = p ? p->state : 0;
-		      rmp->status = p ? p->status : 0;
-		      rmp->delay_ms = p ? p->delay_ms : 0;
-		      if (p && p->state)
-			{
-			  p->consumed = true;
-			  retire (p);
-			}
+		      rmp->state = state;
+		      rmp->status = status;
+		      rmp->delay_ms = delay;
 		    }));
 }
 
@@ -654,7 +733,7 @@ probe_init (vlib_main_t *vm)
   current_stat = vlib_stats_add_gauge ("/mihomo/probe/current");
   peak_stat = vlib_stats_add_gauge ("/mihomo/probe/peak");
   full_stat = vlib_stats_add_gauge ("/mihomo/probe/allocation-failures");
-  const char *names[] = { "", "http", "failed", "timeout", "cancelled" };
+  const char *names[] = { "", "http", "failed", "timeout", "cancelled", "local-error" };
   for (u32 i = 1; i < ARRAY_LEN (names); i++)
     completed_stat[i] = vlib_stats_add_gauge ("/mihomo/probe/%s", names[i]);
   return 0;
@@ -666,6 +745,9 @@ static clib_error_t *
 probe_api_init (vlib_main_t *vm)
 {
   probe_base = setup_message_id_table ();
+  vl_api_set_msg_thread_safe (vlibapi_get_main (), probe_base + VL_API_MIHOMO_PROBE_START, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (), probe_base + VL_API_MIHOMO_PROBE_CANCEL, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (), probe_base + VL_API_MIHOMO_PROBE_GET, 1);
   return 0;
 }
 

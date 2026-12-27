@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_vless/xhttp/internal.h>
+#include <mihomo_vless/xhttp/cancel.h>
 #include <vppinfra/interrupt.h>
 #include <vppinfra/random.h>
 
@@ -82,7 +83,8 @@ void
 xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
 {
   xh_worker_t *w = xh_worker ();
-  mihomo_xhttp_notify_t notify = f->cancelled ? 0 : f->notify;
+  mihomo_xhttp_notify_t notify = f->notify;
+  bool cancelled = f->cancelled, probe = f->probe;
   if (!f->notify)
     return;
   u64 cookie = f->cookie, handle = f->handle;
@@ -103,8 +105,12 @@ xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
   if (member && clib_atomic_fetch_sub_rel (&p->count, 1) == 1)
     xh_signal_manager ();
   vlib_decrement_simple_counter (&xh_counters.streams, vlib_get_thread_index (), 0, 2);
-  if (!notify)
-    return;
+  if (cancelled)
+    {
+      if (probe)
+	notify (cookie, handle, XHTTP_FAILED);
+      return;
+    }
   count_terminal (event);
   notify (cookie, handle, event);
 }
@@ -130,6 +136,7 @@ start_flow (u32 parent_index, const xh_dial_t *r)
 		    .post.session = SESSION_INVALID_HANDLE,
 		    .notify = r->notify,
 		    .cookie = r->cookie,
+		    .probe = r->probe,
 		    .opened = xh_now () };
   f->activity = f->opened;
   int rv;
@@ -150,6 +157,8 @@ start_flow (u32 parent_index, const xh_dial_t *r)
   clib_atomic_fetch_add_rel (&p->count, 1);
   vlib_increment_simple_counter (&xh_counters.streams, vlib_get_thread_index (), 0, 2);
   xh_peak (&xh_counters.peak_streams, xh_counters.streams.counters[vlib_get_thread_index ()][0]);
+  if (r->probe)
+    f->notify (f->cookie, f->handle, XHTTP_BOUND);
   xh_arm (f, 1);
   return 0;
 fail:
@@ -189,15 +198,29 @@ finish_open (u32 id, mihomo_xhttp_event_t event)
   u32 *state = xh_dial_state (id);
   mihomo_xhttp_notify_t notify = d->notify;
   u64 cookie = d->cookie;
+  bool cancelled = d->cancelled;
+  if (!d->probe && event == XHTTP_LOCAL_ERROR)
+    event = XHTTP_FAILED;
   if (clib_atomic_load_relax_n (state) == XH_CONNECTING)
     clib_atomic_fetch_sub_rel (&xh_connecting, 1);
   d->parent_index = SESSION_INVALID_INDEX;
   clib_atomic_store_rel_n (state, XH_UNUSED);
   clib_atomic_fetch_or (&xh_workers[id / XH_FLOWS].free_dials, 1ULL << (id % XH_FLOWS));
+  if (cancelled)
+    {
+      notify (cookie, SESSION_INVALID_HANDLE, XHTTP_FAILED);
+      return;
+    }
   if (event == XHTTP_READY)
     return;
   count_terminal (event);
   notify (cookie, ~0ULL, event);
+}
+
+static mihomo_xhttp_event_t
+xh_open_error (int rv)
+{
+  return mihomo_session_resource_error (rv) ? XHTTP_LOCAL_ERROR : XHTTP_FAILED;
 }
 
 static int
@@ -205,7 +228,9 @@ connected (u32 app, u32 id, session_t *s, session_error_t error)
 {
   xh_worker_t *w = xh_worker ();
   xh_dial_t *d = id < vec_len (xh_dials) ? &xh_dials[id] : 0;
-  if (PREDICT_FALSE (!d || clib_atomic_load_acq_n (xh_dial_state (id)) != XH_CONNECTING))
+  /* A cancelled dial is pinned until this queue's acknowledgement. */
+  if (PREDICT_FALSE (!d || clib_atomic_load_acq_n (xh_dial_state (id)) != XH_CONNECTING ||
+		     d->cancelled))
     {
       if (!error && s)
 	xh_drop (session_handle (s));
@@ -217,7 +242,7 @@ connected (u32 app, u32 id, session_t *s, session_error_t error)
     {
       if (!error && s)
 	xh_drop (session_handle (s));
-      finish_open (id, timeout ? XHTTP_TIMEOUT : XHTTP_FAILED);
+      finish_open (id, timeout ? XHTTP_TIMEOUT : xh_open_error (error));
       return 0;
     }
 
@@ -235,7 +260,7 @@ connected (u32 app, u32 id, session_t *s, session_error_t error)
     {
       xh_count (&xh_counters.allocation_failures);
       xh_drop (session_handle (s));
-      finish_open (id, XHTTP_FAILED);
+      finish_open (id, XHTTP_LOCAL_ERROR);
       return 0;
     }
   p->session = session_handle (s);
@@ -246,10 +271,11 @@ connected (u32 app, u32 id, session_t *s, session_error_t error)
   s->opaque = XH_PARENT_BIT | parent_index;
   vlib_increment_simple_counter (&xh_counters.parents, vlib_get_thread_index (), 0, 1);
   xh_peak (&xh_counters.peak_parents, xh_counters.parents.counters[vlib_get_thread_index ()][0]);
-  if (start_flow (parent_index, d))
+  int rv = start_flow (parent_index, d);
+  if (rv)
     {
       retire (p);
-      finish_open (id, XHTTP_FAILED);
+      finish_open (id, xh_open_error (rv));
       return 0;
     }
   clib_atomic_store_rel_n (&p->state, XH_LIVE);
@@ -264,12 +290,18 @@ dial (u32 id)
   xh_dial_t *d = &xh_dials[id];
   if (clib_atomic_load_acq_n (xh_dial_state (id)) != XH_CONNECTING)
     return;
+  if (d->cancelled)
+    {
+      finish_open (id, XHTTP_READY);
+      return;
+    }
   if (session_connect_remaining_ms (d->deadline, xh_now ()) <= 0)
     {
       finish_open (id, XHTTP_TIMEOUT);
       return;
     }
   const mihomo_xhttp_endpoint_t *ep = &d->endpoint;
+  bool probe = d->probe;
   vnet_connect_args_t a = { .app_index = app_index,
 			    .api_context = id,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
@@ -294,7 +326,9 @@ dial (u32 id)
   int rv = vnet_connect (&a);
   session_endpoint_free_ext_cfgs (&a.sep_ext);
   if (rv)
-    finish_open (id, XHTTP_FAILED);
+    finish_open (id, xh_open_error (rv));
+  else if (probe)
+    d->half_open = a.sh;
 }
 
 void
@@ -311,10 +345,18 @@ open_reserved (u32 id)
 {
   xh_dial_t *d = &xh_dials[id];
   xh_parent_t *p = xh_parent_get (xh_worker (), d->parent_index);
+  if (d->cancelled)
+    {
+      if (p)
+	clib_atomic_fetch_sub_rel (&p->reservations, 1);
+      finish_open (id, XHTTP_READY);
+      xh_signal_manager ();
+      return;
+    }
   if (!p)
     {
       xh_count (&xh_counters.allocation_failures);
-      finish_open (id, XHTTP_FAILED);
+      finish_open (id, XHTTP_LOCAL_ERROR);
       return;
     }
   int rv = p->closing ? SESSION_E_MAX_STREAMS_HIT : start_flow (d->parent_index, d);
@@ -330,7 +372,7 @@ open_reserved (u32 id)
     xh_signal_manager ();
   else
     xh_count (&xh_counters.reused);
-  finish_open (id, rv ? XHTTP_FAILED : XHTTP_READY);
+  finish_open (id, rv ? xh_open_error (rv) : XHTTP_READY);
 }
 
 VLIB_NODE_FN (xh_owner_node)
@@ -370,7 +412,8 @@ VLIB_REGISTER_NODE (xh_owner_node, static) = {
 };
 
 int
-mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify)
+xh_probe_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify,
+	       u32 deadline, u32 *dial_id)
 {
   if (!xh_workers || !ep || !notify || !ep->port || !ep->is_ip4 || !ep->ip.ip4.as_u32 ||
       ip4_address_is_multicast (&ep->ip.ip4) || ip4_address_is_global_broadcast (&ep->ip.ip4) ||
@@ -390,6 +433,16 @@ mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_n
   u64 bit = 1ULL << i;
   clib_atomic_fetch_and (&w->free_dials, ~bit);
   xh_dial_t *d = &xh_dials[base + i];
+  if (dial_id)
+    *dial_id = base + i;
+  d->probe = dial_id != 0;
+  d->deadline = deadline;
+  d->cancelled = false;
+  /* Probe requests originate on CL, which also records the half-open
+     before this allocator can reuse the slot. */
+  ASSERT (!d->probe || session_vlib_thread_is_cl_thread ());
+  d->half_open = SESSION_INVALID_HANDLE;
+  d->pending_acks = 0;
   d->endpoint = *ep;
   d->cookie = cookie;
   d->notify = notify;
@@ -397,6 +450,49 @@ mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_n
   clib_atomic_fetch_or (&w->pending_dials, bit);
   xh_signal_manager ();
   return 0;
+}
+
+int
+mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify)
+{
+  return xh_probe_open (ep, cookie, notify, 0, 0);
+}
+
+static void
+dial_drained (session_t *arg)
+{
+  u32 id = pointer_to_uword (arg);
+  if (clib_atomic_fetch_sub (&xh_dials[id].pending_acks, 1) == 1)
+    finish_open (id, XHTTP_FAILED);
+}
+
+void
+xh_probe_cancel (u32 id, u64 cookie, session_handle_t handle)
+{
+  if (handle != SESSION_INVALID_HANDLE)
+    {
+      /* A cleaned-up GET can already belong to another flow. Its former
+	 owner still sends the terminal event through xh_release. */
+      xh_flow_t *f = xh_lookup (handle);
+      if (f && f->probe && f->cookie == cookie)
+	mihomo_xhttp_close (handle);
+      return;
+    }
+  ASSERT (!vlib_get_thread_index () &&
+	  (!vlib_num_workers () || vlib_worker_thread_barrier_held ()));
+  if (id >= vec_len (xh_dials))
+    return;
+  xh_dial_t *d = &xh_dials[id];
+  u32 state = clib_atomic_load_acq_n (xh_dial_state (id));
+  if (state == XH_UNUSED || !d->probe || d->cookie != cookie || d->cancelled)
+    return;
+  d->cancelled = true;
+  /* Queued commands keep their credit until consumed by the owner. */
+  if (state != XH_CONNECTING || d->half_open == SESSION_INVALID_HANDLE)
+    return;
+  d->pending_acks = mihomo_http_cancel_connect (app_index, d->half_open, id, dial_drained);
+  if (!d->pending_acks)
+    finish_open (id, XHTTP_FAILED);
 }
 
 static int

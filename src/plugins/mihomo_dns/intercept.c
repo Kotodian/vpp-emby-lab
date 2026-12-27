@@ -4,7 +4,7 @@
 #include <dns/dns_packet.h>
 #include <vnet/udp/udp_packet.h>
 
-static u32 next_generation, queue_index = ~0;
+static u32 queue_index = ~0;
 static vlib_node_registration_t query_node, reply_node;
 
 #define increment(field)                                                                           \
@@ -74,14 +74,20 @@ dns_intercept_flush (u8 changed)
       waiters[link - 1].rcode = DNS_RCODE_SERVER_FAILURE;
 }
 
-static dns_intercept_t *
+STATIC_ASSERT (sizeof (dns_intercept_t) <= VNET_BUFFER_OPAQUE_SIZE, "DNS handoff metadata");
+
+static_always_inline dns_intercept_t *
 binding (vlib_buffer_t *b)
 {
   u32 rx = vnet_buffer (b)->sw_if_index[VLIB_RX];
-  if (rx >= vec_len (mihomo_dns_main.interfaces) || !mihomo_dns_main.interfaces[rx].generation ||
-      mihomo_dns_main.interfaces[rx].generation != b->flow_id)
+  if (rx >= vec_len (mihomo_dns_main.interfaces))
     return 0;
-  return &mihomo_dns_main.interfaces[rx];
+  dns_intercept_t *cfg = &mihomo_dns_main.interfaces[rx];
+  const dns_intercept_t *saved = vnet_buffer_get_opaque (b);
+  if (!cfg->enabled || cfg->table_id != saved->table_id || cfg->resolver_id != saved->resolver_id ||
+      cfg->fakeip != saved->fakeip)
+    return 0;
+  return cfg;
 }
 
 /* The API barrier protects the owner lists. Unlink canceled buffers before
@@ -109,6 +115,13 @@ cancel_interface (u32 sw_if_index)
 	  w->next = ready;
 	  ready = canceled;
 	}
+    }
+  /* Invalidate already completed replies too, before reusing sw_if_index. */
+  for (u16 link = ready; link; link = waiters[link - 1].next)
+    {
+      vlib_buffer_t *b = vlib_get_buffer (vm, waiters[link - 1].bi);
+      if (vnet_buffer (b)->sw_if_index[VLIB_RX] == sw_if_index)
+	vnet_buffer (b)->sw_if_index[VLIB_RX] = ~0;
     }
   if (ready)
     vlib_node_set_interrupt_pending (vlib_get_main_by_index (dns_owner_thread (0)),
@@ -211,7 +224,9 @@ answer (vlib_main_t *vm, vlib_buffer_t *b, ip4_address_t address, u32 ttl, u8 rc
   udp->checksum = ip4_tcp_udp_compute_checksum (vm, b, ip);
   if (!udp->checksum)
     udp->checksum = 0xffff;
+  clib_memset (vnet_buffer_get_opaque (b), 0, sizeof (dns_intercept_t));
   b->flow_id = 0;
+  vnet_buffer (b)->ip.adj_index[VLIB_TX] = ~0;
   b->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
   vnet_buffer (b)->sw_if_index[VLIB_TX] = ~0;
 }
@@ -358,8 +373,10 @@ VLIB_NODE_FN (mihomo_dns_input_node)
 	  else if (udp->dst_port == clib_host_to_net_u16 (53))
 	    {
 	      increment (intercepted);
-	      b->flow_id =
-		mihomo_dns_main.interfaces[vnet_buffer (b)->sw_if_index[VLIB_RX]].generation;
+	      const dns_intercept_t *cfg =
+		&mihomo_dns_main.interfaces[vnet_buffer (b)->sw_if_index[VLIB_RX]];
+	      dns_intercept_t *saved = vnet_buffer_get_opaque (b);
+	      *saved = *cfg;
 	      if (vm->thread_index != owner)
 		{
 		  handoff[remote++] = from[i];
@@ -413,7 +430,7 @@ dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, b
     }
   vec_validate (mihomo_dns_main.interfaces, sw_if_index);
   dns_intercept_t *cfg = &mihomo_dns_main.interfaces[sw_if_index];
-  if (!!cfg->generation != enable)
+  if (cfg->enabled != enable)
     {
       int rv =
 	vnet_feature_enable_disable ("ip4-unicast", "mihomo-dns-input", sw_if_index, enable, 0, 0);
@@ -423,14 +440,11 @@ dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, b
   else if (!enable ||
 	   (cfg->table_id == table_id && cfg->resolver_id == resolver_id && cfg->fakeip == fakeip))
     return 0;
-  if (cfg->generation)
+  if (cfg->enabled)
     cancel_interface (sw_if_index);
-  if (++next_generation == 0)
-    next_generation++;
-  *cfg = (dns_intercept_t){ .table_id = table_id,
-			    .resolver_id = resolver_id,
-			    .fakeip = fakeip,
-			    .generation = enable ? next_generation : 0 };
+  *cfg = (dns_intercept_t){
+    .table_id = table_id, .resolver_id = resolver_id, .fakeip = fakeip, .enabled = enable
+  };
   return 0;
 }
 
@@ -438,7 +452,7 @@ static clib_error_t *
 interface_event (vnet_main_t *vnm, u32 index, u32 is_add)
 {
   if (!is_add && index < vec_len (mihomo_dns_main.interfaces) &&
-      mihomo_dns_main.interfaces[index].generation)
+      mihomo_dns_main.interfaces[index].enabled)
     dns_intercept_set (index, false, 0, 0, false);
   return 0;
 }

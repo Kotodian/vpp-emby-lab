@@ -83,6 +83,19 @@ def check_groups(api, workers, capacity, client, pid, runtime):
     check(update("G", 5, "AC"))
     after = distribution("AC")
     assert all(after[key] == value for key, value in before.items() if value != "B")
+    check(update("G", 4, "AC"))
+    cli(
+        "packet-generator new { name untracked limit 1 node ip4-input size 64-64 "
+        "interface pg0 data { UDP: 192.0.2.2 -> 10.0.0.1 "
+        "UDP: 4000 -> 1234 incrementing 100 } }"
+    )
+    cli("trace add pg-input 3")
+    for i, expected in enumerate((0, 1, 0)):
+        assert len(packets("untracked", f"untracked{i}")) == expected
+    trace = cli("show trace")
+    assert "index 3 -> target 1" in trace and "index 3 -> target 0" in trace, trace
+    cli("clear trace")
+    # The same group keeps a separate new-session cursor on this worker.
     cli("sfdp tenant add 101 context 101")
     for direction in ("forward", "reverse"):
         cli(
@@ -104,6 +117,32 @@ def check_groups(api, workers, capacity, client, pid, runtime):
     assert not packets("f4", "fallback")
     check(update("G", 3, ["deny"]))
     assert len(packets("f1", "pinned")) == 3
+
+    def connections():
+        return check(api.mihomo_connections_get(table_id=101, cursor=0))
+
+    def wait_count(expected):
+        deadline = time.monotonic() + 3
+        while (page := connections()).count != expected:
+            assert time.monotonic() < deadline, page
+            time.sleep(0.01)
+        return page
+
+    page = wait_count(5)
+    pinned = next(row for row in page.connections if row.source_port == 5001)
+    assert pinned.outbound == "allow" and pinned.destination_port == 1234
+    assert pinned.upload == 6 * 64 and pinned.download == 0 and pinned.age_ms
+    assert page.upload_total == 18 * 64
+    close = api.mihomo_connections_close
+    assert close(table_id=102, id=pinned.id).retval == -6
+    check(close(table_id=101, id=pinned.id))
+    wait_count(4)
+    assert not packets("f1", "reused")
+    assert close(table_id=101, id=pinned.id).retval == -6
+    check(close(table_id=101, all=True))
+    assert wait_count(0).upload_total == 21 * 64
+    assert not packets("f1", "new")
+    assert wait_count(1).connections[0].id != pinned.id
     check(api.mihomo_fib_rule_add_del(is_add=False, **rule))
     for name in "GABC":
         check(update(name, 0, ""))

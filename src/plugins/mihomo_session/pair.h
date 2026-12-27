@@ -83,11 +83,8 @@ mihomo_pair_owner (u32 id)
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  u64 accepted;
-  u64 released;
-  u64 blocked;
-  u64 forwarded;
-  u64 full;
+  u8 *spare[4];
+  u32 n_spare;
   u32 *free_slots;
   void *pending;
   u16 *outbound_refs;

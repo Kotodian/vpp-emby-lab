@@ -163,6 +163,8 @@ static clib_error_t *
 sniff_api_init (vlib_main_t *vm)
 {
   mihomo_session_main.sniff_msg_id_base = setup_message_id_table ();
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+			      mihomo_session_main.sniff_msg_id_base + VL_API_MIHOMO_SNIFF_DUMP, 1);
   return 0;
 }
 

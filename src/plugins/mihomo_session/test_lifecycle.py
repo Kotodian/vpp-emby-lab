@@ -18,9 +18,10 @@ import time
 
 from scapy.all import IP, TCP, UDP, rdpcap, wrpcap
 from test_session import main, setup_policy
+from vpp_papi.vpp_stats import VPPStats
 
 
-def lifecycle(api, workers, capacity, *, with_mock):
+def lifecycle(api, workers, capacity, client_api, pid, runtime, *, with_mock):
     cli, check = setup_policy(api)
     cli("create packet-generator interface pg2")
     cli("set int ip address pg2 198.51.100.2/24")
@@ -292,7 +293,17 @@ def lifecycle(api, workers, capacity, *, with_mock):
                     for offset in range(first, first + 32768, 1024)
                 ]
             )
-        assert re.search(r"blocked [1-9]", cli("show mihomo session")), diagnostics()
+        status = cli("show mihomo session")
+        assert re.search(r"blocked [1-9]", status), diagnostics()
+        stats = VPPStats(socketname=str(Path(runtime) / "stats.sock"))
+        try:
+            for key in ("accepted", "released", "full", "forwarded", "blocked"):
+                metric = "forwarded-bytes" if key == "forwarded" else key
+                expected = [int(v) for v in re.findall(rf"{key} (\d+)", status)]
+                assert len(expected) == workers + 1
+                assert [row[0] for row in stats[f"/mihomo/session/{metric}"]] == expected
+        finally:
+            stats.disconnect()
         received = bytearray()
         for _ in range(32):
             outgoing = capture(2)
@@ -334,9 +345,15 @@ def lifecycle(api, workers, capacity, *, with_mock):
 
 if __name__ == "__main__":
     plugins = "plugin mihomo_session_plugin.so { enable }"
-    main(partial(lifecycle, with_mock=False), extra_plugins=plugins, description=__doc__)
+    main(
+        partial(lifecycle, with_mock=False),
+        extra_plugins=plugins,
+        description=__doc__,
+        with_runtime=True,
+    )
     main(
         partial(lifecycle, with_mock=True),
         extra_plugins=plugins + " plugin mihomo_session_unittest_plugin.so { enable }",
         description=__doc__,
+        with_runtime=True,
     )

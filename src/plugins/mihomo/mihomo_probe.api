@@ -27,7 +27,8 @@ define mihomo_probe_get
   u64 id;
 };
 
-/** State 0 pending, 1 HTTP response, 2 error, 3 timeout, 4 cancelled.
+/** State 0 pending, 1 HTTP response, 2 remote failure, 3 timeout, 4 cancelled,
+    5 local error (do not change peer health).
     Terminal reads consume results. Unread results expire after 60 seconds. */
 define mihomo_probe_get_reply
 {

@@ -15,12 +15,11 @@
 typedef vl_api_mihomo_fakeip_pool_t config_t;
 typedef vl_api_mihomo_fakeip_filter_t filter_t;
 
-/* The upper word is an even published generation or odd during retirement.
-   A reader pins that generation in the same CAS, so even a stalled reader
-   cannot race reclamation of a name page. Zero is an unused slot. */
+/* Pin before reading the record or its deadline. Only the owner can
+   withdraw a live slot, and only when its last reference has gone. */
 typedef struct
 {
-  u64 state;
+  u32 state;
   union
   {
     u64 until_ms;
@@ -99,14 +98,14 @@ domain_equal (hash_t *h, uword a, uword b)
 }
 
 static uword *by_table;
-static u32 generation;
 static vlib_node_registration_t expiry_node, release_node;
 static vlib_simple_counter_main_t pins, unpins;
 
 /* A reference surviving expiry replaces the timer with a single last-release
    notification. Only the owner reclaims or rearms the indexed slot. */
 #define WAIT_FOR_RELEASE (1u << 31)
-#define REF_MASK	 (WAIT_FOR_RELEASE - 1)
+#define SLOT_LIVE	 (1u << 30)
+#define REF_MASK	 (SLOT_LIVE - 1)
 static __clib_aligned (CLIB_CACHE_LINE_BYTES)
 u32 released_head = ~0u;
 
@@ -155,13 +154,16 @@ now_ms (void)
 int
 mihomo_fakeip_held_name (u64 handle, char *name)
 {
-  mapping_t *m = &mappings[(handle >> 24) & 63];
-  u32 index = handle & 0xffffff;
+  if (!handle || handle > ((u64) ARRAY_LEN (mappings) << 24))
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  u32 key = handle - 1;
+  mapping_t *m = &mappings[key >> 24];
+  u32 index = key & 0xffffff;
   if (!name || index >= vec_len (m->slots))
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   slot_t *s = &m->slots[index];
-  u64 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
-  if ((state >> 32) != (handle >> 32) || !(state & REF_MASK))
+  u32 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
+  if (!(state & REF_MASK))
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   clib_memcpy (name, record (m, index)->name, 254);
   return 0;
@@ -170,16 +172,19 @@ mihomo_fakeip_held_name (u64 handle, char *name)
 void
 mihomo_fakeip_release (u64 handle)
 {
-  mapping_t *m = &mappings[(handle >> 24) & 63];
-  u32 index = handle & 0xffffff;
+  if (!handle || handle > ((u64) ARRAY_LEN (mappings) << 24))
+    return;
+  u32 key = handle - 1;
+  mapping_t *m = &mappings[key >> 24];
+  u32 index = key & 0xffffff;
   if (index >= vec_len (m->slots))
     return;
   slot_t *s = &m->slots[index];
-  u64 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
-  while ((state >> 32) == (handle >> 32) && (state & REF_MASK))
+  u32 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
+  while (state & REF_MASK)
     {
-      bool notify = (u32) state == (WAIT_FOR_RELEASE | 1);
-      u64 next = notify ? state & ~0xffffffffULL : state - 1;
+      bool notify = state == (SLOT_LIVE | WAIT_FOR_RELEASE | 1);
+      u32 next = notify ? SLOT_LIVE : state - 1;
       if (!__atomic_compare_exchange_n (&s->state, &state, next, false, __ATOMIC_ACQ_REL,
 					__ATOMIC_ACQUIRE))
 	continue;
@@ -191,8 +196,8 @@ mihomo_fakeip_release (u64 handle)
 	  u32 head = __atomic_load_n (&released_head, __ATOMIC_RELAXED);
 	  do
 	    *link = head;
-	  while (!__atomic_compare_exchange_n (&released_head, &head, (u32) handle, false,
-					       __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+	  while (!__atomic_compare_exchange_n (&released_head, &head, key, false, __ATOMIC_RELEASE,
+					       __ATOMIC_RELAXED));
 	  vlib_node_set_interrupt_pending (vlib_get_main_by_index (owner ()), release_node.index);
 	}
       return;
@@ -209,17 +214,16 @@ mihomo_fakeip_hold (u32 table_id, ip4_address_t address, mihomo_fakeip_result_t 
   if (index >= m->cfg.capacity)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   slot_t *s = &m->slots[index];
-  u64 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
+  u32 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
   for (int retry = 0; retry < 8; retry++)
     {
-      u32 version = state >> 32;
-      if (!version || (version & 1) || (state & REF_MASK) == REF_MASK)
+      if (!(state & SLOT_LIVE) || (state & REF_MASK) == REF_MASK)
 	break;
       if (!__atomic_compare_exchange_n (&s->state, &state, state + 1, false, __ATOMIC_ACQUIRE,
 					__ATOMIC_ACQUIRE))
 	continue;
       count (m, pins);
-      u64 handle = ((u64) version << 32) | ((m - mappings) << 24) | index;
+      u64 handle = 1 + (((m - mappings) << 24) | index);
       if (__atomic_load_n (&s->until_ms, __ATOMIC_ACQUIRE) <= now_ms ())
 	{
 	  mihomo_fakeip_release (handle);
@@ -238,7 +242,10 @@ mihomo_fakeip_lookup (u32 table_id, ip4_address_t address, mihomo_fakeip_result_
 {
   int rv = mihomo_fakeip_hold (table_id, address, out);
   if (!rv)
-    mihomo_fakeip_release (out->handle);
+    {
+      mihomo_fakeip_release (out->handle);
+      out->handle = 0;
+    }
   return rv;
 }
 
@@ -282,11 +289,11 @@ reap_disabled (void *arg)
 static void
 retire (mapping_t *m, slot_t *s)
 {
-  u64 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
+  u32 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
   while (true)
     {
       bool busy = state & REF_MASK;
-      u64 next = busy ? state | WAIT_FOR_RELEASE : state | (1ULL << 32);
+      u32 next = busy ? state | WAIT_FOR_RELEASE : 0;
       if (__atomic_compare_exchange_n (&s->state, &state, next, false, __ATOMIC_ACQ_REL,
 				       __ATOMIC_ACQUIRE))
 	{
@@ -306,7 +313,6 @@ retire (mapping_t *m, slot_t *s)
     }
   s->next_free = m->free_head;
   m->free_head = index;
-  __atomic_store_n (&s->state, 0, __ATOMIC_RELEASE);
   u32 used = __atomic_sub_fetch (&m->used, 1, __ATOMIC_RELEASE);
   vlib_set_simple_counter (&in_use, owner (), m - mappings, used);
   count (m, expired);
@@ -457,10 +463,6 @@ mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, 
       else
 	index = m->next_unused++;
       slot_t *s = &m->slots[index];
-      generation += 2;
-      if (!generation)
-	generation = 2;
-      __atomic_store_n (&s->state, (u64) (generation - 1) << 32, __ATOMIC_RELEASE);
       name_page_t *page = &m->pages[index / PAGE_NAMES];
       if (!page->live++)
 	{
@@ -475,7 +477,7 @@ mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, 
       hash_set1 (m->by_name, index);
       arm (m, index, deadline);
       __atomic_store_n (&s->until_ms, deadline, __ATOMIC_RELAXED);
-      __atomic_store_n (&s->state, (u64) generation << 32, __ATOMIC_RELEASE);
+      __atomic_store_n (&s->state, SLOT_LIVE, __ATOMIC_RELEASE);
       u32 used = __atomic_add_fetch (&m->used, 1, __ATOMIC_RELEASE);
       vlib_set_simple_counter (&in_use, owner (), m - mappings, used);
       count (m, allocated);
@@ -678,6 +680,8 @@ static clib_error_t *
 fakeip_api_init (vlib_main_t *vm)
 {
   mihomo_dns_main.fakeip_msg_id_base = setup_message_id_table ();
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+			      mihomo_dns_main.fakeip_msg_id_base + VL_API_MIHOMO_FAKEIP_DUMP, 1);
   return 0;
 }
 

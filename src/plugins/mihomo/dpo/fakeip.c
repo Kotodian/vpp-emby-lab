@@ -6,7 +6,6 @@
 
 mihomo_fakeip_route_t *mihomo_fakeip_routes;
 dpo_type_t mihomo_fakeip_type;
-static u32 generation;
 
 bool
 mihomo_fakeip_conflict (u32 fib, ip4_address_t address, u8 len)
@@ -56,7 +55,7 @@ mihomo_fakeip_route (bool add, u32 table_id, ip4_address_t base, u8 len)
 	  return VNET_API_ERROR_RSRC_IN_USE;
 
       fib_table_lock (fib, FIB_PROTOCOL_IP4, mihomo_main.source);
-      *route = (mihomo_fakeip_route_t){ .base = base, .len = len, .generation = ++generation };
+      *route = (mihomo_fakeip_route_t){ .base = base, .len = len };
       mihomo_flow_configure_fib (fib, table_id);
       dpo_id_t dpo = DPO_INVALID;
       dpo_set (&dpo, mihomo_fakeip_type, DPO_PROTO_IP4, fib);
@@ -94,7 +93,7 @@ to_owner (vlib_buffer_t *b, u32 fib)
   b->flow_id = config->context_id;
   *mihomo_buffer (b) = (mihomo_buffer_opaque_t){
     .sfdp.tenant_index = config->tenant_index,
-    .selected = mihomo_fakeip_routes[fib].generation,
+    .selected = fib,
     .source_type = mihomo_fakeip_type,
   };
 }

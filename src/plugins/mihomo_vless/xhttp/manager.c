@@ -69,7 +69,7 @@ plan_open (u32 id, bool retry, f64 now)
   const mihomo_xhttp_endpoint_t *ep = &d->endpoint;
   u32 first = retry ? d->parent_index + 1 : 0;
   d->parent_index = SESSION_INVALID_INDEX;
-  if (!retry && !prepare_target (d))
+  if (d->cancelled || (!retry && !prepare_target (d)))
     goto dispatch;
   bool full = true;
   for (u32 i = 0; i < XH_PARENTS; i++)
@@ -95,7 +95,8 @@ plan_open (u32 id, bool retry, f64 now)
   if (!full && clib_atomic_load_acq_n (&xh_connecting) < XH_FLOWS)
     {
       clib_atomic_fetch_add_relax (&xh_connecting, 1);
-      d->deadline = (u32) (u64) ((now + XH_TIMEOUT) * 1000) ?: 1;
+      if (!d->probe || session_connect_remaining_ms (d->deadline, now) > XH_TIMEOUT * 1000)
+	d->deadline = (u32) (u64) ((now + XH_TIMEOUT) * 1000) ?: 1;
       clib_atomic_store_rel_n (xh_dial_state (id), XH_CONNECTING);
       xh_dispatch (transport_cl_thread (), XH_DIAL_CMD + id);
       return;

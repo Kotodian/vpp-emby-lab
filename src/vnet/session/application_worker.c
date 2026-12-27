@@ -676,6 +676,24 @@ app_worker_init_connected (app_worker_t * app_wrk, session_t * s)
   return app_worker_alloc_session_fifos (sm, s);
 }
 
+/* A builtin app can cancel a half-open after CONNECTED has already been
+ * queued. Mark those notifications with an invalid context before the app
+ * reuses its indices. Keep the events in order so that a refused connection
+ * goes through the normal session_input detach and cleanup path. */
+void
+app_worker_invalidate_connects (app_worker_t *app_wrk, uword *contexts)
+{
+  ASSERT (vlib_thread_is_main_w_barrier ());
+  session_event_t *evt;
+  u32 thread;
+  vec_foreach_index (thread, app_wrk->wrk_evts)
+    clib_fifo_foreach (evt, app_wrk->wrk_evts[thread], ({
+			 if (evt->event_type == SESSION_CTRL_EVT_CONNECTED &&
+			     clib_bitmap_get (contexts, evt->as_u64[1] >> 32))
+			   evt->as_u64[1] |= (u64) ~0u << 32;
+		       }));
+}
+
 int
 app_worker_connect_notify (app_worker_t * app_wrk, session_t * s,
 			   session_error_t err, u32 opaque)

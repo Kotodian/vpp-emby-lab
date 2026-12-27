@@ -5,7 +5,10 @@
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 
-mihomo_main_t mihomo_main = { .sniff_dpo = DPO_INVALID };
+mihomo_main_t mihomo_main = {
+  .sniff_dpo = DPO_INVALID,
+  .traffic = { .stat_segment_name = "/mihomo/flows/traffic" },
+};
 
 static clib_error_t *
 mihomo_init (vlib_main_t *vm)

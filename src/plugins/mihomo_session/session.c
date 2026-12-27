@@ -325,8 +325,6 @@ show_ingress (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 		   sm->listener == SESSION_INVALID_HANDLE ? "inactive" : "active");
   for (u32 i = 0; i < vec_len (sm->workers); i++)
     {
-      ingress_worker_t *w = &sm->workers[i];
-      vlib_cli_output (vm, "thread %u accepted %llu released %llu", i, w->accepted, w->released);
       pair_show (vm, i);
       session_t *s;
       pool_foreach (s, session_main_get_worker (i)->sessions)

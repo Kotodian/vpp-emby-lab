@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-option version = "1.4.0";
+option version = "2.0.0";
 
 import "vnet/ip/ip_types.api";
 
@@ -225,14 +225,14 @@ typedef mihomo_ruleset_entry
   string group[128];
 };
 
-/** Zero generation selects current. Zero limit reads metadata only.
+/** Start with zero stream, offset and limit to read metadata.
+    Publication invalidates outstanding reads for this table.
     Pages contain at most 32 entries in upload order. */
 define mihomo_ruleset_get
 {
   u32 client_index;
   u32 context;
   u32 table_id;
-  u64 generation;
   u8 stream_id;
   u32 offset;
   u32 limit;
@@ -242,7 +242,6 @@ define mihomo_ruleset_get_reply
 {
   u32 context;
   i32 retval;
-  u64 generation;
   u32 domain_table_id;
   u32 domain_count;
   u32 policy_count;
@@ -251,7 +250,7 @@ define mihomo_ruleset_get_reply
   vl_api_mihomo_ruleset_entry_t entries[count];
 };
 
-/** Compare generation exactly. Each stream holds at most 262144 rows.
+/** Read metadata first. Only one writer may own a table. Each stream holds at most 262144 rows.
     Empty streams together remove the ruleset. Client-owned handles
     expire after 60 seconds of inactivity or client disconnect. */
 define mihomo_ruleset_begin
@@ -259,7 +258,6 @@ define mihomo_ruleset_begin
   u32 client_index;
   u32 context;
   u32 table_id;
-  u64 generation;
   u32 domain_table_id;
   u32 domain_count;
   u32 policy_count;
@@ -343,4 +341,51 @@ define mihomo_group_lb_details
   u32 selected;
   u32 count;
   vl_api_mihomo_group_child_t members[count];
+};
+
+/** IPv4 SFDP counters in original client direction. ID is opaque. */
+typedef mihomo_connection
+{
+  u64 id;
+  u8 protocol;
+  vl_api_ip4_address_t source;
+  vl_api_ip4_address_t destination;
+  u16 source_port;
+  u16 destination_port;
+  u64 upload;
+  u64 download;
+  u64 age_ms;
+  string host[254];
+  string outbound[128];
+};
+
+/** Bounded live walk. Start at cursor 0, end when next_cursor is zero.
+    An intermediate page may be empty. */
+define mihomo_connections_get
+{
+  u32 client_index;
+  u32 context;
+  u32 table_id;
+  u32 cursor;
+};
+
+define mihomo_connections_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 next_cursor;
+  u64 upload_total;
+  u64 download_total;
+  u16 count;
+  vl_api_mihomo_connection_t connections[count];
+};
+
+/** Queue owner expiry for a session ID, or drain this tenant. */
+autoreply define mihomo_connections_close
+{
+  u32 client_index;
+  u32 context;
+  u32 table_id;
+  bool all;
+  u64 id;
 };

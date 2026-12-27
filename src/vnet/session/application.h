@@ -387,6 +387,7 @@ int app_worker_session_fifo_tuning (app_worker_t * app_wrk, session_t * s,
 				    session_ft_action_t act, u32 len);
 void app_worker_add_event (app_worker_t *app_wrk, session_t *s,
 			   session_evt_type_t evt_type);
+__clib_export void app_worker_invalidate_connects (app_worker_t *app_wrk, uword *contexts);
 __clib_export void app_worker_add_event_custom (app_worker_t *app_wrk,
 						clib_thread_index_t thread_index,
 						session_event_t *evt);

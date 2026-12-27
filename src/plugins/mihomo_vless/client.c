@@ -84,6 +84,9 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
     return;
   switch (event)
     {
+    case XHTTP_BOUND:
+      return;
+    case XHTTP_LOCAL_ERROR:
     case XHTTP_FAILED:
     case XHTTP_TIMEOUT:
       finish (id, true, true);
@@ -194,7 +197,8 @@ probe_prepare (const u8 *name, vless_flow_t *flow, mihomo_xhttp_endpoint_t *ep,
 
 __clib_export const vless_probe_vft_t mihomo_vless_probe = {
   .prepare = probe_prepare,
-  .open = mihomo_xhttp_open,
+  .open = xh_probe_open,
+  .cancel = xh_probe_cancel,
   .request = vless_write_request,
   .write = mihomo_xhttp_write,
   .read = vless_read_payload,
@@ -327,6 +331,8 @@ static clib_error_t *
 vless_api_init (vlib_main_t *vm)
 {
   vless_main.msg_id_base = setup_message_id_table ();
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+			      vless_main.msg_id_base + VL_API_MIHOMO_VLESS_DUMP, 1);
   /* The generated handler registration enables tracing unconditionally. */
   my_api_main->msg_data[vless_main.msg_id_base + VL_API_MIHOMO_VLESS_ADD_DEL].trace_enable = 0;
   my_api_main->msg_data[vless_main.msg_id_base + VL_API_MIHOMO_VLESS_DETAILS].trace_enable = 0;

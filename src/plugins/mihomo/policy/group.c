@@ -89,14 +89,14 @@ mihomo_group_select (const u8 *name, const u8 *outbound)
 
   mihomo_outbound_t *ob = mihomo_outbound_get (*oid);
   dpo_copy (&group->next, &ob->dpo);
-  group->selected = *oid;
+  clib_atomic_store_rel_n (&group->selected, *oid);
   return 0;
 }
 
 /* Validate all ancestors, including inactive edges. A child replacement can
    otherwise silently deepen a parent beyond the bounded data-plane walk. */
 static u32
-depth (index_t id, u8 *memo, u32 level)
+depth (index_t id, u8 *memo, u32 level, index_t changed, mihomo_child_t *replacement)
 {
   if (level > MIHOMO_GROUP_DEPTH)
     return level;
@@ -105,10 +105,11 @@ depth (index_t id, u8 *memo, u32 level)
   memo[id] = MIHOMO_GROUP_DEPTH + 1;
   u32 height = 1;
   mihomo_child_t *child;
-  vec_foreach (child, mihomo_group_get (id)->children)
+  mihomo_child_t *children = id == changed ? replacement : mihomo_group_get (id)->children;
+  vec_foreach (child, children)
     if (child->is_group)
       {
-	u32 below = depth (child->index, memo, level + 1);
+	u32 below = depth (child->index, memo, level + 1, changed, replacement);
 	if (below >= MIHOMO_GROUP_DEPTH)
 	  return MIHOMO_GROUP_DEPTH + 1;
 	height = clib_max (height, below + 1);
@@ -173,13 +174,8 @@ consistent_buckets (mihomo_group_t *g)
 }
 
 static void
-stack_children (mihomo_group_t *g)
+prepare_buckets (mihomo_group_t *g)
 {
-  if (g->mode < MIHOMO_ROUND_ROBIN)
-    {
-      child_dpo (&g->children[g->selected], &g->next);
-      return;
-    }
   for (u32 i = 0; i < vec_len (g->children); i++)
     if (g->children[i].active)
       vec_add1 (g->eligible, i);
@@ -189,6 +185,16 @@ stack_children (mihomo_group_t *g)
     vec_validate_aligned (g->cursors, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   if (g->mode == MIHOMO_CONSISTENT_HASH && vec_len (g->eligible) > 1)
     consistent_buckets (g);
+}
+
+static void
+stack_children (mihomo_group_t *g)
+{
+  if (g->mode < MIHOMO_ROUND_ROBIN)
+    {
+      child_dpo (&g->children[g->selected], &g->next);
+      return;
+    }
   u32 count = vec_len (g->eligible);
   u32 buckets = max_pow2 (count);
   index_t lb = load_balance_create (buckets, DPO_PROTO_IP4, IP_FLOW_HASH_DST_ADDR);
@@ -247,39 +253,59 @@ mihomo_group_update (vl_api_mihomo_group_lb_update_t *mp)
 	}
       vec_add1 (children, child);
     }
-  if (mp->mode == g->mode && mp->selected == g->selected && mp->count == vec_len (g->children) &&
-      mp->count && !memcmp (g->children, children, vec_bytes (children)))
+  if (mp->mode == g->mode && mp->count && mp->count == vec_len (g->children) &&
+      !memcmp (g->children, children, vec_bytes (children)))
     {
+      /* Membership pins every candidate. A selector change publishes one
+	 index into the existing vector, with no graph or pool changes. */
+      if (mp->selected != g->selected)
+	{
+	  child_dpo (&g->children[mp->selected], &g->next);
+	  clib_atomic_store_rel_n (&g->selected, mp->selected);
+	}
       vec_free (children);
       return 0;
     }
-  mihomo_child_t *old = g->children;
-  g->children = children;
+  /* Validate the replacement without mutating the graph seen by workers.
+     Only the API main thread may change group membership. */
+  mihomo_group_t next = { .children = children,
+			  .mode = mp->count ? mp->mode : 0,
+			  .selected = mp->count ? mp->selected : INDEX_INVALID };
   if (mp->count)
     {
       u8 *memo = 0;
       vec_validate (memo, vec_len (mihomo_main.groups) - 1);
       mihomo_group_t *parent;
       pool_foreach (parent, mihomo_main.groups)
-	if (depth (parent - mihomo_main.groups, memo, 1) > MIHOMO_GROUP_DEPTH)
+	if (depth (parent - mihomo_main.groups, memo, 1, id, children) > MIHOMO_GROUP_DEPTH)
 	  {
 	    vec_free (memo);
-	    g->children = old;
 	    vec_free (children);
 	    return VNET_API_ERROR_INVALID_VALUE;
 	  }
       vec_free (memo);
+      if (next.mode >= MIHOMO_ROUND_ROBIN)
+	prepare_buckets (&next);
     }
+  vlib_main_t *vm = vlib_get_main ();
+  vlib_worker_thread_barrier_sync (vm);
+  mihomo_child_t *old = g->children;
+  index_t *eligible = g->eligible;
+  mihomo_cursor_t *cursors = g->cursors;
   child_refs (children, 1);
   child_refs (old, -1);
-  vec_free (old);
-  vec_free (g->eligible);
-  vec_free (g->cursors);
   dpo_reset (&g->next);
-  g->mode = mp->count ? mp->mode : 0;
-  g->selected = mp->count ? mp->selected : INDEX_INVALID;
+  g->children = children;
+  g->mode = next.mode;
+  g->selected = next.selected;
+  g->eligible = next.eligible;
+  g->cursors = next.cursors;
   if (mp->count)
     stack_children (g);
+  vlib_worker_thread_barrier_release (vm);
+  vec_free (old);
+  vec_free (eligible);
+  vec_free (cursors);
   return 0;
 missing:
   vec_free (children);

@@ -155,7 +155,8 @@ typedef struct
 {
   int (*prepare) (const u8 *name, vless_flow_t *flow, mihomo_xhttp_endpoint_t *ep,
 		  const ip4_address_t *target, u16 port, const char *domain);
-  typeof (mihomo_xhttp_open) *open;
+  typeof (xh_probe_open) *open;
+  typeof (xh_probe_cancel) *cancel;
   typeof (vless_write_request) *request;
   typeof (mihomo_xhttp_write) *write;
   typeof (vless_read_payload) *read;

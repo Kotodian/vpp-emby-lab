@@ -349,13 +349,20 @@ def check_flows(api, workers, capacity):
     assert not tenants()
 
 
-def main(check=check_flows, extra_plugins="", description=__doc__, with_runtime=False):
+def main(
+    check=check_flows,
+    extra_plugins="",
+    description=__doc__,
+    with_runtime=False,
+    sessions_log2=None,
+):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("build", type=Path)
     parser.add_argument("--workers", type=int, choices=(0, 2), default=0)
     args = parser.parse_args()
     build = args.build.resolve()
-    sessions_log2 = 10 if args.workers else 5
+    if sessions_log2 is None:
+        sessions_log2 = 10 if args.workers else 5
     plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_plugin.so")).parent
     with tempfile.TemporaryDirectory(prefix="mihomo-") as runtime:
         tag = Path(runtime).name

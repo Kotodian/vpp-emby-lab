@@ -62,7 +62,7 @@ typedef struct
   dpo_id_t *rules;
   u32 table_index, first_ip, fallback, first_domain;
   u32 fib;
-  u32 id, generation;
+  u32 id;
   domain_slot_t *entries;
   CLIB_CACHE_LINE_ALIGN_MARK (cache1);
   uword *ip_ranks;
@@ -126,7 +126,7 @@ int domain_compile (domain_table_t *t);
 void domain_free_table (domain_table_t *t);
 void domain_free_policy (domain_policy_t *p);
 int domain_prepare_policy (domain_policy_t *p, domain_table_t *t);
-void domain_publish (domain_table_t *t, domain_policy_t *p);
+void domain_publish (domain_table_t *t, domain_policy_t *p, domain_table_t *retired);
 bool mihomo_ruleset_active (u32 id);
 
 #define RULESET_PAGE 32
@@ -144,6 +144,9 @@ int ruleset_get (vl_api_mihomo_ruleset_get_t *mp, vl_api_mihomo_ruleset_get_repl
 #define RULESET_ACTION_BYTES 128ULL
 #define RULESET_FIB_BYTES    768ULL
 int ruleset_check_budget (u64 replaced, u64 next, u64 temporary);
+int ruleset_check_publish (u64 replaced, u64 next, u64 temporary, domain_table_t *old,
+			   domain_table_t *table);
+int ruleset_check_workspace (u64 bytes);
 void ruleset_account_change (u64 replaced, u64 next);
 static inline u64
 domain_private_program_bytes (domain_table_t *t)

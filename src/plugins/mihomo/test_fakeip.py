@@ -174,6 +174,14 @@ def check_fakeip(api, workers, capacity, ruleset=None):
             checksums(back, proto)
 
         verify_trace()
+        page = api.mihomo_connections_get(table_id=101, cursor=0)
+        assert page.retval == 0 and page.count == 3
+        assert page.upload_total == page.download_total == 96
+        for row in page.connections:
+            assert row.upload == row.download == (40 if row.protocol == 6 else 28)
+            assert str(row.source) == client and row.source_port == 4321
+            assert row.host in ("host1.example", "host2.example", "host3.example")
+            assert row.outbound == "allow"
         if ruleset:
             for prefix in ("0.0.0.0/0", server + "/32"):
                 check(api.mihomo_fib_rule_add_del(is_add=False, table_id=101, prefix=prefix))
@@ -254,7 +262,9 @@ def check_fakeip(api, workers, capacity, ruleset=None):
         time.sleep(0.05)
         assert not any(IP in p and p[IP].id == 112 and p[IP].dst == server for p in packets(1))
         # The stale completion was discarded. Retry under the current policy.
-        bind([domain(1), action(7, "allow")])
+        # The independently installed /32 is absent from this policy.
+        # Its /24 ancestor still has a higher priority than the deny rule.
+        bind([action(5, "allow", "203.0.113.0/24"), domain(0), fallback])
         send(IP(src=client, dst=delayed, id=114) / UDP(sport=5102, dport=443))
         receive(1, lambda p: p.dst == server and p.id == 114)
         bind([])

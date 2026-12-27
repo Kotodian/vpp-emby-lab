@@ -298,7 +298,8 @@ typedef struct sfdp_session
   u8 proto;
   u16 tenant_idx;
   u16 owning_thread_index;
-  u8 unused0[16];
+  f64 created_at;
+  u8 unused0[8];
   u8 pseudo_dir[SFDP_SESSION_N_KEY];
   u8 type; /* see sfdp_session_type_t */
   u8 key_flags;
@@ -870,6 +871,7 @@ sfdp_session_generate_and_set_id (sfdp_main_t *sfdp,
   ptd->session_id_ctr +=
     2; /* two at a time, because last bit is reserved for direction */
   session->session_id = session_id;
+  session->created_at = vlib_time_now (vlib_get_main ());
   value = sfdp_session_mk_table_value (thread_index, pseudo_flow_idx,
 				       session->session_version);
   kv2.key = session_id;
@@ -995,6 +997,8 @@ clib_error_t *sfdp_get_pre_filter (sfdp_main_t *sfdp, u32 tenant_id,
 u64 sfdp_tenant_active_sessions (sfdp_main_t *sfdp, u32 tenant_index);
 int sfdp_tenant_drain (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id);
 int sfdp_tenant_delete (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id);
+/* Only for a live session on its owning thread. */
+__clib_export int sfdp_expire_owned_session (u32 index);
 int sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all);
 int sfdp_kill_session_batch (sfdp_main_t *sfdp, u32 max);
 __clib_export void sfdp_normalise_ip4_key (sfdp_session_t *session, sfdp_session_ip4_key_t *result,

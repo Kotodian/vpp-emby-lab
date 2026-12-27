@@ -4,7 +4,7 @@ maintainer: QianKaiLin <417350372@qq.com>
 features:
   - Intercept IPv4 UDP/53 per ingress interface and answer A queries via the shared resolver
   - Allocate Fake-IP leases per policy table with bounded slots and on-demand name pages
-  - Pin generation-checked mappings across workers and quarantine revoked leases until expiry
+  - Pin live mapping slots across workers and quarantine revoked leases until expiry
   - Resolve IPv4 A records via VPP Session in table 0 (enable Session first)
   - UDP with TCP retry on truncation, or persistent TCP
   - DoT and DoH over HTTP/2 or HTTP/1.1 with tlsopenssl, DoQ and DoH3 with quic and quic_quicly

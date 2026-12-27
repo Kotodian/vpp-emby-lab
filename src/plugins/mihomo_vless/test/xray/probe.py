@@ -117,6 +117,21 @@ def exercise(api, root, workers, echo, upstream, proxy, cancel_connected=False):
             check(api.mihomo_probe_cancel(id=1))
             assert wait(1).state == 4
             wait_for(lambda: counters()["/mihomo/probe/current"] == 0)
+            if proxy:
+                # Withhold PG replies. More than 64 accepted dials must be
+                # cancellable before the first transport deadline.
+                for batch in range(3):
+                    ids = range(100 + 24 * batch, 124 + 24 * batch)
+                    for ident in ids:
+                        check(start(ident, timeout=15000))
+                    time.sleep(0.05)
+                    for ident in ids:
+                        check(api.mihomo_probe_cancel(id=ident))
+                        assert api.mihomo_probe_get(id=ident).state == 4
+                    wait_for(lambda: counters()["/mihomo/probe/current"] == 0)
+                assert not sum(
+                    row[0] for row in stats.get_counter("/mihomo/xhttp/allocation_failures")
+                )
             return
         reply = wait(1, pump)
         if not proxy:
@@ -130,6 +145,8 @@ def exercise(api, root, workers, echo, upstream, proxy, cancel_connected=False):
         check(start(3, 100))
         assert wait(3).state == 3
         if not proxy:
+            check(start(5, 500, "0.0.0.0"))
+            assert wait(5).state == 5  # local resolver disabled
             check(start(4, 500, "203.0.113.42"))
             assert wait(4).state in (2, 3)
             for i in range(32):

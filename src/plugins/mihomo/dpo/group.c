@@ -74,12 +74,14 @@ mihomo_group_next (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
     .ingress_thread = vm->thread_index,
     .source_type = mihomo_main.group_type,
   };
+  mihomo_trace (vm, node, b, id, INDEX_INVALID);
   return MIHOMO_NEXT_SFDP;
 
 stateless:
   {
     /* Transparent delivery requires an SFDP owner and a pinned selection. */
-    index_t selected = mihomo_group_pick (id, ip->dst_address, true);
+    index_t selected = mihomo_group_pick (id, ip->dst_address, true, true);
+    mihomo_trace (vm, node, b, id, selected);
     if (selected == INDEX_INVALID ||
 	mihomo_outbound_get (selected)->action == MIHOMO_ACTION_SESSION)
       {
@@ -107,8 +109,6 @@ VLIB_NODE_FN (mihomo_group_node)
     {
       vlib_buffer_t *b = buffers[i];
       index_t index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-      mihomo_group_t *group = mihomo_group_get (index);
-      mihomo_trace (vm, node, b, index, group->selected);
       nexts[i] = mihomo_group_next (vm, node, b, index);
     }
   vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);

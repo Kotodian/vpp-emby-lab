@@ -516,18 +516,8 @@ sfdp_set_icmp_error_node (sfdp_main_t *sfdp, u32 tenant_id, u8 is_ip6,
 
 /* Expire a session immediately, bypassing the timing wheel.
  *
- * INVARIANT: must be called with the worker barrier held (workers stopped).
- * Callers guarantee this:
- *   - Tenant drain process: explicit barrier per batch
- *   - CLI:  vlib/cli.c dispatches non-is_mp_safe commands under barrier_sync
- *   - API:  vlibmemory/memory_api.c acquires vl_msg_api_barrier_sync() for
- *           non-is_mp_safe messages, which include sfdp_kill_session and
- *           sfdp_kill_session_batch
- *
- * With workers stopped it is safe to:
- *   - write directly into the worker-owned ptd->expired_sessions vector
- *     without a lock (no concurrent reader/writer),
- *   - call sfdp_session_timer_stop() on the worker-owned timer wheel.
+ * Only the owner or main with the worker barrier held can update
+ * the expired vector and stop a timer on the owner's wheel.
  */
 static void
 sfdp_expire_session_now (sfdp_session_t *session, f64 now)
@@ -559,6 +549,18 @@ sfdp_expire_session_now (sfdp_session_t *session, f64 now)
 
   /* Wake up sfdp-expire on the owning worker. */
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread_index), sfdp_expire_node.index);
+}
+
+int
+sfdp_expire_owned_session (u32 index)
+{
+  sfdp_session_t *session = sfdp_session_at_index_no_check (index);
+  vlib_main_t *vm = vlib_get_main ();
+  if (session->owning_thread_index != vm->thread_index ||
+      SFDP_SESSION_TIMER (session)->expiry_pending)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  sfdp_expire_session_now (session, vlib_time_now (vm));
+  return 0;
 }
 
 /* Coalesce requests into one pass. Requests received while suspended

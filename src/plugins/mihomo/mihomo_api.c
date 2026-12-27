@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo/policy/domain.h>
+#include <mihomo/flow/connections.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
 #include <vnet/ip/ip_types_api.h>
@@ -397,18 +398,46 @@ vl_api_mihomo_ruleset_abort_t_handler (vl_api_mihomo_ruleset_abort_t *mp)
   REPLY_MACRO_END (VL_API_MIHOMO_RULESET_ABORT_REPLY);
 }
 
+static void
+vl_api_mihomo_connections_get_t_handler (vl_api_mihomo_connections_get_t *mp)
+{
+  mihomo_connections_get (mp);
+}
+
+static void
+vl_api_mihomo_connections_close_t_handler (vl_api_mihomo_connections_close_t *mp)
+{
+  mihomo_connections_close (mp);
+}
+
 #include <mihomo/mihomo.api.c>
 
 static clib_error_t *
 mihomo_api_init (vlib_main_t *vm)
 {
   mihomo_main.msg_id_base = setup_message_id_table ();
-  /* Compile on the API main thread. Only publication needs the barrier. */
-  vl_api_set_msg_thread_safe (vlibapi_get_main (),
-			      mihomo_main.msg_id_base + VL_API_MIHOMO_DOMAIN_TABLE_REPLACE, 1);
-  u16 messages[] = { VL_API_MIHOMO_RULESET_GET, VL_API_MIHOMO_RULESET_BEGIN,
-		     VL_API_MIHOMO_RULESET_APPEND, VL_API_MIHOMO_RULESET_COMMIT,
-		     VL_API_MIHOMO_RULESET_ABORT };
+  /* Main owns configuration. Table and group replacements synchronize
+     only while publishing, and connection requests run on SFDP owners. */
+  const u16 messages[] = {
+    VL_API_MIHOMO_GROUP_DUMP,
+    VL_API_MIHOMO_OUTBOUND_DUMP,
+    VL_API_MIHOMO_SESSION_OUTBOUND_DUMP,
+    VL_API_MIHOMO_GROUP_MEMBER_DUMP,
+    VL_API_MIHOMO_GROUP_LB_DUMP,
+    VL_API_MIHOMO_RULE_DUMP,
+    VL_API_MIHOMO_DOMAIN_TABLE_DUMP,
+    VL_API_MIHOMO_DOMAIN_POLICY_DUMP,
+    VL_API_MIHOMO_DOMAIN_TABLE_REPLACE,
+    VL_API_MIHOMO_GROUP_SELECT,
+    VL_API_MIHOMO_GROUP_LB_UPDATE,
+    VL_API_MIHOMO_RULESET_GET,
+    VL_API_MIHOMO_RULESET_BEGIN,
+    VL_API_MIHOMO_RULESET_APPEND,
+    VL_API_MIHOMO_RULESET_COMMIT,
+    VL_API_MIHOMO_RULESET_ABORT,
+    VL_API_MIHOMO_CONNECTIONS_GET,
+    VL_API_MIHOMO_CONNECTIONS_CLOSE,
+  };
   for (u32 i = 0; i < ARRAY_LEN (messages); i++)
     vl_api_set_msg_thread_safe (vlibapi_get_main (), mihomo_main.msg_id_base + messages[i], 1);
   return 0;

@@ -67,6 +67,9 @@ typedef struct
   u64 cookie;
   char target[sizeof (((mihomo_xhttp_endpoint_t *) 0)->path) + 40];
   u32 base_len, target_len, query_offset, deadline;
+  session_handle_t half_open;
+  u32 pending_acks;
+  bool probe, cancelled;
 } xh_dial_t;
 
 typedef enum
@@ -109,7 +112,7 @@ typedef struct
   mihomo_xhttp_notify_t notify;
   u32 parent_index, base_len;
   xh_stream_t get;
-  bool ready, readable, writable, failed, cancelled;
+  bool ready, readable, writable, failed, cancelled, probe;
 
   CLIB_CACHE_LINE_ALIGN_MARK (upload);
   xh_stream_t post;
@@ -144,8 +147,6 @@ typedef struct
   void *commands;
 } xh_worker_t;
 
-/* api_context is the request index. Only the terminal connect callback
- * releases an accepted dial, including on transport timeout. */
 typedef enum
 {
   XH_UNUSED,

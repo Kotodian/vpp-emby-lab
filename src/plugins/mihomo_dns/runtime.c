@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_dns/resolver.h>
+#include <mihomo_dns/policy.h>
 #include <dns/dns_packet.h>
 
 #include <sys/random.h>
@@ -77,7 +77,10 @@ start_attempt (dns_worker_t *worker, dns_entry_t *entry, f64 now)
     {
       if (entry->attempts)
 	entry->upstream = (entry->upstream + 1) % count;
+      /* Reserve a share of the original deadline for the backup group. */
       u32 remaining = count - entry->attempts;
+      if (entry->fallback)
+	remaining += vec_len (mihomo_dns_main.resolvers[entry->fallback].endpoints);
       entry->attempts++;
       dns_transport_t mode = dns_entry_endpoint (entry)->transport;
       bool udp = mode == DNS_UPSTREAM_UDP;
@@ -102,6 +105,25 @@ start_attempt (dns_worker_t *worker, dns_entry_t *entry, f64 now)
   return rv;
 }
 
+static int
+start_group (dns_worker_t *worker, dns_entry_t *entry, f64 now)
+{
+  u8 *cursor = &worker->next_upstream[entry->resolver_id];
+  entry->upstream = *cursor;
+  *cursor = (*cursor + 1) % vec_len (mihomo_dns_main.resolvers[entry->resolver_id].endpoints);
+  entry->attempts = 0;
+  return start_attempt (worker, entry, now);
+}
+
+static int
+start_fallback (dns_worker_t *worker, dns_entry_t *entry, f64 now)
+{
+  entry->resolver_id = entry->fallback;
+  entry->fallback = 0;
+  dns_count (worker, fallback_queries);
+  return start_group (worker, entry, now);
+}
+
 static inline void
 pending_done (dns_worker_t *worker)
 {
@@ -110,7 +132,7 @@ pending_done (dns_worker_t *worker)
 }
 
 static bool
-finish_request (dns_worker_t *worker, dns_entry_t *entry, bool retry)
+finish_request (dns_worker_t *worker, dns_entry_t *entry, bool retry, bool fallback)
 {
   if (entry->stream)
     {
@@ -124,6 +146,12 @@ finish_request (dns_worker_t *worker, dns_entry_t *entry, bool retry)
     {
       f64 now = vlib_time_now (vlib_get_main ());
       if (now < entry->expires && !start_attempt (worker, entry, now))
+	return false;
+    }
+  if (fallback && entry->fallback)
+    {
+      f64 now = vlib_time_now (vlib_get_main ());
+      if (now < entry->expires && !start_fallback (worker, entry, now))
 	return false;
     }
   pending_done (worker);
@@ -170,7 +198,7 @@ dns_expire_entry (dns_worker_t *worker, dns_entry_t *entry)
 {
   if (entry->state == MIHOMO_DNS_STATE_PENDING)
     {
-      if (!finish_request (worker, entry, true))
+      if (!finish_request (worker, entry, true, true))
 	return;
       dns_intercept_finish (worker, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE);
       dns_count (worker, timeouts);
@@ -227,7 +255,7 @@ void
 dns_complete (vlib_main_t *vm, dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address,
 	      u32 ttl, u8 rcode, bool retry)
 {
-  if (!finish_request (worker, entry, retry))
+  if (!finish_request (worker, entry, retry, retry || rcode || !address.as_u32))
     return;
   dns_intercept_finish (worker, entry, address, ttl, retry ? DNS_RCODE_SERVER_FAILURE : rcode);
   if (!ttl || ttl > 0x7fffffff)
@@ -296,13 +324,14 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
       pool_get_zero (worker->entries, entry);
       entry->resolver_id = key->resolver_id;
       *dns_entry_key (worker, entry) = *key;
-      const dns_resolver_t *resolver = &mihomo_dns_main.resolvers[key->resolver_id];
+      if (dns_policy.dependencies)
+	dns_policy_select (worker, entry, key);
+      const dns_resolver_t *resolver = &mihomo_dns_main.resolvers[entry->resolver_id];
       entry->state = MIHOMO_DNS_STATE_PENDING;
       entry->expires = now + resolver->timeout_ms * 1e-3;
-      u8 *cursor = &worker->next_upstream[key->resolver_id];
-      entry->upstream = *cursor;
-      *cursor = (*cursor + 1) % vec_len (resolver->endpoints);
-      int rv = start_attempt (worker, entry, now);
+      int rv = start_group (worker, entry, now);
+      if (rv && entry->fallback)
+	rv = start_fallback (worker, entry, now);
       if (rv)
 	{
 	  pool_put (worker->entries, entry);

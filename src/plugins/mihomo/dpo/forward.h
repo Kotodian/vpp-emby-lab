@@ -53,6 +53,8 @@ format_mihomo_trace (u8 *s, va_list *args)
   CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
   CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
   mihomo_trace_t *trace = va_arg (*args, mihomo_trace_t *);
+  if (trace->target == INDEX_INVALID)
+    return format (s, "index %u -> deferred", trace->index);
   return format (s, "index %u -> target %u", trace->index, trace->target);
 }
 
@@ -70,34 +72,39 @@ mihomo_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b, u32 
 /* Only new sessions consume a position. The SFDP owner keeps the leaf
    outbound, so later packets never chase a mutable group hierarchy. */
 static_always_inline index_t
-mihomo_group_pick (index_t id, ip4_address_t dst, bool advance)
+mihomo_group_pick (index_t id, ip4_address_t dst, bool advance, bool stateless)
 {
   for (u32 level = 0; level < MIHOMO_GROUP_DEPTH; level++)
     {
       mihomo_group_t *g = mihomo_group_get (id);
-      if (!g->mode)
-	return g->selected;
-      const dpo_id_t *next = &g->next;
-      u32 pos = g->selected;
-      if (g->mode >= MIHOMO_ROUND_ROBIN)
+      if (g->mode < MIHOMO_ROUND_ROBIN)
 	{
-	  load_balance_t *lb = load_balance_get (next->dpoi_index);
-	  u32 bucket;
-	  if (g->mode == MIHOMO_CONSISTENT_HASH)
-	    {
-	      ip4_header_t key = { .dst_address = dst };
-	      bucket = ip4_compute_flow_hash (&key, lb->lb_hash_config) & lb->lb_n_buckets_minus_1;
-	    }
-	  else
-	    {
-	      mihomo_cursor_t *cursor = g->cursors + vlib_get_thread_index ();
-	      bucket = cursor->position;
-	      if (advance)
-		cursor->position = bucket + 1 == vec_len (g->eligible) ? 0 : bucket + 1;
-	    }
-	  next = load_balance_get_bucket_i (lb, bucket);
-	  pos = g->eligible[bucket];
+	  index_t selected = clib_atomic_load_acq_n (&g->selected);
+	  if (!g->mode || selected == INDEX_INVALID)
+	    return selected;
+	  mihomo_child_t child = g->children[selected];
+	  if (!child.is_group)
+	    return child.index;
+	  id = child.index;
+	  continue;
 	}
+      load_balance_t *lb = load_balance_get (g->next.dpoi_index);
+      u32 bucket;
+      if (g->mode == MIHOMO_CONSISTENT_HASH)
+	{
+	  ip4_header_t key = { .dst_address = dst };
+	  bucket = ip4_compute_flow_hash (&key, lb->lb_hash_config) & lb->lb_n_buckets_minus_1;
+	}
+      else
+	{
+	  mihomo_cursor_t *cursor = g->cursors + vlib_get_thread_index ();
+	  u32 *position = stateless ? &cursor->stateless_position : &cursor->position;
+	  bucket = *position;
+	  if (advance)
+	    *position = bucket + 1 == vec_len (g->eligible) ? 0 : bucket + 1;
+	}
+      const dpo_id_t *next = load_balance_get_bucket_i (lb, bucket);
+      u32 pos = g->eligible[bucket];
       if (next->dpoi_type != mihomo_main.group_type)
 	return g->children[pos].index;
       id = next->dpoi_index;
@@ -108,7 +115,7 @@ mihomo_group_pick (index_t id, ip4_address_t dst, bool advance)
 static_always_inline index_t
 mihomo_rule_pick (index_t rule, ip4_address_t dst, bool advance)
 {
-  return mihomo_group_pick (mihomo_rule_next (rule)->dpoi_index, dst, advance);
+  return mihomo_group_pick (mihomo_rule_next (rule)->dpoi_index, dst, advance, false);
 }
 
 static inline u16
@@ -116,7 +123,7 @@ mihomo_forward_outbound (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer
 			 index_t outbound)
 {
   mihomo_trace (vm, node, b, index, outbound);
-  const dpo_id_t *next = mihomo_main.bindings[index].sniff_generation ?
+  const dpo_id_t *next = mihomo_main.bindings[index].sniff_slot ?
 			   &mihomo_main.sniff_dpo :
 			   &mihomo_outbound_get (outbound)->dpo;
   /* SFDP and ip share the primary buffer opaque union. */

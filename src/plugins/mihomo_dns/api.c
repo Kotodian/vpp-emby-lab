@@ -5,7 +5,7 @@
 #include <vnet/ip/ip_types_api.h>
 #include <mihomo_dns/mihomo_dns.api_enum.h>
 #include <mihomo_dns/mihomo_dns.api_types.h>
-#include <mihomo_dns/resolver.h>
+#include <mihomo_dns/policy.h>
 #define REPLY_MSG_ID_BASE mihomo_dns_main.msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
@@ -82,26 +82,108 @@ done:
   return rv;
 }
 
-static void
-vl_api_mihomo_dns_resolvers_t_handler (vl_api_mihomo_dns_resolvers_t *mp)
+static int
+replace_groups (vl_api_mihomo_dns_resolver_endpoint_t *items, u32 count, u32 capacity,
+		vl_api_mihomo_dns_policy_replace_t *policy)
 {
-  vl_api_mihomo_dns_resolvers_reply_t *rmp;
   dns_resolver_t groups[DNS_MAX_RESOLVERS] = {};
   int rv = VNET_API_ERROR_INVALID_VALUE;
-  if (mp->count > DNS_MAX_PEERS)
+  if (count > DNS_MAX_PEERS)
     goto done;
-  for (u32 i = 0; i < mp->count; i++)
+  for (u32 i = 0; i < count; i++)
     {
-      const vl_api_mihomo_dns_resolver_endpoint_t *item = &mp->endpoints[i];
+      const vl_api_mihomo_dns_resolver_endpoint_t *item = items + i;
       if (item->resolver_id >= DNS_MAX_RESOLVERS ||
 	  !add_endpoint (&groups[item->resolver_id], &item->endpoint, item->timeout_ms))
 	goto done;
     }
-  rv = dns_configure (groups, mp->count ? mp->capacity : 0);
+  rv = policy ? dns_policy_replace (policy, groups) : dns_configure (groups, count ? capacity : 0);
 done:
+  if (policy && rv)
+    dns_geo_abort (policy->client_index);
   for (u32 i = 0; i < DNS_MAX_RESOLVERS; i++)
     vec_free (groups[i].endpoints);
+  return rv;
+}
+
+static void
+vl_api_mihomo_dns_resolvers_t_handler (vl_api_mihomo_dns_resolvers_t *mp)
+{
+  vl_api_mihomo_dns_resolvers_reply_t *rmp;
+  int rv = replace_groups (mp->endpoints, mp->count, mp->capacity, 0);
   REPLY_MACRO_END (VL_API_MIHOMO_DNS_RESOLVERS_REPLY);
+}
+
+static void
+vl_api_mihomo_dns_policy_replace_t_handler (vl_api_mihomo_dns_policy_replace_t *mp)
+{
+  vl_api_mihomo_dns_policy_replace_reply_t *rmp;
+  int rv = replace_groups (mp->endpoints, mp->endpoint_count, mp->capacity, mp);
+  REPLY_MACRO_END (VL_API_MIHOMO_DNS_POLICY_REPLACE_REPLY);
+}
+
+static void
+vl_api_mihomo_dns_geo_append_t_handler (vl_api_mihomo_dns_geo_append_t *mp)
+{
+  vl_api_mihomo_dns_geo_append_reply_t *rmp;
+  int rv = dns_geo_append (mp);
+  REPLY_MACRO_END (VL_API_MIHOMO_DNS_GEO_APPEND_REPLY);
+}
+
+static void
+vl_api_mihomo_dns_geo_get_t_handler (vl_api_mihomo_dns_geo_get_t *mp)
+{
+  vl_api_mihomo_dns_geo_get_reply_t *rmp;
+  u32 total = vec_len (dns_policy.geo);
+  int rv = !hash_get (dns_geo_readers, mp->client_index) || mp->offset > total ?
+	     VNET_API_ERROR_INVALID_VALUE :
+	     0;
+  u32 count = rv ? 0 : clib_min (total - mp->offset, DNS_GEO_BATCH);
+  u32 bytes = count * sizeof (rmp->prefixes[0]);
+  REPLY_MACRO3_END (VL_API_MIHOMO_DNS_GEO_GET_REPLY, bytes, ({
+		      rmp->count = count;
+		      if (bytes)
+			clib_memcpy_fast (rmp->prefixes, dns_policy.geo + mp->offset, bytes);
+		    }));
+}
+
+static void
+encode_policy (vl_api_mihomo_dns_policy_get_reply_t *rmp)
+{
+  rmp->capacity = mihomo_dns_main.capacity;
+  rmp->normal_id = dns_policy.normal_id;
+  rmp->direct_id = dns_policy.direct_id;
+  rmp->direct_follow = dns_policy.direct_follow;
+  rmp->fallback_id = dns_policy.fallback_id;
+  rmp->geo_count = vec_len (dns_policy.geo);
+  rmp->endpoint_count = 0;
+  clib_memset (rmp->endpoints, 0, sizeof (rmp->endpoints));
+  for (u32 id = 0; id < DNS_MAX_RESOLVERS; id++)
+    {
+      dns_resolver_t *group = &mihomo_dns_main.resolvers[id];
+      dns_endpoint_t *ep;
+      vec_foreach (ep, group->endpoints)
+	{
+	  vl_api_mihomo_dns_resolver_endpoint_t *item = rmp->endpoints + rmp->endpoint_count++;
+	  item->resolver_id = id;
+	  item->timeout_ms = group->timeout_ms;
+	  encode_endpoint (ep, &item->endpoint);
+	}
+    }
+  rmp->count = vec_len (dns_policy.rules);
+  if (rmp->count)
+    clib_memcpy_fast (rmp->rules, dns_policy.rules, vec_bytes (dns_policy.rules));
+}
+
+static void
+vl_api_mihomo_dns_policy_get_t_handler (vl_api_mihomo_dns_policy_get_t *mp)
+{
+  vl_api_mihomo_dns_policy_get_reply_t *rmp;
+  if (vec_len (dns_policy.geo))
+    hash_set (dns_geo_readers, mp->client_index, 1);
+  int rv = 0;
+  REPLY_MACRO3_END (VL_API_MIHOMO_DNS_POLICY_GET_REPLY, vec_bytes (dns_policy.rules),
+		    ({ encode_policy (rmp); }));
 }
 
 static void
@@ -165,7 +247,7 @@ vl_api_mihomo_dns_intercept_dump_t_handler (vl_api_mihomo_dns_intercept_dump_t *
     return;
   dns_intercept_t *cfg;
   vec_foreach (cfg, mihomo_dns_main.interfaces)
-    if (cfg->generation)
+    if (cfg->enabled)
       REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_DNS_INTERCEPT_DETAILS, rp, context, ({
 				  rmp->sw_if_index = cfg - mihomo_dns_main.interfaces;
 				  rmp->table_id = cfg->table_id;
@@ -180,6 +262,11 @@ static clib_error_t *
 mihomo_dns_api_init (vlib_main_t *vm)
 {
   mihomo_dns_main.msg_id_base = setup_message_id_table ();
+  const u16 messages[] = { VL_API_MIHOMO_DNS_RESOLVER_DUMP, VL_API_MIHOMO_DNS_INTERCEPT_DUMP,
+			   VL_API_MIHOMO_DNS_POLICY_GET, VL_API_MIHOMO_DNS_GEO_GET,
+			   VL_API_MIHOMO_DNS_GEO_APPEND };
+  for (u32 i = 0; i < ARRAY_LEN (messages); i++)
+    vl_api_set_msg_thread_safe (vlibapi_get_main (), mihomo_dns_main.msg_id_base + messages[i], 1);
   return 0;
 }
 

@@ -3,6 +3,15 @@
 #define included_mihomo_xhttp_h
 
 #include <vnet/ip/ip46_address.h>
+#include <vnet/session/session_types.h>
+
+static_always_inline bool
+mihomo_session_resource_error (int rv)
+{
+  return rv == SESSION_E_ALLOC || rv == SESSION_E_SEG_NO_SPACE || rv == SESSION_E_SEG_NO_SPACE2 ||
+	 rv == SESSION_E_SEG_CREATE || rv == SESSION_E_MQ_MSG_ALLOC || rv == SESSION_E_NOPORT ||
+	 rv == SESSION_E_MAX_STREAMS_HIT || rv == SESSION_E_EVENTFD_ALLOC;
+}
 
 typedef struct
 {
@@ -21,6 +30,8 @@ typedef enum
   XHTTP_EOF,
   XHTTP_FAILED,
   XHTTP_TIMEOUT,
+  XHTTP_LOCAL_ERROR,
+  XHTTP_BOUND, /* Probe-only ownership notification before READY. */
 } mihomo_xhttp_event_t;
 
 typedef void (*mihomo_xhttp_notify_t) (u64 cookie, u64 handle, mihomo_xhttp_event_t event);
@@ -41,5 +52,11 @@ __clib_export int mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cook
 __clib_export int mihomo_xhttp_read (u64 handle, u8 *dst, u32 size);
 __clib_export int mihomo_xhttp_write (u64 handle, const u8 *src, u32 size);
 __clib_export void mihomo_xhttp_close (u64 handle);
+
+int xh_probe_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify,
+		   u32 deadline, u32 *dial);
+/* Probe cancellation retains the cookie until the terminal notification.
+   Cancel a dial on main under barrier, or a bound stream on its owner. */
+void xh_probe_cancel (u32 dial, u64 cookie, session_handle_t handle);
 
 #endif

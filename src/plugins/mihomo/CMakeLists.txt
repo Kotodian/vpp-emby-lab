@@ -29,6 +29,7 @@ add_vpp_plugin(mihomo
   dpo/rule.c
   dpo/fakeip.c
   flow/binding.c
+  flow/connections.c
   flow/fakeip.c
 
   LINK_LIBRARIES

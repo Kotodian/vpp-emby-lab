@@ -110,6 +110,21 @@ int mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action);
 int mihomo_group_member_add_del (bool is_add, const u8 *name, const u8 *outbound);
 int mihomo_group_select (const u8 *name, const u8 *outbound);
 int mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name);
+#define MIHOMO_DOMAIN_RULE ((u32) ~0)
+void mihomo_rule_create (mihomo_rule_key_t key, index_t group, dpo_id_t *dpo);
+
+static_always_inline const dpo_id_t *
+mihomo_rule_next (index_t id)
+{
+  return &mihomo_rule_get (id)->next;
+}
+
+static_always_inline index_t
+mihomo_rule_select (index_t id)
+{
+  return mihomo_group_get (mihomo_rule_next (id)->dpoi_index)->selected;
+}
+
 void mihomo_group_dpo_init (void);
 void mihomo_rule_dpo_init (void);
 void mihomo_flow_configure_fib (u32 fib_index, u32 table_id);

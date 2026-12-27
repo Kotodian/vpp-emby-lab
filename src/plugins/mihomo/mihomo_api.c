@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo/mihomo.h>
+#include <mihomo/policy/domain.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
 #include <vnet/ip/ip_types_api.h>
@@ -220,12 +220,78 @@ vl_api_mihomo_rule_dump_t_handler (vl_api_mihomo_rule_dump_t *mp)
 		     }));
 }
 
+static void
+vl_api_mihomo_domain_table_replace_t_handler (vl_api_mihomo_domain_table_replace_t *mp)
+{
+  vl_api_mihomo_domain_table_replace_reply_t *rmp;
+  int rv = VNET_API_ERROR_INVALID_VALUE;
+  if (mp->count <= DOMAIN_LIMIT &&
+      vl_msg_api_get_msg_length (mp) == sizeof (*mp) + mp->count * sizeof (*mp->entries))
+    rv = domain_table_replace (mp->domain_table_id, mp->entries, mp->count);
+  REPLY_MACRO_END (VL_API_MIHOMO_DOMAIN_TABLE_REPLACE_REPLY);
+}
+
+static void
+vl_api_mihomo_domain_table_dump_t_handler (vl_api_mihomo_domain_table_dump_t *mp)
+{
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  vl_api_mihomo_domain_table_details_t *rmp;
+  domain_table_t *item;
+  u32 context = mp->context;
+  if (!rp)
+    return;
+  pool_foreach (item, domain_tables)
+    {
+      u32 bytes = vec_bytes (item->keys);
+      REPLY_MACRO_DETAILS5_END (VL_API_MIHOMO_DOMAIN_TABLE_DETAILS, bytes, rp, context, ({
+				  rmp->domain_table_id = item->id;
+				  rmp->count = vec_len (item->keys);
+				  clib_memcpy_fast (rmp->entries, item->keys, bytes);
+				}));
+    }
+}
+
+static void
+vl_api_mihomo_domain_policy_replace_t_handler (vl_api_mihomo_domain_policy_replace_t *mp)
+{
+  vl_api_mihomo_domain_policy_replace_reply_t *rmp;
+  int rv = VNET_API_ERROR_INVALID_VALUE;
+  if (mp->count <= DOMAIN_LIMIT &&
+      vl_msg_api_get_msg_length (mp) == sizeof (*mp) + mp->count * sizeof (*mp->entries))
+    rv = domain_policy_replace (mp->table_id, mp->domain_table_id, mp->entries, mp->count);
+  REPLY_MACRO_END (VL_API_MIHOMO_DOMAIN_POLICY_REPLACE_REPLY);
+}
+
+static void
+vl_api_mihomo_domain_policy_dump_t_handler (vl_api_mihomo_domain_policy_dump_t *mp)
+{
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  vl_api_mihomo_domain_policy_details_t *rmp;
+  domain_policy_t *item;
+  u32 context = mp->context;
+  if (!rp)
+    return;
+  pool_foreach (item, domain_policies)
+    {
+      u32 bytes = vec_bytes (item->entries);
+      REPLY_MACRO_DETAILS5_END (VL_API_MIHOMO_DOMAIN_POLICY_DETAILS, bytes, rp, context, ({
+				  rmp->table_id = item->id;
+				  rmp->domain_table_id = domain_tables[item->table_index].id;
+				  rmp->count = vec_len (item->entries);
+				  clib_memcpy_fast (rmp->entries, item->entries, bytes);
+				}));
+    }
+}
+
 #include <mihomo/mihomo.api.c>
 
 static clib_error_t *
 mihomo_api_init (vlib_main_t *vm)
 {
   mihomo_msg_id_base = setup_message_id_table ();
+  /* Compile on the API main thread. Only publication needs the barrier. */
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+			      mihomo_msg_id_base + VL_API_MIHOMO_DOMAIN_TABLE_REPLACE, 1);
   return 0;
 }
 

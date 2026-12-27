@@ -49,15 +49,8 @@ mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name)
   mihomo_flow_configure_fib (fib_index, key.table_id);
 
   /* Publish a fully stacked replacement. The last FIB reference retires the old rule. */
-  mihomo_rule_t *rule;
-  dpo_id_t group_dpo = DPO_INVALID;
   dpo_id_t rule_dpo = DPO_INVALID;
-  pool_get_aligned_zero (mm->rules, rule, CLIB_CACHE_LINE_BYTES);
-  rule->key = key;
-  dpo_set (&group_dpo, mm->group_type, DPO_PROTO_IP4, *gid);
-  dpo_stack (mm->rule_type, DPO_PROTO_IP4, &rule->next, &group_dpo);
-  dpo_reset (&group_dpo);
-  dpo_set (&rule_dpo, mm->rule_type, DPO_PROTO_IP4, rule - mm->rules);
+  mihomo_rule_create (key, *gid, &rule_dpo);
   if (id)
     *id = rule_dpo.dpoi_index;
   else
@@ -71,4 +64,18 @@ mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name)
 				      &rule_dpo);
   dpo_reset (&rule_dpo);
   return 0;
+}
+
+void
+mihomo_rule_create (mihomo_rule_key_t key, index_t group, dpo_id_t *dpo)
+{
+  mihomo_main_t *mm = &mihomo_main;
+  mihomo_rule_t *rule;
+  dpo_id_t group_dpo = DPO_INVALID;
+  pool_get_aligned_zero (mm->rules, rule, CLIB_CACHE_LINE_BYTES);
+  rule->key = key;
+  dpo_set (&group_dpo, mm->group_type, DPO_PROTO_IP4, group);
+  dpo_stack (mm->rule_type, DPO_PROTO_IP4, &rule->next, &group_dpo);
+  dpo_reset (&group_dpo);
+  dpo_set (dpo, mm->rule_type, DPO_PROTO_IP4, rule - mm->rules);
 }

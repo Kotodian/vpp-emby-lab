@@ -25,7 +25,7 @@ typedef enum
   MIHOMO_STREAM_ERROR,
 } mihomo_stream_event_t;
 
-/* Called synchronously during outbound open. Immutable until close or terminal notification.
+/* Look up by pair index during open or request writes.
    NULL selects the original IPv4 address. The original port always applies. */
 typedef const char *mihomo_session_target_domain_fn (u32 id);
 

@@ -1,0 +1,51 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+option version = "1.0.0";
+
+typedef mihomo_sniff_range
+{
+  u16 first;
+  u16 last;
+};
+
+typedef mihomo_sniff_protocol
+{
+  bool override_destination;
+  u8 count;
+  vl_api_mihomo_sniff_range_t ports[16];
+};
+
+/** Inclusive TCP ranges. Zero count disables a protocol. On miss or
+    timeout keep the policy-selected outbound and original destination.
+    New sessions snapshot the settings. parse_pure_ip selects raw IPs,
+    force_dns_mapping selects Fake-IP mappings. override_destination
+    replaces only the destination host, preserving the original port.
+    When enabled timeout_ms is 1..5000 and max_bytes is 1..16384. */
+typedef mihomo_sniff_config
+{
+  bool enable;
+  bool parse_pure_ip;
+  bool force_dns_mapping;
+  u16 timeout_ms;
+  u16 max_bytes;
+  vl_api_mihomo_sniff_protocol_t http;
+  vl_api_mihomo_sniff_protocol_t tls;
+};
+
+autoreply define mihomo_sniff_set
+{
+  u32 client_index;
+  u32 context;
+  vl_api_mihomo_sniff_config_t config;
+};
+
+define mihomo_sniff_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_sniff_details
+{
+  u32 context;
+  vl_api_mihomo_sniff_config_t config;
+};

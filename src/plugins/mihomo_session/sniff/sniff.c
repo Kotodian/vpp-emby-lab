@@ -1,0 +1,157 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <vnet/plugin/plugin.h>
+#include <vlibapi/api.h>
+#include <vlib/api/api.h>
+#include <mihomo_session/sniff/sniff.h>
+#include <mihomo_session/sniff/mihomo_sniff.api_enum.h>
+#include <mihomo_session/sniff/mihomo_sniff.api_types.h>
+
+static u16 msg_id_base;
+#define REPLY_MSG_ID_BASE msg_id_base
+#include <vlibapi/api_helper_macros.h>
+
+static vl_api_mihomo_sniff_config_t config;
+static u8 *scratch;
+
+enum
+{
+  SELECTED,
+  HTTP_HIT,
+  TLS_HIT,
+  ALPN,
+  OVERRIDE,
+  TIMEOUT,
+  MISS,
+  LIMIT,
+};
+
+static vlib_simple_counter_main_t counters[] = {
+  [SELECTED] = { .stat_segment_name = "/mihomo/sniff/selected" },
+  [HTTP_HIT] = { .stat_segment_name = "/mihomo/sniff/http" },
+  [TLS_HIT] = { .stat_segment_name = "/mihomo/sniff/tls" },
+  [ALPN] = { .stat_segment_name = "/mihomo/sniff/alpn" },
+  [OVERRIDE] = { .stat_segment_name = "/mihomo/sniff/override" },
+  [TIMEOUT] = { .stat_segment_name = "/mihomo/sniff/timeout" },
+  [MISS] = { .stat_segment_name = "/mihomo/sniff/miss" },
+  [LIMIT] = { .stat_segment_name = "/mihomo/sniff/limit" },
+};
+
+static void
+count (u32 index)
+{
+  vlib_increment_simple_counter (&counters[index], vlib_get_thread_index (), 0, 1);
+}
+
+static bool
+matches (const vl_api_mihomo_sniff_protocol_t *proto, u16 port)
+{
+  for (u32 i = 0; i < proto->count; i++)
+    if (port >= proto->ports[i].first && port <= proto->ports[i].last)
+      return true;
+  return false;
+}
+
+bool
+mihomo_sniff_start (mihomo_sniff_t *state, u16 port, bool mapped)
+{
+  if (!config.enable || !(mapped ? config.force_dns_mapping : config.parse_pure_ip))
+    return false;
+  state->http = matches (&config.http, port);
+  state->tls = matches (&config.tls, port);
+  if (!state->http && !state->tls)
+    return false;
+  state->override_http = config.http.override_destination;
+  state->override_tls = config.tls.override_destination;
+  state->limit = config.max_bytes;
+  state->deadline = vlib_time_now (vlib_get_main ()) + .001 * config.timeout_ms;
+  count (SELECTED);
+  return true;
+}
+
+bool
+mihomo_sniff_poll (mihomo_sniff_t *state, svm_fifo_t *fifo, bool fin, mihomo_sniff_result_t *meta)
+{
+  meta->override_destination = false;
+  meta->alpn_len = 0;
+  svm_fifo_unset_event (fifo);
+  if (vlib_time_now (vlib_get_main ()) >= state->deadline)
+    {
+      count (TIMEOUT);
+      return true;
+    }
+  u32 size = clib_min (svm_fifo_max_dequeue_cons (fifo), state->limit);
+  sniff_result_t result = SNIFF_MORE;
+  if (size > state->seen)
+    {
+      u8 *data = scratch + vlib_get_thread_index () * MIHOMO_SNIFF_MAX;
+      state->seen = size;
+      result = svm_fifo_peek (fifo, 0, size, data) == size ? sniff_parse (state, meta, data, size) :
+							     SNIFF_MISS;
+    }
+  if (result == SNIFF_MORE && !fin && size < state->limit)
+    return false;
+  if (result == SNIFF_MORE || result == SNIFF_MISS)
+    {
+      count (result == SNIFF_MORE && size == state->limit ? LIMIT : MISS);
+      return true;
+    }
+  count (result == SNIFF_HTTP ? HTTP_HIT : TLS_HIT);
+  if (meta->alpn_len)
+    count (ALPN);
+  meta->override_destination = result == SNIFF_HTTP ? state->override_http : state->override_tls;
+  if (meta->override_destination)
+    count (OVERRIDE);
+  return true;
+}
+
+static bool
+valid (const vl_api_mihomo_sniff_protocol_t *proto)
+{
+  if (proto->count > ARRAY_LEN (proto->ports))
+    return false;
+  for (u32 i = 0; i < proto->count; i++)
+    if (!proto->ports[i].first || proto->ports[i].first > proto->ports[i].last)
+      return false;
+  return true;
+}
+
+static void
+vl_api_mihomo_sniff_set_t_handler (vl_api_mihomo_sniff_set_t *mp)
+{
+  vl_api_mihomo_sniff_set_reply_t *rmp;
+  const vl_api_mihomo_sniff_config_t *next = &mp->config;
+  int rv = 0;
+  if (!valid (&next->http) || !valid (&next->tls) || next->timeout_ms > 5000 ||
+      next->max_bytes > MIHOMO_SNIFF_MAX ||
+      (next->enable && (!next->timeout_ms || !next->max_bytes)))
+    rv = VNET_API_ERROR_INVALID_VALUE;
+  else
+    config = *next;
+  REPLY_MACRO_END (VL_API_MIHOMO_SNIFF_SET_REPLY);
+}
+
+static void
+vl_api_mihomo_sniff_dump_t_handler (vl_api_mihomo_sniff_dump_t *mp)
+{
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  vl_api_mihomo_sniff_details_t *rmp;
+  u32 context = mp->context;
+  if (rp)
+    REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_SNIFF_DETAILS, rp, context,
+			      ({ rmp->config = config; }));
+}
+
+#include <mihomo_session/sniff/mihomo_sniff.api.c>
+
+static clib_error_t *
+sniff_init (vlib_main_t *vm)
+{
+  msg_id_base = setup_message_id_table ();
+  vec_validate_aligned (scratch, vlib_get_n_threads () * MIHOMO_SNIFF_MAX - 1,
+			CLIB_CACHE_LINE_BYTES);
+  for (u32 i = 0; i < ARRAY_LEN (counters); i++)
+    vlib_validate_simple_counter (&counters[i], 0);
+  return 0;
+}
+
+VLIB_API_INIT_FUNCTION (sniff_init);

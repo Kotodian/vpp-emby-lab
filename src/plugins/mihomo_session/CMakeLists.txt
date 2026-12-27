@@ -4,6 +4,11 @@ add_vpp_plugin(mihomo_session
   SOURCES
   session.c
   pair.c
+  sniff/sniff.c
+  sniff/parse.c
+
+  API_FILES
+  sniff/mihomo_sniff.api
 )
 
 # Explicit test target only. Keep the mock out of builds and packages.

@@ -2,9 +2,12 @@
 
 #include <mihomo_session/pair.h>
 #include <vnet/sfdp/timer/timer.h>
+#include <vlib/unix/plugin.h>
+#include <mihomo_session/sniff/sniff.h>
 #include <vnet/tcp/tcp.h>
 #include <vnet/udp/udp.h>
 #include <vppinfra/interrupt.h>
+#include <vppinfra/tw_timer_2t_2w_512sl.h>
 
 /* Capacity and partial consumption belong to the lazily allocated block.
    A release store of length transfers it to the consumer, zero returns it. */
@@ -49,6 +52,7 @@ enum
 
 typedef struct
 {
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   /* Pending interrupts may read these atomic fields during slot reset. */
   session_handle_t upstream;
   session_handle_t half_open;
@@ -76,7 +80,6 @@ typedef struct
 } session_pair_t;
 
 STATIC_ASSERT_SIZEOF (pair_block_t, 8);
-STATIC_ASSERT_SIZEOF (session_pair_t, 64);
 STATIC_ASSERT_OFFSET_OF (session_pair_t, blocks, 32);
 STATIC_ASSERT_OFFSET_OF (session_pair_t, length, 48);
 STATIC_ASSERT_OFFSET_OF (session_pair_t, cancelled, 63);
@@ -84,6 +87,51 @@ STATIC_ASSERT_OFFSET_OF (session_pair_t, cancelled, 63);
 static session_pair_t *pairs;
 static u32 *pair_by_flow;
 static vlib_node_registration_t pair_node;
+
+/* Slots follow the one-based pair index. Each owner starts on a new
+   cache line. Only a mapped or overridden destination needs storage. */
+typedef struct
+{
+  mihomo_sniff_t sniff;
+  u32 timer_plus_one;
+  char *name;
+} pair_target_t;
+
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  u32 active;
+  bool registered;
+  tw_timer_wheel_2t_2w_512sl_t wheel;
+} sniff_timers_t;
+
+STATIC_ASSERT_SIZEOF (ingress_worker_t, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_SIZEOF (session_pair_t, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_SIZEOF (pair_target_t, 32);
+STATIC_ASSERT_OFFSET_OF (pair_target_t, timer_plus_one, 16);
+STATIC_ASSERT_OFFSET_OF (pair_target_t, name, 24);
+STATIC_ASSERT (sizeof (pair_target_t) * PAIRS_PER_WORKER % CLIB_CACHE_LINE_BYTES == 0,
+	       "owner targets must start on a cache line");
+STATIC_ASSERT (sizeof (sniff_timers_t) % CLIB_CACHE_LINE_BYTES == 0, "timer alignment");
+
+static pair_target_t *targets;
+static sniff_timers_t *timers;
+static int (*flow_domain) (u32 flow_index, char *name);
+
+static void
+set_domain (pair_target_t *target, const char *name)
+{
+  if (!target->name)
+    target->name = clib_mem_alloc_aligned (254, CLIB_CACHE_LINE_BYTES);
+  ASSERT (pointer_is_aligned (target->name, CLIB_CACHE_LINE_BYTES));
+  clib_memcpy_fast (target->name, name, strlen (name) + 1);
+}
+
+__clib_export const char *
+mihomo_session_target_domain (u32 id)
+{
+  return id && id <= vec_len (targets) ? targets[id - 1].name : 0;
+}
 
 /* Control plane only, with workers stopped. Includes pending opens and
    cancelled pairs still waiting for their terminal callback. */
@@ -138,9 +186,16 @@ pair_init (void)
   u32 n = vlib_get_n_threads ();
   vec_validate_aligned (workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  flow_domain = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_flow_domain");
+  vec_validate_aligned (targets, n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (timers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate (pair_by_flow, sfdp_num_sessions () - 1);
   for (u32 i = 0; i < n; i++)
     {
+      ASSERT (pointer_is_aligned (&workers[i], CLIB_CACHE_LINE_BYTES));
+      ASSERT (pointer_is_aligned (&pairs[i * PAIRS_PER_WORKER + 1], CLIB_CACHE_LINE_BYTES));
+      ASSERT (pointer_is_aligned (&targets[i * PAIRS_PER_WORKER], CLIB_CACHE_LINE_BYTES));
+      ASSERT (pointer_is_aligned (&timers[i], CLIB_CACHE_LINE_BYTES));
       clib_interrupt_init (&workers[i].pending, vec_len (pairs));
       for (u32 j = 1; j <= PAIRS_PER_WORKER; j++)
 	{
@@ -164,7 +219,7 @@ set_timeout (session_pair_t *p, u32 timeout)
 					timeout == ~0 ? 0 : tenant->timeouts[timeout]);
 }
 
-/* SFDP supplies the only flow key and timer. Keep one association per
+/* SFDP supplies the flow key and lifetime. Keep one association per
    slot until its deletion callback, even while a connect is outstanding. */
 u32
 pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index)
@@ -298,6 +353,88 @@ flows_deleted (const u32 *indices, u32 count)
 
 SFDP_REGISTER_DELETED_SESSIONS_CALLBACK (mihomo_pair) = { .fun = flows_deleted };
 
+static void
+request_upstream (u32 id)
+{
+  session_pair_t *p = &pairs[id];
+  if (p->outbound_index)
+    {
+      const mihomo_stream_vft_t *stream = outbounds[p->outbound_index - 1].stream;
+      if (!p->udp || (stream && stream->datagram))
+	{
+	  p->connecting = true;
+	  set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
+	}
+      /* XHTTP can reuse a parent on the calling worker. Only native
+	 transport connects need to be handed to the connect thread. */
+      if (stream && !stream->datagram)
+	{
+	  clib_atomic_store_rel_n (&p->upstream, UP_STREAM_REQUEST);
+	  wake (mihomo_pair_owner (id), id);
+	}
+      else
+	{
+	  clib_atomic_store_rel_n (&p->upstream, UP_REQUEST);
+	  wake (transport_cl_thread (), id);
+	}
+    }
+}
+
+/* Session advances the owner's VPP wheel only while peeks are pending.
+   Expiry posts the existing pair bit, never an asynchronous pointer. */
+static void
+sniff_update_time (f64 now, u8 thread)
+{
+  sniff_timers_t *t = &timers[thread];
+  if (!t->active)
+    {
+      session_register_update_time_fn_w_thread (sniff_update_time, 0, thread);
+      t->registered = false;
+      return;
+    }
+  u32 *expired = tw_timer_expire_timers_2t_2w_512sl (&t->wheel, now);
+  u32 *id;
+  vec_foreach (id, expired)
+    {
+      ASSERT (mihomo_pair_owner (*id) == thread && targets[*id - 1].timer_plus_one);
+      targets[*id - 1].timer_plus_one = 0;
+      t->active--;
+      wake (thread, *id);
+    }
+}
+
+static void
+sniff_arm (u32 id)
+{
+  u32 thread = mihomo_pair_owner (id);
+  sniff_timers_t *t = &timers[thread];
+  pair_target_t *target = &targets[id - 1];
+  if (!t->registered)
+    {
+      if (!t->wheel.timers)
+	tw_timer_wheel_init_2t_2w_512sl (&t->wheel, 0, .001, ~0);
+      t->wheel.last_run_time = vlib_time_now (vlib_get_main ());
+      session_register_update_time_fn_w_thread (sniff_update_time, 1, thread);
+      t->registered = true;
+    }
+  f64 remaining = target->sniff.deadline - t->wheel.last_run_time;
+  u64 ticks = 1 + (u64) (1000 * clib_max (0., remaining));
+  target->timer_plus_one = 1 + tw_timer_start_2t_2w_512sl (&t->wheel, id, 0, ticks);
+  t->active++;
+}
+
+static void
+sniff_stop (u32 id)
+{
+  pair_target_t *target = &targets[id - 1];
+  if (!target->timer_plus_one)
+    return;
+  sniff_timers_t *t = &timers[mihomo_pair_owner (id)];
+  tw_timer_stop_2t_2w_512sl (&t->wheel, target->timer_plus_one - 1);
+  target->timer_plus_one = 0;
+  t->active--;
+}
+
 static int
 accept_session (session_t *s)
 {
@@ -323,27 +460,23 @@ accept_session (session_t *s)
   workers[s->thread_index].accepted++;
   p->state = PAIR_ACCEPTED;
   s->session_state = SESSION_STATE_READY;
-  if (p->outbound_index)
+  if (p->outbound_index && !p->udp)
     {
-      const mihomo_stream_vft_t *stream = outbounds[p->outbound_index - 1].stream;
-      if (!p->udp || (stream && stream->datagram))
+      pair_target_t *target = &targets[id - 1];
+      char mapped[254];
+      if (flow_domain &&
+	  !flow_domain (sfdp_mk_flow_index (p->flow_index, SFDP_FLOW_FORWARD), mapped))
+	set_domain (target, mapped);
+      if (mihomo_sniff_start (&target->sniff, clib_net_to_host_u16 (p->pending.dport),
+			      target->name != 0))
 	{
-	  p->connecting = true;
-	  set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
-	}
-      /* XHTTP can reuse a parent on the calling worker. Only native
-	 transport connects need to be handed to the connect thread. */
-      if (stream && !stream->datagram)
-	{
-	  clib_atomic_store_rel_n (&p->upstream, UP_STREAM_REQUEST);
+	  set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
+	  sniff_arm (id);
 	  wake (s->thread_index, id);
-	}
-      else
-	{
-	  clib_atomic_store_rel_n (&p->upstream, UP_REQUEST);
-	  wake (transport_cl_thread (), id);
+	  return 0;
 	}
     }
+  request_upstream (id);
   return 0;
 }
 
@@ -844,6 +977,27 @@ service_owner (u32 id)
 	  (!outbounds[p->outbound_index - 1].stream ||
 	   clib_atomic_load_acq_n (&p->sides[1].rx_state) != RX_EOF))
 	clib_atomic_store_rel_n (&p->cancelled, true);
+      if (up == UP_IDLE && p->outbound_index && !clib_atomic_load_acq_n (&p->cancelled))
+	{
+	  mihomo_sniff_t *sniff = &targets[id - 1].sniff;
+	  mihomo_sniff_result_t meta;
+	  ASSERT (sniff->deadline);
+	  session_t *client = session_get_from_handle_if_valid (p->client);
+	  if (client && client->opaque == id && !(client->flags & SESSION_F_APP_CLOSED))
+	    {
+	      if (mihomo_sniff_poll (sniff, client->rx_fifo, p->sides[0].rx_state != RX_OPEN,
+				     &meta))
+		{
+		  sniff_stop (id);
+		  if (meta.override_destination)
+		    set_domain (&targets[id - 1], meta.host);
+		  sniff->deadline = 0;
+		  request_upstream (id);
+		}
+	      return;
+	    }
+	  cancel_pair (id);
+	}
       service_side (id, p->client, false);
     }
   if (p->state == PAIR_RELEASED && up != UP_IDLE && up != UP_DONE)
@@ -868,6 +1022,14 @@ service_owner (u32 id)
     for (int i = 0; i < 2; i++)
       if (p->blocks[i])
 	clib_mem_free (p->blocks[i]);
+  if (!p->udp && p->outbound_index)
+    {
+      sniff_stop (id);
+      pair_target_t *target = &targets[id - 1];
+      if (target->name)
+	clib_mem_free (target->name);
+      *target = (pair_target_t){ 0 };
+    }
   clib_atomic_store_rel_n (&p->upstream, UP_IDLE);
   clib_atomic_store_rel_n (&p->cancelled, false);
   clib_memset (&p->client, 0,

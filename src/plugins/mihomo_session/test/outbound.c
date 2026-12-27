@@ -5,6 +5,8 @@
 #include <vpp/app/version.h>
 #include <mihomo_session/pair.h>
 
+static mihomo_session_target_domain_fn *target_domain;
+
 static int
 connect_server (vnet_connect_args_t *args, const ip4_address_t *target, u16 target_port,
 		u16 server_port)
@@ -22,7 +24,10 @@ connect_server (vnet_connect_args_t *args, const ip4_address_t *target, u16 targ
 static int
 mock_connect (vnet_connect_args_t *args, const ip4_address_t *target, u16 target_port)
 {
-  return connect_server (args, target, target_port, 9000);
+  const char *name = target_domain (args->api_context);
+  if (name && strcmp (name, "media.example"))
+    return -1;
+  return connect_server (args, target, target_port, name ? 9002 : 9000);
 }
 
 static int
@@ -36,8 +41,10 @@ mock_outbound_init (vlib_main_t *vm)
 {
   mihomo_session_register_fn *register_outbound =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_register_outbound");
+  target_domain =
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_target_domain");
   char name[] = "alternate";
-  if (!register_outbound || register_outbound ("mock", mock_connect) ||
+  if (!target_domain || !register_outbound || register_outbound ("mock", mock_connect) ||
       register_outbound (name, alternate_connect))
     return clib_error_return (0, "cannot attach mock Session outbound");
   /* The registry owns the name after registration. */

@@ -6,17 +6,17 @@
 static const char mime[] = "application/dns-message";
 
 bool
-dns_doh_version (session_t *s, bootstrap_transport_t transport, bool *multiplexed)
+dns_doh_version (session_t *s, dns_transport_t transport, bool *multiplexed)
 {
   http_version_t version = http_session_get_version (s);
   *multiplexed = version != HTTP_VERSION_1;
-  if (transport == BOOT_DOH3)
+  if (transport == DNS_UPSTREAM_DOH3)
     return version == HTTP_VERSION_3;
   return version == HTTP_VERSION_2 || version == HTTP_VERSION_1;
 }
 
 int
-dns_doh_send (session_t *s, const bootstrap_endpoint_t *ep, const u8 *query, u32 length)
+dns_doh_send (session_t *s, const dns_endpoint_t *ep, const u8 *query, u32 length)
 {
   u8 headers[128];
   http_headers_ctx_t ctx;

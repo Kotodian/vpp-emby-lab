@@ -6,7 +6,7 @@
 
 /* Keep recent IDs out of circulation across slot reuse and reconfiguration. */
 static int
-bootstrap_new_id (bootstrap_worker_t *worker, u16 *id)
+dns_new_id (dns_worker_t *worker, u16 *id)
 {
   for (int attempt = 0; attempt < 8; attempt++)
     {
@@ -36,10 +36,10 @@ bootstrap_new_id (bootstrap_worker_t *worker, u16 *id)
 /* One SCHED timer per owner. A group's lower bound may be stale after a
    removal or extension. Only revisit its live slots when that bound is due. */
 static void
-set_deadline (bootstrap_worker_t *worker, bootstrap_entry_t *entry, f64 deadline)
+set_deadline (dns_worker_t *worker, dns_entry_t *entry, f64 deadline)
 {
   u32 index = entry - worker->entries;
-  bootstrap_group_t *group = &worker->groups[index / uword_bits];
+  dns_group_t *group = &worker->groups[index / uword_bits];
   uword bit = (uword) 1 << (index % uword_bits);
   if (entry->deadline == group->due && entry->deadline)
     group->due = 0; /* Recompute the previous minimum on the next dispatch. */
@@ -57,7 +57,10 @@ set_deadline (bootstrap_worker_t *worker, bootstrap_entry_t *entry, f64 deadline
       ((deadline && deadline < worker->wakeup) || entry->deadline == worker->wakeup))
     {
       worker->wakeup = 0;
-      vlib_node_set_interrupt_pending (vlib_get_main (), mihomo_dns_sched_node.index);
+      /* Reconfiguration runs under the barrier on main. Only the owning
+	 VM may cancel its old SCHED timer and compute the next deadline. */
+      vlib_main_t *owner = vlib_get_main_by_index (worker - mihomo_dns_main.workers);
+      vlib_node_set_interrupt_pending (owner, mihomo_dns_sched_node.index);
     }
   entry->deadline = deadline;
 }
@@ -65,9 +68,9 @@ set_deadline (bootstrap_worker_t *worker, bootstrap_entry_t *entry, f64 deadline
 /* A lookup owns one cache slot and one absolute timeout across attempts.
    A fresh ID and the selected endpoint bind replies to the current attempt. */
 static int
-start_attempt (bootstrap_worker_t *worker, bootstrap_entry_t *entry, f64 now)
+start_attempt (dns_worker_t *worker, dns_entry_t *entry, f64 now)
 {
-  u32 count = vec_len (bootstrap.endpoints);
+  u32 count = vec_len (mihomo_dns_main.resolvers[entry->key.resolver_id].endpoints);
   int rv;
   do
     {
@@ -75,13 +78,13 @@ start_attempt (bootstrap_worker_t *worker, bootstrap_entry_t *entry, f64 now)
 	entry->upstream = (entry->upstream + 1) % count;
       u32 remaining = count - entry->attempts;
       entry->attempts++;
-      bootstrap_transport_t mode = bootstrap.endpoints[entry->upstream].transport;
-      bool udp = mode == BOOT_UDP;
+      dns_transport_t mode = dns_entry_endpoint (entry)->transport;
+      bool udp = mode == DNS_UPSTREAM_UDP;
       /* HTTP and QUIC already identify each request by its stream. */
       entry->id = 0;
-      rv = mode <= BOOT_DOT ? bootstrap_new_id (worker, &entry->id) : 0;
+      rv = mode <= DNS_UPSTREAM_DOT ? dns_new_id (worker, &entry->id) : 0;
       if (!rv && udp)
-	rv = bootstrap_send (vlib_get_main (), entry);
+	rv = dns_send (vlib_get_main (), entry);
       if (!rv)
 	{
 	  if (udp)
@@ -89,66 +92,101 @@ start_attempt (bootstrap_worker_t *worker, bootstrap_entry_t *entry, f64 now)
 	  set_deadline (worker, entry,
 			remaining == 1 ? entry->expires : now + (entry->expires - now) / remaining);
 	  if (!udp)
-	    bootstrap_stream_queue (worker, entry);
+	    dns_stream_queue (worker, entry);
 	  return 0;
 	}
-      worker->send_errors++;
+      dns_count (worker, send_errors);
     }
   while (entry->attempts < count);
   return rv;
 }
 
+static inline void
+pending_done (dns_worker_t *worker)
+{
+  vlib_decrement_simple_counter (&mihomo_dns_main.counters.pending,
+				 worker - mihomo_dns_main.workers, 0, 1);
+}
+
 static bool
-finish_request (bootstrap_worker_t *worker, bootstrap_entry_t *entry, bool retry)
+finish_request (dns_worker_t *worker, dns_entry_t *entry, bool retry)
 {
   if (entry->stream)
     {
-      bootstrap_stream_remove (worker, entry);
+      dns_stream_remove (worker, entry);
       entry->stream = false;
       entry->next = entry->prev = 0;
     }
-  if (bootstrap.endpoints[entry->upstream].transport == BOOT_UDP)
+  if (dns_entry_endpoint (entry)->transport == DNS_UPSTREAM_UDP)
     hash_unset (worker->by_id, entry->id);
-  if (retry && entry->attempts < vec_len (bootstrap.endpoints))
+  if (retry &&
+      entry->attempts < vec_len (mihomo_dns_main.resolvers[entry->key.resolver_id].endpoints))
     {
       f64 now = vlib_time_now (vlib_get_main ());
       if (now < entry->expires && !start_attempt (worker, entry, now))
 	return false;
     }
-  worker->pending--;
+  pending_done (worker);
   return true;
 }
 
 static void
-release_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
+release_entry (dns_worker_t *worker, dns_entry_t *entry)
 {
   set_deadline (worker, entry, 0);
-  hash_unset_mem (worker->by_name, entry->name);
+  hash_unset_mem (worker->by_name, &entry->key);
   pool_put (worker->entries, entry);
+  dns_set (worker, in_use, pool_elts (worker->entries));
+}
+
+/* The configuration barrier has already retired changed stream queues. */
+void
+dns_flush (dns_worker_t *worker, u8 changed)
+{
+  u32 i, slot;
+  vec_foreach_index (i, worker->groups)
+    {
+      uword occupied = worker->groups[i].occupied;
+      foreach_set_bit_index (slot, occupied)
+	{
+	  dns_entry_t *entry = pool_elt_at_index (worker->entries, i * uword_bits + slot);
+	  if (!(changed & (1 << entry->key.resolver_id)))
+	    continue;
+	  if (entry->state == MIHOMO_DNS_STATE_PENDING)
+	    {
+	      if (dns_entry_endpoint (entry)->transport == DNS_UPSTREAM_UDP)
+		hash_unset (worker->by_id, entry->id);
+	      pending_done (worker);
+	    }
+	  release_entry (worker, entry);
+	}
+    }
+  foreach_set_bit_index (i, changed)
+    worker->next_upstream[i] = 0;
 }
 
 void
-bootstrap_expire_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
+dns_expire_entry (dns_worker_t *worker, dns_entry_t *entry)
 {
   if (entry->state == MIHOMO_DNS_STATE_PENDING)
     {
       if (!finish_request (worker, entry, true))
 	return;
-      worker->timeouts++;
+      dns_count (worker, timeouts);
     }
   else
-    worker->expired++;
+    dns_count (worker, expired);
   release_entry (worker, entry);
 }
 
 static f64
-expire_due (bootstrap_worker_t *worker, f64 now, bool reclaim)
+expire_due (dns_worker_t *worker, f64 now, bool reclaim)
 {
   f64 next = CLIB_F64_MAX;
   u32 i, slot, processed = 0;
   vec_foreach_index (i, worker->groups)
     {
-      bootstrap_group_t *group = &worker->groups[i];
+      dns_group_t *group = &worker->groups[i];
       if (!group->occupied)
 	continue;
       if (group->due <= now)
@@ -156,13 +194,13 @@ expire_due (bootstrap_worker_t *worker, f64 now, bool reclaim)
 	  group->due = CLIB_F64_MAX;
 	  foreach_set_bit_index (slot, group->occupied)
 	    {
-	      bootstrap_entry_t *entry = pool_elt_at_index (worker->entries, i * uword_bits + slot);
+	      dns_entry_t *entry = pool_elt_at_index (worker->entries, i * uword_bits + slot);
 	      /* On a full cache, reclaim one expired slot without running
 		 other requests' upstream retries on the caller's path. */
 	      if (reclaim && entry->expires <= now)
 		{
 		  group->due = 0;
-		  bootstrap_expire_entry (worker, entry);
+		  dns_expire_entry (worker, entry);
 		  return 0;
 		}
 	      if (reclaim || entry->deadline > now)
@@ -174,7 +212,7 @@ expire_due (bootstrap_worker_t *worker, f64 now, bool reclaim)
 		}
 	      else
 		{
-		  bootstrap_expire_entry (worker, entry);
+		  dns_expire_entry (worker, entry);
 		  processed++;
 		}
 	    }
@@ -185,14 +223,14 @@ expire_due (bootstrap_worker_t *worker, f64 now, bool reclaim)
 }
 
 void
-bootstrap_complete (vlib_main_t *vm, bootstrap_worker_t *worker, bootstrap_entry_t *entry,
-		    ip4_address_t address, u32 ttl, bool retry)
+dns_complete (vlib_main_t *vm, dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address,
+	      u32 ttl, bool retry)
 {
   if (!finish_request (worker, entry, retry))
     return;
   if (!ttl || ttl > 0x7fffffff)
     {
-      worker->failed++;
+      dns_count (worker, failed);
       release_entry (worker, entry);
     }
   else
@@ -201,27 +239,27 @@ bootstrap_complete (vlib_main_t *vm, bootstrap_worker_t *worker, bootstrap_entry
       entry->state = MIHOMO_DNS_STATE_READY;
       entry->expires = vlib_time_now (vm) + ttl;
       set_deadline (worker, entry, entry->expires);
-      worker->resolved++;
+      dns_count (worker, resolved);
     }
 }
 
-int
-bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_result_t *result)
+static int
+dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_result_t *result)
 {
-  bootstrap_worker_t *worker = &bootstrap.workers[vm->thread_index];
+  dns_worker_t *worker = &mihomo_dns_main.workers[vm->thread_index];
   if (!worker->capacity)
     {
-      worker->full++;
+      dns_count (worker, full);
       return VNET_API_ERROR_LIMIT_EXCEEDED;
     }
 
   f64 now = vlib_time_now (vm);
-  uword *index = hash_get_mem (worker->by_name, name);
-  bootstrap_entry_t *entry = index ? pool_elt_at_index (worker->entries, *index) : 0;
+  uword *index = hash_get_mem (worker->by_name, key);
+  dns_entry_t *entry = index ? pool_elt_at_index (worker->entries, *index) : 0;
   /* Polling must not advance an intermediate attempt or send a packet. */
   if (entry && entry->expires <= now)
     {
-      bootstrap_expire_entry (worker, entry);
+      dns_expire_entry (worker, entry);
       entry = 0;
     }
   if (entry)
@@ -229,9 +267,9 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
       if (!lookup_only)
 	{
 	  if (entry->state == MIHOMO_DNS_STATE_PENDING)
-	    worker->joined++;
+	    dns_count (worker, joined);
 	  else
-	    worker->hits++;
+	    dns_count (worker, hits);
 	}
     }
   else
@@ -243,25 +281,32 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
 	expire_due (worker, now, true);
       if (pool_elts (worker->entries) == worker->capacity)
 	{
-	  worker->full++;
+	  dns_count (worker, full);
 	  return VNET_API_ERROR_LIMIT_EXCEEDED;
 	}
       pool_get_zero (worker->entries, entry);
-      clib_memcpy (entry->name, name, sizeof (entry->name));
+      entry->key = *key;
+      const dns_resolver_t *resolver = &mihomo_dns_main.resolvers[key->resolver_id];
       entry->state = MIHOMO_DNS_STATE_PENDING;
-      entry->expires = now + bootstrap.timeout_ms * 1e-3;
-      entry->upstream = worker->next_upstream;
-      worker->next_upstream = (worker->next_upstream + 1) % vec_len (bootstrap.endpoints);
+      entry->expires = now + resolver->timeout_ms * 1e-3;
+      u8 *cursor = &worker->next_upstream[key->resolver_id];
+      entry->upstream = *cursor;
+      *cursor = (*cursor + 1) % vec_len (resolver->endpoints);
       int rv = start_attempt (worker, entry, now);
       if (rv)
 	{
 	  pool_put (worker->entries, entry);
 	  return rv;
 	}
-      hash_set_mem (worker->by_name, entry->name, entry - worker->entries);
-      worker->queries++;
-      worker->pending++;
-      worker->peak = clib_max (worker->peak, pool_elts (worker->entries));
+      hash_set_mem (worker->by_name, &entry->key, entry - worker->entries);
+      dns_count (worker, queries);
+      dns_count (worker, pending);
+      dns_set (worker, in_use, pool_elts (worker->entries));
+      if (pool_elts (worker->entries) > worker->peak)
+	{
+	  worker->peak = pool_elts (worker->entries);
+	  dns_set (worker, peak, worker->peak);
+	}
     }
   result->state = entry->state;
   if (entry->state == MIHOMO_DNS_STATE_READY)
@@ -271,24 +316,33 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
 }
 
 int
-mihomo_dns_resolve (vlib_main_t *vm, const char *name, bool lookup_only,
-		    mihomo_dns_result_t *result)
+mihomo_dns_resolve_in (vlib_main_t *vm, u8 resolver_id, const char *name, bool lookup_only,
+		       mihomo_dns_result_t *result)
 {
-  u8 wire[255] = {};
+  dns_key_t key = { .resolver_id = resolver_id };
   if (!result)
     return VNET_API_ERROR_INVALID_VALUE;
   *result = (mihomo_dns_result_t){};
-  if (!bootstrap.capacity)
+  if (!mihomo_dns_main.capacity)
     return VNET_API_ERROR_FEATURE_DISABLED;
-  if (!vm || vm != vlib_get_main () || !name || !bootstrap_encode_name (name, wire))
+  if (resolver_id >= DNS_MAX_RESOLVERS || !mihomo_dns_main.resolvers[resolver_id].endpoints)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  if (!vm || vm != vlib_get_main () || !name || !dns_encode_name (name, key.name))
     return VNET_API_ERROR_INVALID_VALUE;
-  return bootstrap_lookup (vm, wire, lookup_only, result);
+  return dns_lookup (vm, &key, lookup_only, result);
+}
+
+int
+mihomo_dns_resolve (vlib_main_t *vm, const char *name, bool lookup_only,
+		    mihomo_dns_result_t *result)
+{
+  return mihomo_dns_resolve_in (vm, 0, name, lookup_only, result);
 }
 
 VLIB_NODE_FN (mihomo_dns_sched_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  bootstrap_worker_t *worker = &bootstrap.workers[vm->thread_index];
+  dns_worker_t *worker = &mihomo_dns_main.workers[vm->thread_index];
   if (!worker->capacity)
     return 0;
   worker->wakeup = 0;

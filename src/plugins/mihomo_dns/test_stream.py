@@ -14,6 +14,7 @@ import time
 
 from scapy.all import IP, TCP, UDP, Ether, wrpcap
 from vpp_papi import VPPApiClient
+from dns_test_client import Probe
 
 MODES = ("fallback", "tcp", "dot", "doh", "doq", "doh3", "doh1")
 HOST = "test.example"
@@ -305,7 +306,7 @@ class Peer:
         self.send(packets)
 
 
-def exercise(api, root, mode, worker, fault):
+def exercise(api, root, mode, worker, fault, probe):
     def cli(cmd):
         result = api.cli_inband(cmd=cmd)
         assert result.retval == 0, (cmd, result)
@@ -331,23 +332,45 @@ def exercise(api, root, mode, worker, fault):
         cli("set ip neighbor pg0 192.0.2.3 02:00:00:00:02:03 static")
         primary = dict(server="192.0.2.3", transport=4, hostname=HOST)
         backup = dict(server=SERVER, transport=3, hostname=HOST)
-        result = api.mihomo_dns_upstreams(
-            count=2, endpoints=[primary, backup], capacity=4, timeout_ms=2400
-        )
-        cfg = api.mihomo_dns_upstream_get(index=1)
-        assert cfg.endpoint.path == "/dns-query" and cfg.endpoint.hostname == HOST, cfg
+
+        def grouped(port):
+            peers = [
+                dict(
+                    resolver_id=0,
+                    timeout_ms=700,
+                    endpoint=dict(server=SERVER, transport=0, port=port),
+                )
+            ]
+            peers.extend(
+                dict(resolver_id=7, timeout_ms=2400, endpoint=ep)
+                for ep in (primary, backup)
+            )
+            return api.mihomo_dns_resolvers(
+                count=len(peers), endpoints=peers, capacity=4
+            )
+
+        result = grouped(53)
+        cfg = api.mihomo_dns_resolver_dump()[2]
+        assert (
+            cfg.item.endpoint.path == "/dns-query"
+            and cfg.item.endpoint.hostname == HOST
+        ), cfg
     else:
         result = api.mihomo_dns_upstream(**settings)
     assert result.retval == 0, result
     peer.malformed = fault == "malformed"
     names = ["node.example"] if fault else ["node.example", "host.example"]
     for name in names:
-        reply = api.mihomo_dns_resolve(name=name)
+        if fault == "failover":
+            reply = probe.resolve(resolver_id=7, name=name)
+            assert grouped(5353).retval == 0
+        else:
+            reply = probe.resolve(name=name)
         assert reply.retval == 0 and reply.state == 1, reply
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         peer.pump()
-        stats = api.mihomo_dns_stats()
+        stats = probe.stats()
         if not stats.pending:
             break
         time.sleep(0.005)
@@ -355,7 +378,9 @@ def exercise(api, root, mode, worker, fault):
     if fault == "failover":
         assert peer.silent and len(peer.queries) == stats.resolved == stats.queries == 1
         assert stats.timeouts == stats.failed == stats.pending == 0
-        assert api.mihomo_dns_resolve(name=names[0], lookup_only=True).state == 2
+        assert grouped(53).retval == 0
+        assert probe.resolve(resolver_id=7, name=names[0], lookup_only=True).state == 2
+        assert probe.resolve(name=names[0], lookup_only=True).state == 0
     elif fault:
         assert (
             stats.resolved == stats.in_use == stats.pending == 0 and stats.failed == 1
@@ -367,7 +392,7 @@ def exercise(api, root, mode, worker, fault):
         assert stats.resolved == stats.queries == len(peer.queries) == 2
         assert api.mihomo_dns_upstream(**settings).retval == 0
         for name in names:
-            hit = api.mihomo_dns_resolve(name=name, lookup_only=True)
+            hit = probe.resolve(name=name, lookup_only=True)
             assert hit.state == 2 and str(hit.address) == "203.0.113.7"
             if mode in ("doh", "doh3", "doh1"):
                 assert 40000 < hit.remaining_ms <= 45000, hit
@@ -383,7 +408,7 @@ def exercise(api, root, mode, worker, fault):
 
             before = calls("stream"), calls("idle")
             for _ in range(20):
-                assert api.mihomo_dns_resolve(name=names[0]).state == 2
+                assert probe.resolve(name=names[0]).state == 2
             time.sleep(0.25)
             assert before == (calls("stream"), calls("idle"))
             peer.pump()
@@ -393,17 +418,17 @@ def exercise(api, root, mode, worker, fault):
             after = calls("stream"), calls("idle")
             print("idle runtime", before, after, "FIN", peer.fin)
             assert peer.fin and before[0] == after[0] and 1 <= after[1] - before[1] <= 2
-            assert api.mihomo_dns_resolve(name=names[0], lookup_only=True).state == 2
+            assert probe.resolve(name=names[0], lookup_only=True).state == 2
         settings["timeout_ms"] = 100
         assert api.mihomo_dns_upstream(**settings).retval == 0
-        assert api.mihomo_dns_resolve(name=names[0], lookup_only=True).state == 0
-        assert api.mihomo_dns_resolve(name=names[0]).state == 1
+        assert probe.resolve(name=names[0], lookup_only=True).state == 0
+        assert probe.resolve(name=names[0]).state == 1
         time.sleep(0.25)
-        expired = api.mihomo_dns_stats()
+        expired = probe.stats()
         assert expired.in_use == expired.pending == 0 and expired.timeouts == 1, expired
         settings["timeout_ms"] = 4000
         assert api.mihomo_dns_upstream(**settings).retval == 0
-        assert api.mihomo_dns_resolve(name=names[0]).state == 1
+        assert probe.resolve(name=names[0]).state == 1
         time.sleep(0.02)
     assert api.mihomo_dns_config(enable=False).retval == 0
     time.sleep(0.1)
@@ -446,7 +471,8 @@ api-segment {{ prefix {root.name} }}
 socksvr {{ socket-name {sock} }}
 statseg {{ socket-name {root}/stats.sock }}
 buffers {{ page-size 4K }}
-plugins {{ path {plugins} plugin default {{ disable }}
+plugins {{ path {plugins}:{build}/dns-test-plugins plugin default {{ disable }}
+          plugin mihomo_dns_test_plugin.so {{ enable }}
           plugin dpdk_plugin.so {{ enable }} plugin http_plugin.so {{ enable }}
           plugin tlsopenssl_plugin.so {{ enable }} plugin mihomo_dns_plugin.so {{ enable }}
           plugin quic_plugin.so {{ enable }} plugin quic_quicly_plugin.so {{ enable }} }}
@@ -472,7 +498,8 @@ tcp {{ timewait-time 1 }}
                 )
                 client.connect("dns-stream-test")
                 try:
-                    exercise(client.api, root, mode, worker, fault)
+                    with Probe(client.api, root, worker) as probe:
+                        exercise(client.api, root, mode, worker, fault, probe)
                 finally:
                     client.disconnect()
             finally:

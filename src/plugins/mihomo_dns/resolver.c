@@ -4,13 +4,26 @@
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 
-bootstrap_main_t bootstrap;
+dns_main_t mihomo_dns_main;
+
+static clib_error_t *
+dns_stats_init (vlib_main_t *vm)
+{
+  dns_counters_t *c = &mihomo_dns_main.counters;
+#define _(name)                                                                                    \
+  c->name.stat_segment_name = "/mihomo/dns/" #name;                                                \
+  vlib_validate_simple_counter (&c->name, 0);
+  foreach_dns_counter (_)
+#undef _
+    return 0;
+}
+
+VLIB_MAIN_LOOP_ENTER_FUNCTION (dns_stats_init);
 
 static void
 reset_worker (u32 thread, u32 capacity, bool datagrams)
 {
-  bootstrap_worker_t *worker = &bootstrap.workers[thread];
-  bootstrap_cancel_commands (thread);
+  dns_worker_t *worker = &mihomo_dns_main.workers[thread];
   if (worker->capacity)
     {
       hash_free (worker->by_name);
@@ -21,13 +34,16 @@ reset_worker (u32 thread, u32 capacity, bool datagrams)
       vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread),
 				       mihomo_dns_sched_node.index);
     }
-  worker->next_upstream = 0;
+  clib_memset (worker->next_upstream, 0, sizeof (worker->next_upstream));
   worker->capacity = capacity;
-  worker->pending = worker->peak = 0;
+  worker->peak = 0;
+  dns_set (worker, in_use, 0);
+  dns_set (worker, peak, 0);
+  dns_set (worker, pending, 0);
   if (capacity)
     {
       pool_init_fixed (worker->entries, capacity);
-      worker->by_name = hash_create_string (capacity, sizeof (uword));
+      worker->by_name = hash_create_mem (capacity, sizeof (dns_key_t), sizeof (uword));
       if (datagrams)
 	worker->by_id = hash_create (capacity, sizeof (uword));
       vec_validate (worker->groups, (capacity - 1) / uword_bits);
@@ -36,28 +52,28 @@ reset_worker (u32 thread, u32 capacity, bool datagrams)
 }
 
 u32
-bootstrap_owner_thread (u32 index)
+dns_owner_thread (u32 index)
 {
   return vlib_num_workers () ? vlib_get_worker_thread_index (index) : 0;
 }
 
 static bool
-validate_endpoint (bootstrap_endpoint_t *ep)
+validate_endpoint (dns_endpoint_t *ep)
 {
   static const u16 ports[] = { 53, 53, 853, 443, 853, 443 };
   if (ep->transport >= ARRAY_LEN (ports) || !ep->server.as_u8[0] || ep->server.as_u8[0] >= 224)
     return false;
   if (!ep->port)
     ep->port = ports[ep->transport];
-  if (ep->transport >= BOOT_DOT)
+  if (ep->transport >= DNS_UPSTREAM_DOT)
     {
       u8 wire[255];
-      if (!bootstrap_encode_name (ep->hostname, wire))
+      if (!dns_encode_name (ep->hostname, wire))
 	return false;
     }
   else if (ep->hostname[0])
     return false;
-  if (ep->transport != BOOT_DOH && ep->transport != BOOT_DOH3)
+  if (ep->transport != DNS_UPSTREAM_DOH && ep->transport != DNS_UPSTREAM_DOH3)
     return !ep->path[0];
   if (!ep->path[0])
     clib_memcpy (ep->path, "/dns-query", sizeof ("/dns-query"));
@@ -67,52 +83,84 @@ validate_endpoint (bootstrap_endpoint_t *ep)
   return ep->path[0] == '/';
 }
 
-int
-bootstrap_configure (bootstrap_endpoint_t *endpoints, u32 capacity, u32 timeout)
+static bool
+validate_resolver (dns_resolver_t *resolver, bool *datagrams)
 {
-  bootstrap_main_t *bm = &bootstrap;
-  bool datagrams = false;
-  if (!endpoints)
-    capacity = timeout = 0;
-  else if (!capacity || capacity > 4096 || !timeout || timeout > 60000)
-    return VNET_API_ERROR_INVALID_VALUE;
-  for (u32 i = 0; i < vec_len (endpoints); i++)
+  dns_endpoint_t *eps = resolver->endpoints;
+  if (vec_len (eps) > DNS_MAX_UPSTREAMS || !resolver->timeout_ms || resolver->timeout_ms > 60000)
+    return false;
+  for (u32 i = 0; i < vec_len (eps); i++)
     {
-      bootstrap_endpoint_t *ep = &endpoints[i];
-      if (!validate_endpoint (ep) ||
-	  (ep->transport >= BOOT_DOT) != (endpoints[0].transport >= BOOT_DOT))
-	return VNET_API_ERROR_INVALID_VALUE;
+      if (!validate_endpoint (&eps[i]) ||
+	  (eps[i].transport >= DNS_UPSTREAM_DOT) != (eps[0].transport >= DNS_UPSTREAM_DOT))
+	return false;
       for (u32 j = 0; j < i; j++)
-	if (!memcmp (ep, &endpoints[j], sizeof (*ep)))
-	  return VNET_API_ERROR_INVALID_VALUE;
-      datagrams |= ep->transport == BOOT_UDP;
+	if (!memcmp (&eps[i], &eps[j], sizeof (*eps)))
+	  return false;
+      *datagrams |= eps[i].transport == DNS_UPSTREAM_UDP;
     }
-  if (capacity == bm->capacity && timeout == bm->timeout_ms &&
-      vec_is_equal (endpoints, bm->endpoints))
+  return true;
+}
+
+/* Validate the full replacement before changing listeners. The caller
+   releases any vectors not transferred to the active configuration. */
+int
+dns_configure (dns_resolver_t *resolvers, u32 capacity)
+{
+  dns_main_t *dm = &mihomo_dns_main;
+  bool datagrams = false;
+  u8 changed = 0;
+  if (capacity > 4096 || !!capacity != !!resolvers[0].endpoints)
+    return VNET_API_ERROR_INVALID_VALUE;
+  for (u32 i = 0; i < DNS_MAX_RESOLVERS; i++)
+    {
+      dns_resolver_t *next = &resolvers[i], *old = &dm->resolvers[i];
+      if (next->endpoints && (!capacity || !validate_resolver (next, &datagrams)))
+	return VNET_API_ERROR_INVALID_VALUE;
+      if (old->timeout_ms != next->timeout_ms || !vec_is_equal (old->endpoints, next->endpoints))
+	changed |= 1 << i;
+    }
+  if (capacity != dm->capacity)
+    changed = 0xff;
+  if (!changed)
     return 0;
 
-  if (!bm->workers)
-    vec_validate_aligned (bm->workers, vlib_num_workers (), CLIB_CACHE_LINE_BYTES);
-
+  if (!dm->workers)
+    vec_validate_aligned (dm->workers, vlib_num_workers (), CLIB_CACHE_LINE_BYTES);
   u32 owners = clib_min (capacity, clib_max (1u, vlib_num_workers ()));
-  int rv = bootstrap_channels_configure (owners, endpoints, datagrams);
+  int rv = dns_channels_configure (owners, resolvers, datagrams, changed);
   if (rv)
     return rv;
-  for (u32 i = 0; i < clib_max (bm->owners, owners); i++)
+  for (u32 i = 0; i < clib_max (dm->owners, owners); i++)
     {
-      u32 share = i < owners ? capacity / owners + (i < capacity % owners) : 0;
-      reset_worker (bootstrap_owner_thread (i), share, datagrams);
+      u32 thread = dns_owner_thread (i);
+      if (capacity != dm->capacity)
+	{
+	  u32 share = i < owners ? capacity / owners + (i < capacity % owners) : 0;
+	  reset_worker (thread, share, datagrams);
+	  continue;
+	}
+      dns_worker_t *w = &dm->workers[thread];
+      dns_flush (w, changed);
+      if (!datagrams)
+	hash_free (w->by_id);
+      else if (!w->by_id)
+	w->by_id = hash_create (w->capacity, sizeof (uword));
     }
-  bm->owners = owners;
-  bm->capacity = capacity;
-  vec_free (bm->endpoints);
-  bm->endpoints = vec_dup (endpoints);
-  bm->datagrams = datagrams;
-  bm->timeout_ms = timeout;
+  for (u32 i = 0; i < DNS_MAX_RESOLVERS; i++)
+    if (changed & (1 << i))
+      {
+	vec_free (dm->resolvers[i].endpoints);
+	dm->resolvers[i] = resolvers[i];
+	resolvers[i].endpoints = 0;
+      }
+  dm->owners = owners;
+  dm->capacity = capacity;
+  dm->datagrams = datagrams;
   return 0;
 }
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
-  .description = "Mihomo IPv4 bootstrap DNS",
+  .description = "Mihomo IPv4 DNS resolver",
 };

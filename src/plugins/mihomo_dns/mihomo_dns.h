@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 
-/* Compatibility for callers using the original Binary API enum names. */
 #include <mihomo_dns/resolve.h>
-#include <mihomo_dns/mihomo_dns.api_types.h>
+
+/* Original native callers used these state names. */
+#define MIHOMO_DNS_MISSING MIHOMO_DNS_STATE_MISSING
+#define MIHOMO_DNS_PENDING MIHOMO_DNS_STATE_PENDING
+#define MIHOMO_DNS_READY   MIHOMO_DNS_STATE_READY

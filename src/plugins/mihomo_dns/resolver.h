@@ -4,35 +4,49 @@
 #include <vnet/vnet.h>
 #include <mihomo_dns/resolve.h>
 
-#define BOOT_MAX_UPSTREAMS 8
+#define DNS_MAX_UPSTREAMS 8
+#define DNS_MAX_RESOLVERS 8
+#define DNS_MAX_PEERS	  (DNS_MAX_UPSTREAMS * DNS_MAX_RESOLVERS)
 
 typedef enum
 {
-  BOOT_UDP,
-  BOOT_TCP,
-  BOOT_DOT,
-  BOOT_DOH,
-  BOOT_DOQ,
-  BOOT_DOH3,
-} bootstrap_transport_t;
+  DNS_UPSTREAM_UDP,
+  DNS_UPSTREAM_TCP,
+  DNS_UPSTREAM_DOT,
+  DNS_UPSTREAM_DOH,
+  DNS_UPSTREAM_DOQ,
+  DNS_UPSTREAM_DOH3,
+} dns_transport_t;
 
 typedef struct
 {
   ip4_address_t server;
-  bootstrap_transport_t transport;
+  dns_transport_t transport;
   u16 port;
   char hostname[254], path[256];
-} bootstrap_endpoint_t;
+} dns_endpoint_t;
+
+typedef struct
+{
+  dns_endpoint_t *endpoints;
+  u32 timeout_ms;
+} dns_resolver_t;
 
 typedef struct
 {
   uword occupied;
   f64 due;
-} bootstrap_group_t;
+} dns_group_t;
 
 typedef struct
 {
   u8 name[255]; /* canonical, length-prefixed DNS labels including root */
+  u8 resolver_id;
+} dns_key_t;
+
+typedef struct
+{
+  dns_key_t key;
   bool stream;
   u16 id, prev, next;
   u8 state, upstream, attempts;
@@ -43,49 +57,89 @@ typedef struct
   };
   f64 deadline; /* Next attempt or cache expiry on the owner wheel */
   f64 expires;	/* Absolute lookup deadline or cache expiry */
-} bootstrap_entry_t;
+} dns_entry_t;
 
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  bootstrap_entry_t *entries;
+  dns_entry_t *entries;
   uword *by_name, *by_id;
-  bootstrap_group_t *groups;
+  dns_group_t *groups;
   f64 wakeup;
-  u32 capacity, pending, peak, stream_base;
+  u32 capacity, peak, stream_base;
   u16 recent[256];
-  u8 cursor, next_upstream;
+  u8 cursor, next_upstream[DNS_MAX_RESOLVERS];
   u16 random_ids[128];
   u32 available;
-  u64 queries, joined, hits, resolved, expired, timeouts;
-  u64 late, invalid, failed, full, send_errors;
-} bootstrap_worker_t;
+} dns_worker_t;
+
+#define foreach_dns_counter(_)                                                                     \
+  _ (queries)                                                                                      \
+  _ (joined)                                                                                       \
+  _ (hits)                                                                                         \
+  _ (resolved)                                                                                     \
+  _ (expired)                                                                                      \
+  _ (timeouts)                                                                                     \
+  _ (late)                                                                                         \
+  _ (invalid)                                                                                      \
+  _ (failed)                                                                                       \
+  _ (full)                                                                                         \
+  _ (send_errors)                                                                                  \
+  _ (in_use)                                                                                       \
+  _ (pending)                                                                                      \
+  _ (peak)
 
 typedef struct
 {
-  bootstrap_worker_t *workers;
-  bootstrap_endpoint_t *endpoints;
-  bool datagrams;
-  u32 capacity, timeout_ms, owners;
-} bootstrap_main_t;
+#define _(name) vlib_simple_counter_main_t name;
+  foreach_dns_counter (_)
+#undef _
+} dns_counters_t;
 
-extern bootstrap_main_t bootstrap;
+typedef struct
+{
+  dns_counters_t counters;
+  dns_worker_t *workers;
+  dns_resolver_t resolvers[DNS_MAX_RESOLVERS];
+  bool datagrams;
+  u32 capacity, owners;
+} dns_main_t;
+
+extern dns_main_t mihomo_dns_main;
 extern vlib_node_registration_t mihomo_dns_sched_node;
 
-bool bootstrap_encode_name (const char *name, u8 *wire);
-int bootstrap_channels_configure (u32 owners, bootstrap_endpoint_t *endpoints, bool datagrams);
-void bootstrap_stream_queue (bootstrap_worker_t *worker, bootstrap_entry_t *entry);
-void bootstrap_stream_remove (bootstrap_worker_t *worker, bootstrap_entry_t *entry);
+/* Configuration can also update a stopped owner under the worker barrier. */
+#define dns_count(worker, name)                                                                    \
+  vlib_increment_simple_counter (&mihomo_dns_main.counters.name,                                   \
+				 (worker) - mihomo_dns_main.workers, 0, 1)
+#define dns_set(worker, name, value)                                                               \
+  vlib_set_simple_counter (&mihomo_dns_main.counters.name, (worker) - mihomo_dns_main.workers, 0,  \
+			   value)
 
-void bootstrap_expire_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry);
-int bootstrap_send (vlib_main_t *vm, bootstrap_entry_t *entry);
-u32 bootstrap_query (const bootstrap_entry_t *entry, u8 *msg);
-void bootstrap_receive (vlib_main_t *vm, bootstrap_worker_t *worker, ip4_address_t local,
-			const u8 *msg, u32 size, bootstrap_entry_t *stream, u8 upstream, u32 age);
-void bootstrap_complete (vlib_main_t *vm, bootstrap_worker_t *worker, bootstrap_entry_t *entry,
-			 ip4_address_t address, u32 ttl, bool retry);
-int bootstrap_configure (bootstrap_endpoint_t *endpoints, u32 capacity, u32 timeout);
-u32 bootstrap_owner_thread (u32 index);
-void bootstrap_cancel_commands (u32 thread);
-int bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only,
-		      mihomo_dns_result_t *result);
+static inline u32
+dns_peer_index (u8 resolver_id, u8 upstream)
+{
+  return resolver_id * DNS_MAX_UPSTREAMS + upstream;
+}
+
+static inline dns_endpoint_t *
+dns_entry_endpoint (const dns_entry_t *entry)
+{
+  return &mihomo_dns_main.resolvers[entry->key.resolver_id].endpoints[entry->upstream];
+}
+
+bool dns_encode_name (const char *name, u8 *wire);
+int dns_channels_configure (u32 owners, dns_resolver_t *resolvers, bool datagrams, u8 changed);
+void dns_stream_queue (dns_worker_t *worker, dns_entry_t *entry);
+void dns_stream_remove (dns_worker_t *worker, dns_entry_t *entry);
+
+void dns_expire_entry (dns_worker_t *worker, dns_entry_t *entry);
+int dns_send (vlib_main_t *vm, dns_entry_t *entry);
+u32 dns_query (const dns_entry_t *entry, u8 *msg);
+void dns_receive (vlib_main_t *vm, dns_worker_t *worker, ip4_address_t local, const u8 *msg,
+		  u32 size, dns_entry_t *stream, u64 peers, u32 age);
+void dns_complete (vlib_main_t *vm, dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address,
+		   u32 ttl, bool retry);
+int dns_configure (dns_resolver_t *resolvers, u32 capacity);
+void dns_flush (dns_worker_t *worker, u8 changed);
+u32 dns_owner_thread (u32 index);

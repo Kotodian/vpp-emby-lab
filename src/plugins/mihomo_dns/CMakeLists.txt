@@ -16,3 +16,12 @@ add_vpp_plugin(mihomo_dns
   API_FILES
   mihomo_dns.api
 )
+
+# Explicitly built by the PG tests only. Keep the probe out of the plugin path.
+if(TARGET mihomo_dns_plugin)
+  add_library(mihomo_dns_test_plugin MODULE EXCLUDE_FROM_ALL test_client.c)
+  add_dependencies(mihomo_dns_test_plugin mihomo_dns_plugin)
+  target_compile_options(mihomo_dns_test_plugin PRIVATE ${VPP_DEFAULT_MARCH_FLAGS} -fvisibility=hidden)
+  set_target_properties(mihomo_dns_test_plugin PROPERTIES
+    PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/dns-test-plugins")
+endif()

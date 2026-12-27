@@ -4,11 +4,8 @@ option version = "0.1.0";
 import "vnet/ip/ip_types.api";
 
 /** Enable VPP Session first. Configure a unicast IPv4 server (UDP/53, table 0), 1..4096 names
-    and 1..60000 ms timeout. Changing configuration flushes all entries.
-    Capacity is divided among packet threads, remainder first. Peak sums
-    per-thread high-water marks since configuration. Counters are cumulative.
-    Queued and queue_drops describe diagnostic commands. The legacy handoff_drops
-    field is zero. Session FIFO congestion is counted by udp4-input fifo_full. */
+    and 1..60000 ms timeout. This replaces the list with resolver 0.
+    Capacity is divided among packet threads, remainder first. */
 autoreply define mihomo_dns_config
 {
   u32 client_index;
@@ -17,71 +14,6 @@ autoreply define mihomo_dns_config
   vl_api_ip4_address_t server;
   u32 capacity;
   u32 timeout_ms;
-};
-
-enum mihomo_dns_state : u8
-{
-  MIHOMO_DNS_MISSING = 0,
-  MIHOMO_DNS_PENDING = 1,
-  MIHOMO_DNS_READY = 2,
-};
-
-/** Start or join a diagnostic lookup on the shard selected by the
-    canonical name. Native callers resolve and poll on their own thread.
-    With lookup_only set, poll without sending or extending the deadline.
-    Missing after failure, timeout or expiry. A configuration change can
-    cancel an outstanding command with EAGAIN.
-    Names are ASCII hostnames. Only READY carries an address. Return the
-    first IN A following in-order aliases in a single response. UDP truncation retries over TCP.
-    DNS errors and zero cache lifetime increment failed. */
-define mihomo_dns_resolve
-{
-  u32 client_index;
-  u32 context;
-  bool lookup_only;
-  string name[254];
-};
-
-define mihomo_dns_resolve_reply
-{
-  u32 context;
-  i32 retval;
-  vl_api_mihomo_dns_state_t state;
-  vl_api_ip4_address_t address;
-  u64 remaining_ms;
-};
-
-define mihomo_dns_stats
-{
-  u32 client_index;
-  u32 context;
-};
-
-define mihomo_dns_stats_reply
-{
-  u32 context;
-  i32 retval;
-  bool enabled;
-  vl_api_ip4_address_t server;
-  u32 capacity;
-  u32 timeout_ms;
-  u32 in_use;
-  u32 pending;
-  u32 peak;
-  u64 queries;
-  u64 joined;
-  u64 hits;
-  u64 resolved;
-  u64 expired;
-  u64 timeouts;
-  u64 late;
-  u64 invalid;
-  u64 failed;
-  u64 full;
-  u64 send_errors;
-  u32 queued;
-  u64 handoff_drops;
-  u64 queue_drops;
 };
 
 enum mihomo_dns_transport : u8
@@ -95,7 +27,7 @@ enum mihomo_dns_transport : u8
 };
 
 /** Enable Session first. Configure one IPv4 upstream in table 0. Use the original config API to
-    disable. The IPv4 address selects the peer without recursive lookup.
+    disable. This replaces all groups with resolver 0. The IPv4 address selects the peer without recursive lookup.
     Port zero selects 53, 853 or 443. Encrypted transports require a
     certificate hostname. DoH negotiates HTTP/2 or HTTP/1.1. DoH3 uses HTTP/3.
     Both require the http plugin and default to POST /dns-query.
@@ -128,7 +60,8 @@ typedef mihomo_dns_endpoint
     starting peer and shares the original timeout among remaining attempts.
     Retry transport errors, elapsed attempts and transient DNS errors.
     NXDOMAIN and empty answers end the lookup. Each owner opens at most
-    one connection per upstream on demand. Stats report the first server. */
+    one connection per upstream on demand. This replaces all groups with
+    resolver 0. */
 autoreply define mihomo_dns_upstreams
 {
   u32 client_index;
@@ -139,17 +72,39 @@ autoreply define mihomo_dns_upstreams
   vl_api_mihomo_dns_endpoint_t endpoints[count];
 };
 
-define mihomo_dns_upstream_get
+/** A resolver has one timeout shared by its endpoints. IDs are 0..7.
+    Each group contains 1..8 distinct peers, all encrypted or all cleartext. */
+typedef mihomo_dns_resolver_endpoint
+{
+  u8 resolver_id;
+  u32 timeout_ms;
+  vl_api_mihomo_dns_endpoint_t endpoint;
+};
+
+/** Replace all resolvers atomically. Group 0 is the legacy default and must
+    be present when enabled. Capacity is shared across groups. Entries
+    within a group keep input order. Only changed groups are flushed.
+    Resizing the shared pool flushes all groups. Count zero disables all resolvers. */
+autoreply define mihomo_dns_resolvers
 {
   u32 client_index;
   u32 context;
-  u8 index;
+  u32 capacity;
+  u8 count;
+  vl_api_mihomo_dns_resolver_endpoint_t endpoints[count];
 };
 
-define mihomo_dns_upstream_get_reply
+/** Return a single configuration snapshot in resolver and endpoint order.
+    An empty dump means the resolver is disabled. */
+define mihomo_dns_resolver_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_dns_resolver_details
 {
   u32 context;
-  i32 retval;
-  u8 count;
-  vl_api_mihomo_dns_endpoint_t endpoint;
+  u32 capacity;
+  vl_api_mihomo_dns_resolver_endpoint_t item;
 };

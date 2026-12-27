@@ -1,5 +1,5 @@
 ---
-name: Mihomo bootstrap DNS
+name: Mihomo DNS resolver
 maintainer: QianKaiLin <417350372@qq.com>
 features:
   - Resolve IPv4 A records via VPP Session in table 0 (enable Session first)
@@ -7,12 +7,24 @@ features:
   - DoT and DoH over HTTP/2 or HTTP/1.1 with tlsopenssl, DoQ and DoH3 with quic and quic_quicly
   - HTTPS POST via the http plugin, with DNS TTL adjusted for HTTP Age
   - Verify encrypted upstream identity against the configured hostname and engine trust store
-  - Rotate up to eight IPv4 upstreams per owner and retry within one lookup deadline
-  - Replace the upstream list atomically and read back individual endpoints via the binary API
+  - Share one bounded worker cache across eight isolated resolver groups keyed by ID and name
+  - Rotate up to eight IPv4 upstreams per group and owner and retry within one lookup deadline
+  - Replace groups atomically, preserve unaffected caches and dump the active configuration
   - Notify the Session worker via VLIB interrupts and retire idle connections on its timing wheel
   - Coalesce and cache names on the calling packet thread with scheduled expiry
   - Notify each DNS owner to read its receive FIFO across RX workers
-  - Read resolver state, timeouts and queue drops through the binary API
-description: Per-worker bootstrap resolver for Mihomo outbound hostnames
+  - Read per-thread cache occupancy and lookup counters through the VPP statistics segment
+description: |
+  Call mihomo_dns_resolve_in on the packet thread. The Binary API configures
+  resolvers and dumps endpoints, shared capacity and per-group timeouts.
+  Under /mihomo/dns/ each simple counter has one value per thread at index 0.
+  queries counts started lookups, joined counts coalesced requests and hits
+  counts cached answers. Polling does not increment these counters.
+  resolved, expired, timeouts, late, invalid, failed, full and send_errors
+  accumulate across reloads. in_use and pending track live entries and
+  outstanding lookups. peak tracks each owner's maximum occupancy since
+  the last capacity change. Disable resets all three gauges.
+  Build mihomo_dns_test_plugin explicitly for test_bootstrap.py and
+  test_stream.py. The test module is excluded from the default build and install.
 state: experimental
 properties: [API]

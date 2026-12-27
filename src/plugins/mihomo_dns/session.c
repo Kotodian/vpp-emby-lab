@@ -18,6 +18,7 @@ typedef struct
 } dns_channel_t;
 
 static dns_channel_t *channels;
+static uword *udp_peers;
 static u32 app_index = APP_INVALID_INDEX;
 static vlib_node_registration_t dns_rx_node;
 
@@ -134,15 +135,15 @@ unlisten_channel (u32 thread)
 }
 
 static int
-check_transport (bootstrap_transport_t transport)
+check_transport (dns_transport_t transport)
 {
-  if ((transport == BOOT_DOH || transport == BOOT_DOH3) &&
+  if ((transport == DNS_UPSTREAM_DOH || transport == DNS_UPSTREAM_DOH3) &&
       !vlib_get_plugin_symbol ("http_plugin.so", "vlib_plugin_registration"))
     return VNET_API_ERROR_UNSUPPORTED;
-  if ((transport == BOOT_DOT || transport == BOOT_DOH) &&
+  if ((transport == DNS_UPSTREAM_DOT || transport == DNS_UPSTREAM_DOH) &&
       !vlib_get_plugin_symbol ("tlsopenssl_plugin.so", "vlib_plugin_registration"))
     return VNET_API_ERROR_UNSUPPORTED;
-  if ((transport == BOOT_DOQ || transport == BOOT_DOH3) &&
+  if ((transport == DNS_UPSTREAM_DOQ || transport == DNS_UPSTREAM_DOH3) &&
       (!vlib_get_plugin_symbol ("quic_plugin.so", "vlib_plugin_registration") ||
        !vlib_get_plugin_symbol ("quic_quicly_plugin.so", "vlib_plugin_registration")))
     return VNET_API_ERROR_UNSUPPORTED;
@@ -150,15 +151,16 @@ check_transport (bootstrap_transport_t transport)
 }
 
 int
-bootstrap_channels_configure (u32 owners, bootstrap_endpoint_t *endpoints, bool datagrams)
+dns_channels_configure (u32 owners, dns_resolver_t *resolvers, bool datagrams, u8 changed)
 {
   int rv = 0;
   if (owners && !session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
-  bootstrap_endpoint_t *ep;
-  vec_foreach (ep, endpoints)
-    if ((rv = check_transport (ep->transport)))
-      return rv;
+  dns_endpoint_t *ep;
+  for (u32 id = 0; id < DNS_MAX_RESOLVERS; id++)
+    vec_foreach (ep, resolvers[id].endpoints)
+      if ((rv = check_transport (ep->transport)))
+	return rv;
   if (owners && app_index == APP_INVALID_INDEX)
     {
       rv = attach ();
@@ -167,24 +169,41 @@ bootstrap_channels_configure (u32 owners, bootstrap_endpoint_t *endpoints, bool 
     }
 
   /* Reserve new listeners before disposing of the live configuration. */
-  u32 old = bootstrap.datagrams ? bootstrap.owners : 0;
+  u32 old = mihomo_dns_main.datagrams ? mihomo_dns_main.owners : 0;
   u32 target = datagrams ? owners : 0;
   u32 active = old;
   while (active < target)
     {
-      rv = listen_channel (bootstrap_owner_thread (active));
+      rv = listen_channel (dns_owner_thread (active));
       if (rv)
 	{
 	  target = old;
-	  owners = bootstrap.owners;
+	  owners = mihomo_dns_main.owners;
 	  break;
 	}
       active++;
     }
   while (active > target)
-    unlisten_channel (bootstrap_owner_thread (--active));
+    unlisten_channel (dns_owner_thread (--active));
   if (!rv)
-    dns_stream_configure (app_index, owners, endpoints);
+    {
+      dns_stream_configure (app_index, owners, resolvers, changed);
+      hash_free (udp_peers);
+      if (datagrams)
+	{
+	  udp_peers = hash_create (0, sizeof (u64));
+	  for (u32 id = 0; id < DNS_MAX_RESOLVERS; id++)
+	    vec_foreach (ep, resolvers[id].endpoints)
+	      if (ep->transport == DNS_UPSTREAM_UDP)
+		{
+		  uword key = ((u64) ep->server.as_u32 << 16) | ep->port;
+		  u32 peer = dns_peer_index (id, ep - resolvers[id].endpoints);
+		  uword *mask = hash_get (udp_peers, key);
+		  u64 bits = mask ? *mask : 0;
+		  hash_set (udp_peers, key, bits | (1ULL << peer));
+		}
+	}
+    }
   if (!owners && app_index != APP_INVALID_INDEX)
     {
       vnet_app_detach_args_t detach = { .app_index = app_index, .api_client_index = ~0 };
@@ -211,10 +230,10 @@ notify_tx (vlib_main_t *vm, dns_channel_t *channel)
 }
 
 int
-bootstrap_send (vlib_main_t *vm, bootstrap_entry_t *entry)
+dns_send (vlib_main_t *vm, dns_entry_t *entry)
 {
   dns_channel_t *channel = &channels[vm->thread_index];
-  bootstrap_endpoint_t *ep = &bootstrap.endpoints[entry->upstream];
+  dns_endpoint_t *ep = dns_entry_endpoint (entry);
   if (!ip4_sas (0, ~0, &ep->server, &entry->source))
     return VNET_API_ERROR_NO_MATCHING_INTERFACE;
   app_session_transport_t peer = {
@@ -225,7 +244,7 @@ bootstrap_send (vlib_main_t *vm, bootstrap_entry_t *entry)
     .rmt_port = clib_host_to_net_u16 (ep->port),
   };
   u8 msg[512];
-  u32 size = bootstrap_query (entry, msg);
+  u32 size = dns_query (entry, msg);
   if (app_send_dgram_raw (channel->tx, &peer, 0, msg, size, SESSION_IO_EVT_TX_MAIN, 0, 1) != size)
     return VNET_API_ERROR_NO_MEMORY;
   if (svm_fifo_set_event (channel->tx))
@@ -237,7 +256,7 @@ VLIB_NODE_FN (dns_rx_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   dns_channel_t *channel = &channels[vm->thread_index];
-  bootstrap_worker_t *worker = &bootstrap.workers[vm->thread_index];
+  dns_worker_t *worker = &mihomo_dns_main.workers[vm->thread_index];
   if (!channel->rx)
     return 0;
   if (channel->retry)
@@ -255,21 +274,15 @@ VLIB_NODE_FN (dns_rx_node)
     {
       session_dgram_hdr_t hdr;
       svm_fifo_peek (rx, 0, sizeof (hdr), (u8 *) &hdr);
-      u32 i;
-      vec_foreach_index (i, bootstrap.endpoints)
-	{
-	  const bootstrap_endpoint_t *ep = &bootstrap.endpoints[i];
-	  if (ep->transport == BOOT_UDP && ep->server.as_u32 == hdr.rmt_ip.ip4.as_u32 &&
-	      clib_host_to_net_u16 (ep->port) == hdr.rmt_port)
-	    break;
-	}
-      if (!hdr.is_ip4 || i == vec_len (bootstrap.endpoints) || hdr.data_length > 512)
-	worker->invalid++;
+      uword key = ((u64) hdr.rmt_ip.ip4.as_u32 << 16) | clib_net_to_host_u16 (hdr.rmt_port);
+      uword *mask = hash_get (udp_peers, key);
+      if (!hdr.is_ip4 || !mask || hdr.data_length > 512)
+	dns_count (worker, invalid);
       else
 	{
 	  u8 msg[512];
 	  svm_fifo_peek (rx, sizeof (hdr), hdr.data_length, msg);
-	  bootstrap_receive (vm, worker, hdr.lcl_ip.ip4, msg, hdr.data_length, 0, i, 0);
+	  dns_receive (vm, worker, hdr.lcl_ip.ip4, msg, hdr.data_length, 0, *mask, 0);
 	}
       svm_fifo_dequeue_drop (rx, sizeof (hdr) + hdr.data_length);
       n++;

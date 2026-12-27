@@ -35,4 +35,5 @@ add_vpp_plugin(mihomo
 
   API_FILES
   mihomo.api
+  mihomo_probe.api
 )

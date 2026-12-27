@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+option version = "1.0.0";
+
+import "vnet/ip/ip_types.api";
+
+/** Queue an HTTP HEAD through a concrete DIRECT or VLESS outbound.
+    IDs are nonzero and client-local. Timeout 1..60000 ms. Host excludes
+    port, path includes leading slash and query. Address zero selects
+    host resolution by the selected outbound. */
+autoreply define mihomo_probe_start
+{
+  u32 client_index;
+  u32 context;
+  u64 id;
+  string outbound[128];
+  vl_api_ip4_address_t address;
+  u16 port;
+  string host[256];
+  string path[1024];
+  u32 timeout_ms;
+};
+
+define mihomo_probe_get
+{
+  u32 client_index;
+  u32 context;
+  u64 id;
+};
+
+/** State 0 pending, 1 HTTP response, 2 error, 3 timeout, 4 cancelled.
+    Terminal reads consume results. Unread results expire after 60 seconds. */
+define mihomo_probe_get_reply
+{
+  u32 context;
+  i32 retval;
+  u8 state;
+  u16 status;
+  u32 delay_ms;
+};
+
+autoreply define mihomo_probe_cancel
+{
+  u32 client_index;
+  u32 context;
+  u64 id;
+};

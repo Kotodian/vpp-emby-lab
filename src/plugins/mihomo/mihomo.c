@@ -5,11 +5,13 @@
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 
-mihomo_main_t mihomo_main;
+mihomo_main_t mihomo_main = { .sniff_dpo = DPO_INVALID };
 
 static clib_error_t *
 mihomo_init (vlib_main_t *vm)
 {
+  mihomo_main.sniff_enabled =
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_sniff_enabled");
   mihomo_main.session_get_dpo =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_get_dpo_by_name");
   mihomo_main.source = fib_source_allocate ("mihomo", FIB_SOURCE_PRIORITY_HI, FIB_SOURCE_BH_SIMPLE);

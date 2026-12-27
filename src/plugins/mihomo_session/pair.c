@@ -2,7 +2,6 @@
 
 #include <mihomo_session/pair.h>
 #include <vnet/sfdp/timer/timer.h>
-#include <vlib/unix/plugin.h>
 #include <mihomo_session/sniff/sniff.h>
 #include <vnet/tcp/tcp.h>
 #include <vnet/udp/udp.h>
@@ -123,9 +122,6 @@ STATIC_ASSERT (sizeof (target_worker_t) % CLIB_CACHE_LINE_BYTES == 0, "timer ali
 
 static pair_target_t *targets;
 static target_worker_t *target_workers;
-static int (*flow_decide) (u32 index, const char *host, const char *destination,
-			   ip4_address_t *dst);
-static int (*flow_domain) (u32 flow_index, char *name);
 
 static void
 set_domain (u32 id, const char *name)
@@ -208,8 +204,6 @@ pair_init (void)
   u32 n = vlib_get_n_threads ();
   vec_validate_aligned (workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
-  flow_decide = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_sniff_decide");
-  flow_domain = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_flow_domain");
   for (u32 side = 0; side < 2; side++)
     vec_validate_aligned (payloads[side], n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (targets, n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
@@ -519,8 +513,10 @@ decide_upstream (u32 id, const char *host)
       return;
     }
   ip4_address_t dst = p->pending.dst;
-  int result =
-    flow_decide ? flow_decide (p->flow_index, host, mihomo_session_target_domain (id), &dst) : -1;
+  int result = mihomo_session_main.flow_decide ?
+		 mihomo_session_main.flow_decide (p->flow_index, host,
+						  mihomo_session_target_domain (id), &dst) :
+		 -1;
   if (result != -2)
     mihomo_session_decided (p->flow_index, result, dst);
 }
@@ -536,7 +532,7 @@ accept_session (session_t *s)
     return -1;
   p->state = PAIR_CLOSING;
   if (p->flow_index == ~0 || clib_atomic_load_acq_n (&p->cancelled) ||
-      (!p->udp && local_accept (p->flow_index)))
+      (!p->udp && mihomo_session_main.local_accept (p->flow_index)))
     {
       cancel_pair (id);
       session_close (s);
@@ -554,8 +550,9 @@ accept_session (session_t *s)
     {
       pair_target_t *target = &targets[id - 1];
       char mapped[254];
-      if (flow_domain &&
-	  !flow_domain (sfdp_mk_flow_index (p->flow_index, SFDP_FLOW_FORWARD), mapped))
+      if (mihomo_session_main.flow_domain &&
+	  !mihomo_session_main.flow_domain (sfdp_mk_flow_index (p->flow_index, SFDP_FLOW_FORWARD),
+					    mapped))
 	set_domain (id, mapped);
       if (mihomo_sniff_start (&target->sniff, clib_net_to_host_u16 (p->pending.dport),
 			      target->domain_plus_one != 0))

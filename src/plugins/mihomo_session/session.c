@@ -13,7 +13,7 @@ session_handle_t listener = SESSION_INVALID_HANDLE;
 session_handle_t udp_listener = SESSION_INVALID_HANDLE;
 u32 app_index;
 static dpo_type_t ingress_type;
-int (*local_accept) (u32 index);
+mihomo_session_main_t mihomo_session_main;
 
 static int
 ingress_attach (void)
@@ -161,7 +161,7 @@ mihomo_session_get_dpo_by_name (dpo_id_t *parent, const u8 *name)
 {
   if (!session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
-  if (!local_accept)
+  if (!mihomo_session_main.local_accept)
     return VNET_API_ERROR_UNSUPPORTED;
   if (listener == SESSION_INVALID_HANDLE && ingress_attach ())
     return VNET_API_ERROR_INIT_FAILED;
@@ -346,7 +346,12 @@ ingress_init (vlib_main_t *vm)
   };
   static const char *const ip4_nodes[] = { "mihomo-session-ip4", 0 };
   static const char *const *const nodes[DPO_PROTO_NUM] = { [DPO_PROTO_IP4] = ip4_nodes };
-  local_accept = vlib_get_plugin_symbol ("sfdp_services_plugin.so", "sfdp_tcp_check_local_accept");
+  mihomo_session_main_t *sm = &mihomo_session_main;
+  sm->sniff_prepare = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_sniff_prepare");
+  sm->flow_decide = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_sniff_decide");
+  sm->flow_domain = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_flow_domain");
+  sm->local_accept =
+    vlib_get_plugin_symbol ("sfdp_services_plugin.so", "sfdp_tcp_check_local_accept");
   ingress_type = dpo_register_new_type (&vft, nodes);
   return 0;
 }

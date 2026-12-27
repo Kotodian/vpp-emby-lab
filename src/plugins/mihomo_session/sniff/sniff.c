@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
-#include <vlib/unix/plugin.h>
+#include <mihomo_session/pair.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
 #include <mihomo_session/sniff/sniff.h>
@@ -135,14 +135,10 @@ vl_api_mihomo_sniff_set_t_handler (vl_api_mihomo_sniff_set_t *mp)
       next->max_bytes > MIHOMO_SNIFF_MAX ||
       (next->enable && (!next->timeout_ms || !next->max_bytes)))
     rv = VNET_API_ERROR_INVALID_VALUE;
-  else
-    {
-      int (*prepare) (void) = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_sniff_prepare");
-      if (next->enable && prepare)
-	rv = prepare ();
-      if (!rv)
-	config = *next;
-    }
+  else if (next->enable && mihomo_session_main.sniff_prepare)
+    rv = mihomo_session_main.sniff_prepare ();
+  if (!rv)
+    config = *next;
   REPLY_MACRO_END (VL_API_MIHOMO_SNIFF_SET_REPLY);
 }
 

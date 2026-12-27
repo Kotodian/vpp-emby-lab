@@ -2,7 +2,6 @@
 
 #include <mihomo/flow/fakeip.h>
 #include <mihomo/policy/domain.h>
-#include <vlib/unix/plugin.h>
 #include <vnet/ip/ip.h>
 #include <vnet/sfdp/sfdp.h>
 #include <vnet/sfdp/service.h>
@@ -12,11 +11,9 @@
 __clib_export int
 mihomo_sniff_prepare (void)
 {
-  if (mihomo_main.sniff_enabled)
+  if (dpo_id_is_valid (&mihomo_main.sniff_dpo))
     return 0;
-  bool (*enabled) (u16, bool) =
-    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_sniff_enabled");
-  if (!enabled || !mihomo_main.session_get_dpo)
+  if (!mihomo_main.sniff_enabled || !mihomo_main.session_get_dpo)
     return VNET_API_ERROR_UNSUPPORTED;
   dpo_id_t parent = DPO_INVALID;
   int rv = mihomo_main.session_get_dpo (&parent, (const u8 *) "");
@@ -24,7 +21,6 @@ mihomo_sniff_prepare (void)
     return rv;
   dpo_stack (mihomo_main.group_type, DPO_PROTO_IP4, &mihomo_main.sniff_dpo, &parent);
   dpo_reset (&parent);
-  mihomo_main.sniff_enabled = enabled;
   return 0;
 }
 
@@ -167,7 +163,7 @@ VLIB_NODE_FN (mihomo_output_node)
 	    goto invalid;
 	  ip4_header_t *ip = vlib_buffer_get_current (b);
 	  domain_policy_t *policy = 0;
-	  if (ip->protocol == IP_PROTOCOL_TCP && mihomo_main.sniff_enabled)
+	  if (ip->protocol == IP_PROTOCOL_TCP && dpo_id_is_valid (&mihomo_main.sniff_dpo))
 	    {
 	      u32 table = session->keys[SFDP_SESSION_KEY_PRIMARY].key4.context_id;
 	      policy = domain_policy_get (fib_table_find (FIB_PROTOCOL_IP4, table));

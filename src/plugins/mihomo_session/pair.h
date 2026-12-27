@@ -90,11 +90,19 @@ typedef struct
   u16 *outbound_refs;
 } ingress_worker_t;
 
+typedef struct
+{
+  int (*local_accept) (u32 index);
+  int (*sniff_prepare) (void);
+  int (*flow_decide) (u32 index, const char *host, const char *destination, ip4_address_t *dst);
+  int (*flow_domain) (u32 flow_index, char *name);
+} mihomo_session_main_t;
+
+extern mihomo_session_main_t mihomo_session_main;
 extern ingress_worker_t *workers;
 extern session_handle_t listener, udp_listener;
 extern u32 app_index;
 extern session_cb_vft_t callbacks;
-extern int (*local_accept) (u32 index);
 
 extern session_outbound_t *outbounds;
 bool pair_uses_outbound (u32 index);

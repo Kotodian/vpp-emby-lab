@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-option version = "1.2.0";
+option version = "1.3.0";
 
 import "vnet/ip/ip_types.api";
 
@@ -212,4 +212,95 @@ define mihomo_domain_policy_details
   u32 domain_table_id;
   u32 count;
   vl_api_mihomo_domain_entry_t entries[count];
+};
+
+/** Ordered streams: 1 domain keys, 2 policy entries, 3 projected IPv4
+    prefixes (kind 5). Fields unused by the corresponding type are zero. */
+typedef mihomo_ruleset_entry
+{
+  u8 kind;
+  u32 domain_index;
+  vl_api_ip4_prefix_t prefix;
+  string pattern[256];
+  string group[128];
+};
+
+/** Zero generation selects current. Zero limit reads metadata only.
+    Pages contain at most 32 entries in upload order. */
+define mihomo_ruleset_get
+{
+  u32 client_index;
+  u32 context;
+  u32 table_id;
+  u64 generation;
+  u8 stream_id;
+  u32 offset;
+  u32 limit;
+};
+
+define mihomo_ruleset_get_reply
+{
+  u32 context;
+  i32 retval;
+  u64 generation;
+  u32 domain_table_id;
+  u32 domain_count;
+  u32 policy_count;
+  u32 fib_count;
+  u32 count;
+  vl_api_mihomo_ruleset_entry_t entries[count];
+};
+
+/** Compare generation exactly. Each stream holds at most 262144 rows.
+    Empty streams together remove the ruleset. Client-owned handles
+    expire after 60 seconds of inactivity or client disconnect. */
+define mihomo_ruleset_begin
+{
+  u32 client_index;
+  u32 context;
+  u32 table_id;
+  u64 generation;
+  u32 domain_table_id;
+  u32 domain_count;
+  u32 policy_count;
+  u32 fib_count;
+};
+
+define mihomo_ruleset_begin_reply
+{
+  u32 context;
+  i32 retval;
+  u64 handle;
+};
+
+/** Offset must equal the number already staged for this stream.
+    Copy a range of committed rows, adjusting only copied policy domain
+    references by the signed delta, then append at most 32 literal rows. */
+autoreply define mihomo_ruleset_append
+{
+  u32 client_index;
+  u32 context;
+  u64 handle;
+  u8 stream_id;
+  u32 offset;
+  u32 copy_offset;
+  u32 copy_count;
+  i32 domain_index_delta;
+  u32 count;
+  vl_api_mihomo_ruleset_entry_t entries[count];
+};
+
+/** Validate all streams and publish together. Commit consumes the handle. */
+autoreply define mihomo_ruleset_commit
+{
+  u32 client_index;
+  u32 context;
+  u64 handle;
+};
+
+autoreply define mihomo_ruleset_abort
+{
+  u32 client_index;
+  u32 context;
+  u64 handle;
 };

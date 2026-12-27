@@ -68,7 +68,6 @@ discard_flow (xh_flow_t *f)
   u64 bit = 1ULL << slot;
   ASSERT (!(w->free_flows & bit));
   w->armed &= ~bit;
-  clib_atomic_store_rel_n (&w->deadline_ms[slot], 0);
   f->notify = 0;
   f->parent_index = SESSION_INVALID_INDEX;
   xh_drop (f->post.session);
@@ -101,8 +100,8 @@ xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
 	}
     }
   discard_flow (f);
-  if (member)
-    clib_atomic_fetch_sub_rel (&p->count, 1);
+  if (member && clib_atomic_fetch_sub_rel (&p->count, 1) == 1)
+    xh_signal_manager ();
   vlib_decrement_simple_counter (&xh_counters.streams, vlib_get_thread_index (), 0, 2);
   if (!notify)
     return;
@@ -194,6 +193,7 @@ finish_open (u32 id, mihomo_xhttp_event_t event)
     clib_atomic_fetch_sub_rel (&xh_connecting, 1);
   d->parent_index = SESSION_INVALID_INDEX;
   clib_atomic_store_rel_n (state, XH_UNUSED);
+  clib_atomic_fetch_or (&xh_workers[id / XH_FLOWS].free_dials, 1ULL << (id % XH_FLOWS));
   if (event == XHTTP_READY)
     return;
   count_terminal (event);
@@ -322,10 +322,13 @@ open_reserved (u32 id)
   if (rv == SESSION_E_MAX_STREAMS_HIT)
     {
       clib_atomic_store_rel_n (xh_dial_state (id), XH_RETRY);
+      clib_atomic_fetch_or (&xh_worker ()->pending_dials, 1ULL << (id % XH_FLOWS));
       xh_signal_manager ();
       return;
     }
-  if (!rv)
+  if (rv)
+    xh_signal_manager ();
+  else
     xh_count (&xh_counters.reused);
   finish_open (id, rv ? XHTTP_FAILED : XHTTP_READY);
 }
@@ -349,18 +352,8 @@ VLIB_NODE_FN (xh_owner_node)
 	  if (clib_atomic_load_acq_n (&p->state) == XH_RETIRING)
 	    retire (p);
 	}
-      else if (id >= XH_OPEN_CMD)
-	{
-	  u32 slot = id - XH_OPEN_CMD;
-	  if (clib_atomic_load_acq_n (&w->dial_state[slot]) == XH_RESERVED)
-	    open_reserved (vm->thread_index * XH_FLOWS + slot);
-	}
-      else
-	{
-	  u64 deadline = clib_atomic_load_relax_n (&w->deadline_ms[id]);
-	  if (deadline && deadline <= (u64) (xh_now () * 1000))
-	    xh_release (&w->flows[id], XHTTP_TIMEOUT);
-	}
+      else if (clib_atomic_load_acq_n (&w->dial_state[id]) == XH_RESERVED)
+	open_reserved (vm->thread_index * XH_FLOWS + id);
       processed++;
     }
   /* Continue past the last batch before wrapping to lower numbered work. */
@@ -387,19 +380,23 @@ mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_n
     return SESSION_E_INVALID;
   xh_worker_t *w = xh_worker ();
   u32 base = vlib_get_thread_index () * XH_FLOWS;
-  for (u32 i = 0; i < XH_FLOWS; i++)
-    if (clib_atomic_load_acq_n (&w->dial_state[i]) == XH_UNUSED)
-      {
-	xh_dial_t *d = &xh_dials[base + i];
-	d->endpoint = *ep;
-	d->cookie = cookie;
-	d->notify = notify;
-	clib_atomic_store_rel_n (&w->dial_state[i], XH_NEW);
-	xh_signal_manager ();
-	return 0;
-      }
-  xh_count (&xh_counters.allocation_failures);
-  return SESSION_E_ALLOC;
+  u64 available = clib_atomic_load_acq_n (&w->free_dials);
+  if (!available)
+    {
+      xh_count (&xh_counters.allocation_failures);
+      return SESSION_E_ALLOC;
+    }
+  u32 i = count_trailing_zeros (available);
+  u64 bit = 1ULL << i;
+  clib_atomic_fetch_and (&w->free_dials, ~bit);
+  xh_dial_t *d = &xh_dials[base + i];
+  d->endpoint = *ep;
+  d->cookie = cookie;
+  d->notify = notify;
+  clib_atomic_store_rel_n (&w->dial_state[i], XH_NEW);
+  clib_atomic_fetch_or (&w->pending_dials, bit);
+  xh_signal_manager ();
+  return 0;
 }
 
 static int
@@ -471,7 +468,8 @@ mihomo_xhttp_attach (void)
   vec_foreach (w, xh_workers)
     {
       u32 n_dials = w - xh_workers == transport_cl_thread () ? vec_len (xh_dials) : 0;
-      w->free_flows = ~0ULL;
+      w->free_flows = w->free_dials = ~0ULL;
+      w->next_timeout = CLIB_F64_MAX;
       w->last_command = -1;
       clib_interrupt_init (&w->commands, XH_DIAL_CMD + n_dials);
       w->padding_seed = random_default_seed () ^ (w - xh_workers);

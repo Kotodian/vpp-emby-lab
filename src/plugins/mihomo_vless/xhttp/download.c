@@ -95,7 +95,6 @@ mihomo_xhttp_read (u64 handle, u8 *dst, u32 size)
       f->get.remaining -= rv;
       f->get.eof = f->get.remaining == 0;
     }
-  xh_publish_activity (f);
   if (f->get.eof)
     xh_arm (f, 1);
   return rv;

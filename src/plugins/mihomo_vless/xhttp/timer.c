@@ -4,15 +4,14 @@
 
 static vlib_node_registration_t xh_timer_node;
 
-void
-xh_publish_activity (xh_flow_t *f)
+static_always_inline f64
+flow_timeout (const xh_flow_t *f)
 {
-  xh_worker_t *w = xh_worker ();
   f64 due = f->activity + XH_IDLE;
   f64 request = f->get.headers ? f->post_started : f->opened;
   if (request)
     due = clib_min (due, request + XH_TIMEOUT);
-  clib_atomic_store_rel_n (&w->deadline_ms[f - w->flows], (u64) (due * 1000) + 1);
+  return due;
 }
 
 void
@@ -21,7 +20,6 @@ xh_arm (xh_flow_t *f, u32 ms)
   xh_worker_t *w = xh_worker ();
   u64 bit = 1ULL << (f - w->flows);
   f64 due = xh_now () + ms * .001;
-  xh_publish_activity (f);
   if ((w->armed & bit) && f->due <= due)
     return;
   f->due = due;
@@ -96,7 +94,6 @@ tick (xh_flow_t *f)
 	  f->notify (f->cookie, f->handle, XHTTP_WRITABLE);
 	}
     }
-  xh_publish_activity (f);
   if (!f->post_started && vec_len (f->pending))
     xh_arm (f, 1 + (u32) (1000 * clib_max (0., f->next_post - now)));
   return;
@@ -114,26 +111,49 @@ VLIB_NODE_FN (xh_timer_node)
   /* VLIB schedules this node on the owner's timing wheel. Consume each
    * bit before calling the client so a reentrant arm survives this pass. */
   w->running = true;
-  u64 pending = w->armed;
+  if (vlib_node_is_scheduled (vm, node->node_index))
+    vlib_node_unschedule (vm, node->node_index);
+  /* Activity can extend a timeout. Keep a lower bound until it fires,
+     so ordinary IO only touches slots with pending work. */
+  bool expiring = w->next_timeout <= now;
+  u64 pending = expiring ? ~w->free_flows : w->armed;
+  if (expiring)
+    w->next_timeout = CLIB_F64_MAX;
   while (pending)
     {
       u64 rest = pending & (~0ULL << w->next_timer);
       slot = count_trailing_zeros (rest ? rest : pending);
       pending &= ~(1ULL << slot);
       xh_flow_t *f = &w->flows[slot];
-      if (f->due > now)
+      u64 bit = 1ULL << slot;
+      if (w->free_flows & bit)
 	continue;
-      w->armed &= ~(1ULL << slot);
+      if (expiring && flow_timeout (f) <= now)
+	xh_release (f, XHTTP_TIMEOUT);
+      else if ((w->armed & bit) && f->due <= now)
+	{
+	  w->armed &= ~bit;
+	  tick (f);
+	}
+      else
+	{
+	  if (expiring)
+	    w->next_timeout = clib_min (w->next_timeout, flow_timeout (f));
+	  continue;
+	}
+      if (!(w->free_flows & bit))
+	w->next_timeout = clib_min (w->next_timeout, flow_timeout (f));
       w->next_timer = (slot + 1) % XH_FLOWS;
-      tick (f);
       if (++processed == XH_BATCH)
 	break;
     }
   w->running = false;
 
-  if (w->armed)
+  if (~w->free_flows)
     {
-      f64 next = CLIB_F64_MAX;
+      if (expiring && pending)
+	w->next_timeout = now;
+      f64 next = w->next_timeout;
       foreach_set_bit_index (slot, w->armed)
 	next = clib_min (next, w->flows[slot].due);
       f64 delay = next - vlib_time_now (vm);

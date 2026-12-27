@@ -123,17 +123,18 @@ typedef struct
 
 typedef struct
 {
-  /* Main scans only these arrays. State publishes the corresponding
-   * cold dial by global index (owner * XH_FLOWS + slot). */
+  /* Only the owner allocates. A terminal callback can return credit
+   * from another worker. Main consumes only the published dial bits. */
   CLIB_CACHE_LINE_ALIGN_MARK (shared);
   u32 dial_state[XH_FLOWS];
-  CLIB_CACHE_LINE_ALIGN_MARK (deadlines);
-  u64 deadline_ms[XH_FLOWS];
+  CLIB_CACHE_LINE_ALIGN_MARK (credits);
+  u64 free_dials, pending_dials;
   xh_parent_t parents[XH_PARENTS];
 
   /* Only the owner runs the timer and touches flow state. */
   CLIB_CACHE_LINE_ALIGN_MARK (local);
   u64 armed, free_flows;
+  f64 next_timeout;
   int last_command;
   u32 next_timer, padding_seed;
   bool running;
@@ -154,11 +155,11 @@ typedef enum
   XH_CONNECTING,
 } xh_dial_state_t;
 
-#define XH_OPEN_CMD   XH_FLOWS
-#define XH_RETIRE_CMD (2 * XH_FLOWS)
+#define XH_RETIRE_CMD XH_FLOWS
 #define XH_DIAL_CMD   (XH_RETIRE_CMD + XH_PARENTS)
 
 STATIC_ASSERT (XH_FLOWS == STRUCT_BITS_OF (xh_worker_t, free_flows), "one free bit per flow");
+STATIC_ASSERT (XH_FLOWS == STRUCT_BITS_OF (xh_worker_t, free_dials), "one bit per dial");
 STATIC_ASSERT_SIZEOF (xh_parent_t, CLIB_CACHE_LINE_BYTES);
 STATIC_ASSERT_OFFSET_OF (xh_parent_t, state, 0);
 STATIC_ASSERT_SIZEOF (xh_stream_t, 24);
@@ -197,7 +198,7 @@ xh_parent_get (xh_worker_t *w, u32 parent_index)
   return parent_index < XH_PARENTS ? &w->parents[parent_index] : 0;
 }
 
-static inline f64
+static_always_inline f64
 xh_now (void)
 {
   return vlib_time_now (vlib_get_main ());
@@ -216,7 +217,7 @@ xh_lookup (u64 handle)
 }
 
 void xh_arm (xh_flow_t *f, u32 ms);
-void xh_publish_activity (xh_flow_t *f);
+
 void xh_parent_closed (xh_parent_t *p);
 
 void xh_release (xh_flow_t *f, mihomo_xhttp_event_t event);

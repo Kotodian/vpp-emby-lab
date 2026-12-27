@@ -102,25 +102,24 @@ plan_open (u32 id, bool retry, f64 now)
     }
 dispatch:
   clib_atomic_store_rel_n (xh_dial_state (id), XH_RESERVED);
-  xh_dispatch (owner, XH_OPEN_CMD + id % XH_FLOWS);
+  xh_dispatch (owner, id % XH_FLOWS);
 }
 
-static bool
+static f64
 manage (f64 now)
 {
   u64 ms = now * 1000;
-  bool active = false;
+  f64 next = 0;
   for (u32 owner = 0; owner < vec_len (xh_workers); owner++)
     {
       xh_worker_t *w = &xh_workers[owner];
-      for (u32 i = 0; i < XH_FLOWS; i++)
+      u64 pending = clib_atomic_swap_acq_n (&w->pending_dials, 0);
+      u32 slot;
+      foreach_set_bit_index (slot, pending)
 	{
-	  u32 state = clib_atomic_load_acq_n (&w->dial_state[i]);
-	  if (state == XH_NEW || state == XH_RETRY)
-	    plan_open (owner * XH_FLOWS + i, state == XH_RETRY, now);
-	  u64 deadline = clib_atomic_load_acq_n (&w->deadline_ms[i]);
-	  if (deadline && ms >= deadline)
-	    xh_dispatch (owner, i);
+	  u32 state = clib_atomic_load_acq_n (&w->dial_state[slot]);
+	  ASSERT (state == XH_NEW || state == XH_RETRY);
+	  plan_open (owner * XH_FLOWS + slot, state == XH_RETRY, now);
 	}
       for (u32 i = 0; i < XH_PARENTS; i++)
 	{
@@ -128,30 +127,34 @@ manage (f64 now)
 	  u32 state = clib_atomic_load_acq_n (&p->state);
 	  if (state == XH_FREE || state == XH_RETIRING)
 	    continue;
-	  active = true;
 	  if (clib_atomic_load_acq_n (&p->reservations) || clib_atomic_load_acq_n (&p->count))
 	    continue;
-	  if (state == XH_LIVE && ms < clib_atomic_load_acq_n (&p->idle_ms) + XH_TIMEOUT * 1000)
-	    continue;
+	  u64 expiry = clib_atomic_load_acq_n (&p->idle_ms) + XH_TIMEOUT * 1000;
+	  if (state == XH_LIVE && ms < expiry)
+	    {
+	      f64 delay = (expiry - ms) * .001;
+	      next = next ? clib_min (next, delay) : delay;
+	      continue;
+	    }
 	  clib_atomic_store_rel_n (&p->state, XH_RETIRING);
 	  xh_dispatch (owner, XH_RETIRE_CMD + i);
 	}
     }
-  return active;
+  return next;
 }
 
 static uword
 manager (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  bool active = false;
+  f64 delay = 0;
   while (1)
     {
-      if (active)
-	vlib_process_wait_for_event_or_clock (vm, .1);
+      if (delay)
+	vlib_process_wait_for_event_or_clock (vm, delay);
       else
 	vlib_process_wait_for_event (vm);
       vlib_process_get_events (vm, 0);
-      active = manage (vlib_time_now (vm));
+      delay = manage (vlib_time_now (vm));
     }
   return 0;
 }

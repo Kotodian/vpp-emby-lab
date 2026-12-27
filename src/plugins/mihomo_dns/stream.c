@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_dns/stream.h>
+#include <vppinfra/interrupt.h>
 
-/* One exchange per DNS owner. Only the owner touches its pending list and
+/* One exchange per DNS owner and upstream. Only the owner touches its pending list and
    cache. Session callbacks run on the connection's worker, which may differ
    from both the DNS owner and the Session connect thread. */
 typedef enum
@@ -19,54 +20,78 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u16 head, tail; /* Pool indices plus one, zero terminates the list. */
   u32 context, state, cancelled;
+  u16 owner;
+  u8 upstream;
+  transport_proto_t protocol;
   session_handle_t parent, child, half_open;
   f64 deadline, idle_until;
   u8 query[272];
   u32 size, expected, age;
-  bool streaming, timed_out;
+  bool streaming, timed_out, multiplexed;
   u8 *reply;
 } exchange_t;
 
+typedef struct
+{
+  void *pending;
+  int cursor;
+} stream_runtime_t;
+
+typedef struct
+{
+  uword *idle;
+} idle_runtime_t;
+
+STATIC_ASSERT (sizeof (stream_runtime_t) <= VLIB_NODE_RUNTIME_DATA_SIZE, "stream runtime");
+STATIC_ASSERT (sizeof (idle_runtime_t) <= VLIB_NODE_RUNTIME_DATA_SIZE, "idle runtime");
+
 static exchange_t *exchanges;
 static u32 app_index;
-static vlib_node_registration_t stream_node;
+static vlib_node_registration_t stream_node, idle_node;
 
 static void
-wake (u32 thread)
+wake (exchange_t *x, u32 thread)
 {
-  vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread), stream_node.index);
+  vlib_main_t *vm = vlib_get_main_by_index (thread);
+  stream_runtime_t *rt = vlib_node_get_runtime_data (vm, stream_node.index);
+  void *pending = rt->pending;
+  if (thread == vlib_get_thread_index ())
+    clib_interrupt_set (pending, x - exchanges);
+  else
+    {
+      clib_atomic_fence_rel ();
+      clib_interrupt_set_atomic (pending, x - exchanges);
+      clib_atomic_fence_rel ();
+    }
+  vlib_node_set_interrupt_pending (vm, stream_node.index);
 }
 
-static bool
-is_http (void)
+static u32
+transport_thread (session_handle_t parent)
 {
-  return bootstrap.endpoint.transport == BOOT_DOH || bootstrap.endpoint.transport == BOOT_DOH3;
+  return parent == SESSION_INVALID_HANDLE ? transport_cl_thread () :
+					    session_thread_from_handle (parent);
 }
 
 static transport_proto_t
-protocol (void)
+protocol (bootstrap_transport_t mode)
 {
-  switch (bootstrap.endpoint.transport)
-    {
-    case BOOT_DOT:
-      return TRANSPORT_PROTO_TLS;
-    case BOOT_DOQ:
-      return TRANSPORT_PROTO_QUIC;
-    case BOOT_DOH:
-    case BOOT_DOH3:
-      return TRANSPORT_PROTO_HTTP;
-    default:
-      return TRANSPORT_PROTO_TCP;
-    }
+  static const transport_proto_t protocols[] = {
+    [BOOT_UDP] = TRANSPORT_PROTO_TCP, /* Truncated response */
+    [BOOT_TCP] = TRANSPORT_PROTO_TCP,	[BOOT_DOT] = TRANSPORT_PROTO_TLS,
+    [BOOT_DOQ] = TRANSPORT_PROTO_QUIC,	[BOOT_DOH] = TRANSPORT_PROTO_HTTP,
+    [BOOT_DOH3] = TRANSPORT_PROTO_HTTP,
+  };
+  return protocols[mode];
 }
 
 static exchange_t *
 find_exchange (u32 context)
 {
-  u32 owner = context & 0xffff;
-  if (owner >= vec_len (exchanges) || exchanges[owner].context != context)
+  u32 index = context & 0xffff;
+  if (index >= vec_len (exchanges) || exchanges[index].context != context)
     return 0;
-  return &exchanges[owner];
+  return &exchanges[index];
 }
 
 static void
@@ -96,23 +121,9 @@ close_connection (exchange_t *x)
   clib_atomic_store_rel_n (&x->parent, SESSION_INVALID_HANDLE);
 }
 
-void
-dns_stream_init (u32 app)
+static void
+reset_exchange (exchange_t *x)
 {
-  app_index = app;
-  if (exchanges)
-    return;
-  vec_validate_aligned (exchanges, vlib_num_workers (), CLIB_CACHE_LINE_BYTES);
-  exchange_t *x;
-  vec_foreach (x, exchanges)
-    x->parent = x->child = SESSION_INVALID_HANDLE;
-}
-
-/* Under the configuration barrier. Invalidate in-flight dial callbacks. */
-void
-bootstrap_stream_reset (u32 thread)
-{
-  exchange_t *x = &exchanges[thread];
   /* Only inspect a pending dial under the worker barrier. A transport
      may already have migrated or scheduled its own cleanup. */
   if (x->state == CONNECTING && x->half_open != SESSION_INVALID_HANDLE)
@@ -124,17 +135,60 @@ bootstrap_stream_reset (u32 thread)
     }
   close_connection (x);
   vec_free (x->reply);
-  *x = (exchange_t){ .context = ((x->context + 65536) & 0xffff0000) | thread,
-		     .parent = SESSION_INVALID_HANDLE,
-		     .child = SESSION_INVALID_HANDLE,
-		     .half_open = SESSION_INVALID_HANDLE };
+}
+
+/* Called under the worker barrier. Generation tags reject late callbacks. */
+void
+dns_stream_configure (u32 app, u32 owners, bootstrap_endpoint_t *endpoints)
+{
+  static u16 generation;
+  exchange_t *x;
+  vec_foreach (x, exchanges)
+    reset_exchange (x);
+  vec_free (exchanges);
+  u32 count = vec_len (endpoints);
+  for (u32 i = 0; i < vlib_get_n_threads (); i++)
+    {
+      vlib_main_t *vm = vlib_get_main_by_index (i);
+      stream_runtime_t *rt = vlib_node_get_runtime_data (vm, stream_node.index);
+      idle_runtime_t *idle = vlib_node_get_runtime_data (vm, idle_node.index);
+      if (vlib_node_is_scheduled (vm, idle_node.index))
+	vlib_node_set_interrupt_pending (vm, idle_node.index);
+      clib_interrupt_free (&rt->pending);
+      clib_bitmap_free (idle->idle);
+      if (owners && (!vlib_num_workers () || i))
+	{
+	  clib_interrupt_init (&rt->pending, owners * count);
+	  rt->cursor = -1;
+	  clib_bitmap_alloc (idle->idle, owners * count);
+	}
+    }
+  if (!owners)
+    return;
+  app_index = app;
+  generation++;
+  vec_validate_aligned (exchanges, owners * count - 1, CLIB_CACHE_LINE_BYTES);
+  for (u32 i = 0; i < owners; i++)
+    {
+      u32 thread = bootstrap_owner_thread (i);
+      bootstrap.workers[thread].stream_base = i * count;
+      for (u32 j = 0; j < count; j++)
+	{
+	  u32 index = i * count + j;
+	  x = &exchanges[index];
+	  x->context = ((u32) generation << 16) | index;
+	  x->owner = thread;
+	  x->upstream = j;
+	  x->protocol = protocol (endpoints[j].transport);
+	  x->parent = x->child = x->half_open = SESSION_INVALID_HANDLE;
+	}
+    }
 }
 
 void
 bootstrap_stream_queue (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 {
-  u32 thread = worker - bootstrap.workers;
-  exchange_t *x = &exchanges[thread];
+  exchange_t *x = &exchanges[worker->stream_base + entry->upstream];
   u16 index = entry - worker->entries + 1;
   entry->stream = true;
   entry->prev = x->tail;
@@ -143,7 +197,7 @@ bootstrap_stream_queue (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
   else
     {
       x->head = index;
-      wake (thread);
+      wake (x, x->owner);
     }
   x->tail = index;
 }
@@ -151,7 +205,7 @@ bootstrap_stream_queue (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 void
 bootstrap_stream_remove (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 {
-  exchange_t *x = &exchanges[worker - bootstrap.workers];
+  exchange_t *x = &exchanges[worker->stream_base + entry->upstream];
   if (entry->prev)
     worker->entries[entry->prev - 1].next = entry->next;
   else
@@ -164,8 +218,7 @@ bootstrap_stream_remove (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 	  if (state != DONE)
 	    {
 	      session_handle_t parent = clib_atomic_load_acq_n (&x->parent);
-	      wake (parent == SESSION_INVALID_HANDLE ? transport_cl_thread () :
-						       session_thread_from_handle (parent));
+	      wake (x, transport_thread (parent));
 	    }
 	}
     }
@@ -188,11 +241,18 @@ finish (exchange_t *x, bool success)
     {
       drop (x->child, false);
       x->child = SESSION_INVALID_HANDLE;
-      x->idle_until = vlib_time_now (vlib_get_main ()) + 30;
-      wake (vlib_get_thread_index ());
+      if (x->parent != SESSION_INVALID_HANDLE)
+	{
+	  vlib_main_t *vm = vlib_get_main ();
+	  x->idle_until = vlib_time_now (vm) + 30;
+	  idle_runtime_t *rt = vlib_node_get_runtime_data (vm, idle_node.index);
+	  clib_bitmap_set_no_check (rt->idle, x - exchanges, 1);
+	  if (!vlib_node_is_scheduled (vm, idle_node.index))
+	    vlib_node_schedule (vm, idle_node.index, 30);
+	}
     }
   clib_atomic_store_rel_n (&x->state, DONE);
-  wake (x - exchanges);
+  wake (x, x->owner);
 }
 
 static void
@@ -201,19 +261,19 @@ start_request (exchange_t *x)
   if (clib_atomic_load_acq_n (&x->cancelled) || x->deadline <= vlib_time_now (vlib_get_main ()))
     goto fail;
   session_handle_t handle = x->parent;
-  if (is_http () || protocol () == TRANSPORT_PROTO_QUIC)
+  if (x->multiplexed)
     {
       vnet_connect_args_t a = { .app_index = app_index, .api_context = x->context };
       a.sep_ext.parent_handle = handle;
-      a.sep_ext.transport_proto = protocol ();
+      a.sep_ext.transport_proto = x->protocol;
       if (vnet_connect_stream (&a))
 	goto fail;
       handle = x->child = a.sh;
     }
   session_t *s = session_get_from_handle (handle);
-  if (is_http ())
+  if (x->protocol == TRANSPORT_PROTO_HTTP)
     {
-      if (dns_doh_send (s, x->query, x->size))
+      if (dns_doh_send (s, &bootstrap.endpoints[x->upstream], x->query, x->size))
 	goto fail;
     }
   else
@@ -228,7 +288,7 @@ start_request (exchange_t *x)
   clib_atomic_store_rel_n (&x->state, RECEIVING);
   if (svm_fifo_set_event (s->tx_fifo) && session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX))
     goto fail;
-  if (protocol () == TRANSPORT_PROTO_QUIC)
+  if (x->protocol == TRANSPORT_PROTO_QUIC)
     {
       vnet_shutdown_args_t args = { .app_index = app_index, .handle = handle };
       if (vnet_shutdown_session (&args))
@@ -253,7 +313,9 @@ dns_stream_connected (u32 app_worker, u32 context, session_t *s, session_error_t
     }
   s->opaque = context;
   clib_atomic_store_rel_n (&x->parent, session_handle (s));
-  if (is_http () && !dns_doh_version (s))
+  x->multiplexed = x->protocol == TRANSPORT_PROTO_QUIC;
+  if (x->protocol == TRANSPORT_PROTO_HTTP &&
+      !dns_doh_version (s, bootstrap.endpoints[x->upstream].transport, &x->multiplexed))
     finish (x, false);
   else
     start_request (x);
@@ -263,34 +325,36 @@ dns_stream_connected (u32 app_worker, u32 context, session_t *s, session_error_t
 static void
 dial (exchange_t *x)
 {
+  const bootstrap_endpoint_t *ep = &bootstrap.endpoints[x->upstream];
   vnet_connect_args_t a = { .app_index = app_index,
 			    .api_context = x->context,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
-  a.sep.ip.ip4 = bootstrap.server;
-  a.sep.port = clib_host_to_net_u16 (bootstrap.endpoint.port);
-  a.sep.transport_proto = protocol ();
+  a.sep.ip.ip4 = ep->server;
+  a.sep.port = clib_host_to_net_u16 (ep->port);
+  a.sep.transport_proto = x->protocol;
   transport_endpt_ext_cfg_t *ext;
-  if (protocol () != TRANSPORT_PROTO_TCP)
+  if (x->protocol != TRANSPORT_PROTO_TCP)
     {
       a.sep_ext.flags = SESSION_ENDPT_CFG_F_SECURE;
       ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
 					  sizeof (transport_endpt_crypto_cfg_t));
       transport_endpt_crypto_cfg_t *c = &ext->crypto;
-      c->crypto_engine =
-	bootstrap.endpoint.transport == BOOT_DOQ || bootstrap.endpoint.transport == BOOT_DOH3 ?
-	  CRYPTO_ENGINE_PICOTLS :
-	  CRYPTO_ENGINE_OPENSSL;
+      c->crypto_engine = ep->transport == BOOT_DOQ || ep->transport == BOOT_DOH3 ?
+			   CRYPTO_ENGINE_PICOTLS :
+			   CRYPTO_ENGINE_OPENSSL;
       c->tls_profile_index = ~0;
       c->verify_cfg = TLS_VERIFY_F_PEER | TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT;
-      clib_memcpy (c->hostname, bootstrap.endpoint.hostname, sizeof (bootstrap.endpoint.hostname));
+      clib_memcpy (c->hostname, ep->hostname, sizeof (ep->hostname));
       static const u8 alpn[] = {
 	[BOOT_DOT] = TLS_ALPN_PROTO_DNS_OVER_TLS,
 	[BOOT_DOH] = TLS_ALPN_PROTO_HTTP_2,
 	[BOOT_DOQ] = TLS_ALPN_PROTO_DOQ,
 	[BOOT_DOH3] = TLS_ALPN_PROTO_HTTP_3,
       };
-      c->alpn_protos[0] = alpn[bootstrap.endpoint.transport];
+      c->alpn_protos[0] = alpn[ep->transport];
+      if (ep->transport == BOOT_DOH)
+	c->alpn_protos[1] = TLS_ALPN_PROTO_HTTP_1_1;
     }
   ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE,
 				      sizeof (u32));
@@ -307,7 +371,7 @@ read_reply (exchange_t *x, svm_fifo_t *rx, bool eof)
 {
   if (!x->expected)
     {
-      if (is_http ())
+      if (x->protocol == TRANSPORT_PROTO_HTTP)
 	{
 	  if (dns_doh_headers (rx, &x->expected, &x->streaming, &x->age))
 	    return -1;
@@ -336,7 +400,7 @@ read_reply (exchange_t *x, svm_fifo_t *rx, bool eof)
     return eof ? (vec_len (x->reply) >= 12 ? 1 : -1) : 0;
   if (vec_len (x->reply) != x->expected)
     return eof ? -1 : 0;
-  return protocol () != TRANSPORT_PROTO_QUIC || eof;
+  return x->protocol != TRANSPORT_PROTO_QUIC || eof;
 }
 
 static void
@@ -361,7 +425,7 @@ wake_after_close (exchange_t *x)
 {
   CLIB_MEMORY_BARRIER ();
   if (clib_atomic_load_acq_n (&x->state) == REQUEST)
-    wake (transport_cl_thread ());
+    wake (x, transport_cl_thread ());
 }
 
 int
@@ -434,8 +498,7 @@ publish_request (exchange_t *x)
   clib_atomic_store_rel_n (&x->state, REQUEST);
   CLIB_MEMORY_BARRIER ();
   session_handle_t parent = clib_atomic_load_acq_n (&x->parent);
-  wake (parent == SESSION_INVALID_HANDLE ? transport_cl_thread () :
-					   session_thread_from_handle (parent));
+  wake (x, transport_thread (parent));
 }
 
 /* Complete on the cache owner and publish the next live query. */
@@ -452,22 +515,11 @@ run_owner (exchange_t *x, vlib_main_t *vm)
 	  bootstrap_entry_t *entry = pool_elt_at_index (w->entries, head - 1);
 	  if (x->timed_out || entry->deadline <= vlib_time_now (vm))
 	    bootstrap_expire_entry (w, entry);
-	  else if (vec_len (x->reply) >= 12)
-	    {
-	      u16 id;
-	      clib_memcpy (&id, x->reply, sizeof (id));
-	      u16 expected = is_http () || protocol () == TRANSPORT_PROTO_QUIC ? 0 : entry->id;
-	      if (id == expected)
-		{
-		  clib_memcpy (x->reply, &entry->id, sizeof (id));
-		  bootstrap_receive (vm, w, entry->source, x->reply, vec_len (x->reply), true,
-				     x->age);
-		}
-	      else
-		w->invalid++;
-	    }
+	  else if (vec_len (x->reply))
+	    bootstrap_receive (vm, w, entry->source, x->reply, vec_len (x->reply), entry,
+			       x->upstream, x->age);
 	  if (x->head == head)
-	    bootstrap_complete (vm, w, entry, (ip4_address_t){}, 0);
+	    bootstrap_complete (vm, w, entry, (ip4_address_t){}, 0, true);
 	}
       vec_free (x->reply);
       clib_atomic_store_rel_n (&x->state, IDLE);
@@ -480,70 +532,106 @@ run_owner (exchange_t *x, vlib_main_t *vm)
   x->timed_out = false;
   x->deadline = entry->deadline;
   x->size = bootstrap_query (entry, x->query);
-  if (is_http () || protocol () == TRANSPORT_PROTO_QUIC)
-    x->query[0] = x->query[1] = 0;
   clib_atomic_store_rel_n (&x->cancelled, 0);
   publish_request (x);
+}
+
+static void
+dispatch_exchange (vlib_main_t *vm, exchange_t *x)
+{
+  u32 state = clib_atomic_load_acq_n (&x->state);
+  if (state == IDLE || state == DONE)
+    {
+      if (x->owner == vm->thread_index)
+	run_owner (x, vm);
+      return;
+    }
+  session_handle_t parent = clib_atomic_load_acq_n (&x->parent);
+  if (transport_thread (parent) != vm->thread_index)
+    return;
+  if (state == RECEIVING && parent != SESSION_INVALID_HANDLE &&
+      clib_atomic_load_acq_n (&x->cancelled))
+    {
+      finish (x, false);
+      return;
+    }
+  if (state != REQUEST || !clib_atomic_bool_cmp_and_swap (&x->state, REQUEST, CONNECTING))
+    return;
+  /* A close can redirect an outstanding command to the CL thread. */
+  if (parent != clib_atomic_load_acq_n (&x->parent))
+    publish_request (x);
+  else if (clib_atomic_load_acq_n (&x->cancelled) || x->deadline <= vlib_time_now (vm))
+    finish (x, false);
+  else if (parent == SESSION_INVALID_HANDLE)
+    dial (x);
+  else
+    start_request (x);
 }
 
 VLIB_NODE_FN (stream_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  f64 now = vlib_time_now (vm), next = CLIB_F64_MAX;
-  u32 thread = vm->thread_index;
-  exchange_t *x;
-  vec_foreach (x, exchanges)
+  stream_runtime_t *w = (void *) node->runtime_data;
+  if (!w->pending)
+    return 0;
+  int start = w->cursor, index = start;
+  u32 processed = 0;
+  while (processed < VLIB_FRAME_SIZE &&
+	 (index = clib_interrupt_get_next_and_clear (w->pending, index)) != -1)
     {
-      if (x - exchanges == thread)
-	run_owner (x, vm);
-      u32 state = clib_atomic_load_acq_n (&x->state);
+      dispatch_exchange (vm, &exchanges[index]);
+      processed++;
+    }
+  w->cursor = index;
+  if (index >= 0 || start >= 0)
+    vlib_node_set_interrupt_pending (vm, node->node_index);
+  return processed;
+}
+
+/* Only the connection worker inspects idle sessions. Keep the old wakeup
+   when a successful exchange extends the idle deadline. */
+VLIB_NODE_FN (idle_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  idle_runtime_t *w = (void *) node->runtime_data;
+  f64 now = vlib_time_now (vm), next = CLIB_F64_MAX;
+  u32 i, processed = 0;
+  clib_bitmap_foreach (i, w->idle)
+    {
+      exchange_t *x = &exchanges[i];
       session_handle_t parent = clib_atomic_load_acq_n (&x->parent);
-      if (parent == SESSION_INVALID_HANDLE)
+      clib_bitmap_set_no_check (w->idle, i, 0);
+      if (parent == SESSION_INVALID_HANDLE ||
+	  session_thread_from_handle (parent) != vm->thread_index)
+	continue;
+      u32 state = clib_atomic_load_acq_n (&x->state);
+      if (state != IDLE && state != DONE)
+	continue;
+      if (x->idle_until > now)
 	{
-	  if (state == REQUEST && thread == transport_cl_thread () &&
-	      clib_atomic_bool_cmp_and_swap (&x->state, REQUEST, CONNECTING))
-	    {
-	      /* A previous connection may have completed while we were descheduled. */
-	      parent = clib_atomic_load_acq_n (&x->parent);
-	      if (parent != SESSION_INVALID_HANDLE)
-		{
-		  publish_request (x);
-		  continue;
-		}
-	      if (clib_atomic_load_acq_n (&x->cancelled) || now >= x->deadline)
-		finish (x, false);
-	      else
-		dial (x);
-	    }
+	  clib_bitmap_set_no_check (w->idle, i, 1);
+	  next = clib_min (next, x->idle_until);
 	  continue;
 	}
-      if (session_thread_from_handle (parent) != thread)
-	continue;
-      if (state == REQUEST)
-	{
-	  if (clib_atomic_bool_cmp_and_swap (&x->state, REQUEST, CONNECTING))
-	    start_request (x);
-	}
-      else if (state == RECEIVING && clib_atomic_load_acq_n (&x->cancelled))
-	finish (x, false);
-      else if (state == IDLE || state == DONE)
-	{
-	  if (x->idle_until <= now)
-	    {
-	      close_connection (x);
-	      wake_after_close (x);
-	    }
-	  else
-	    next = clib_min (next, x->idle_until);
-	}
+      close_connection (x);
+      wake_after_close (x);
+      processed++;
     }
   if (next != CLIB_F64_MAX)
     vlib_node_schedule (vm, node->node_index, next - now);
-  return 0;
+  return processed;
 }
+
+VLIB_REGISTER_NODE (idle_node, static) = {
+  .name = "mihomo-dns-idle",
+  .runtime_data_bytes = sizeof (idle_runtime_t),
+  .type = VLIB_NODE_TYPE_SCHED,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
 
 VLIB_REGISTER_NODE (stream_node, static) = {
   .name = "mihomo-dns-stream",
+  .runtime_data_bytes = sizeof (stream_runtime_t),
   .type = VLIB_NODE_TYPE_SCHED,
   .state = VLIB_NODE_STATE_INTERRUPT,
 };

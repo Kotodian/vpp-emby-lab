@@ -55,7 +55,9 @@ def check_dns(client, runtime, workers):
 
     def timer_calls():
         output = cli("show node mihomo-dns-sched verbose")
-        rows = re.findall(r"^\s*(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s*$", output, re.M)
+        rows = re.findall(
+            r"^\s*(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s*$", output, re.M
+        )
         assert len(rows) == workers + 1, output
         return sum(int(calls) for _, calls in rows)
 
@@ -76,8 +78,9 @@ def check_dns(client, runtime, workers):
 
     capture = runtime / "queries.pcap"
 
-    def query(number, label="Node"):
-        assert resolve(f"{label}.EXAMPLE.").state == 1
+    def query(number, label="Node", port=53, *, retry=False):
+        if not retry:
+            assert resolve(f"{label}.EXAMPLE.").state == 1
 
         def queries():
             data = capture.read_bytes() if capture.exists() else b""
@@ -97,7 +100,7 @@ def check_dns(client, runtime, workers):
         assert len(packets) == number, "unexpected extra DNS queries"
         packet = packets[-1]
         assert packet[26:34] == inet_aton("192.0.2.1") + inet_aton("192.0.2.53")
-        assert packet[36:38] == pack("!H", 53)
+        assert packet[36:38] == pack("!H", port)
         assert packet[44:54] == pack("!5H", 256, 1, 0, 0, 0)
         assert packet[54:59] == b"\x04" + label.lower().encode()
         assert packet[59:] == b"\x07example\0\0\1\0\1"
@@ -354,6 +357,51 @@ def check_dns(client, runtime, workers):
     assert stats().expired == 2 and stats().in_use == 0
     assert api.mihomo_dns_config(enable=False).retval == 0
     assert "mihomo-dns" not in cli("show app")
+    # Port is part of the peer identity, even with the same IPv4 address.
+    first = dict(server="192.0.2.53", transport=0)
+    second = dict(first, port=5353)
+
+    def replace(peers):
+        return api.mihomo_dns_upstreams(
+            count=len(peers), endpoints=peers, capacity=1, timeout_ms=800
+        )
+
+    assert replace([first, second]).retval == 0
+    for index, port in enumerate([53, 5353]):
+        cfg = api.mihomo_dns_upstream_get(index=index)
+        assert cfg.retval == 0 and cfg.count == 2 and cfg.endpoint.port == port, cfg
+    assert api.mihomo_dns_upstream_get(index=2).retval < 0
+    old = query(17)
+    assert resolve().state == 1
+    assert replace([first, dict(first, port=53)]).retval < 0
+    assert (
+        replace([first, dict(second, transport=2, hostname="test.example")]).retval < 0
+    )
+    assert replace([first, second]).retval == 0
+    assert stats().pending == 1
+    respond(old, flags=0x8182)
+    new = query(18, port=5353, retry=True)
+    assert new[42:44] != old[42:44]
+    respond(old)
+    respond(new[:36] + old[36:38] + new[38:])
+    time.sleep(0.05)
+    assert stats().pending == 1
+    respond(new, ttl=0)
+    wait_for(lambda: stats().pending == 0)
+    query(19, "Host", port=5353)
+    backup = query(20, "Host", retry=True)
+    respond(backup)
+    wait_for(lambda: stats().resolved == 8)
+    assert resolve("host.example", poll=True).state == 2
+    assert stats().queries == 18 and stats().timeouts == 4
+    assert replace([second, first]).retval == 0
+    respond(query(21, port=5353), flags=0x8183)
+    wait_for(lambda: stats().failed == 4)
+    assert stats().pending == 0
+    respond(query(22), ttl=10)
+    wait_for(lambda: stats().resolved == 9)
+    assert api.mihomo_dns_config(enable=False).retval == 0
+    assert api.mihomo_dns_upstream_get(index=0).count == 0
     print(f"long TTL and pending timeout: {wakes} scheduler calls in 850 ms")
     print(stats())
 
@@ -379,7 +427,9 @@ dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {tag} }}
 """
         if args.workers:
             main_cpu, first, second = sorted(os.sched_getaffinity(0))[:3]
-            config += f"cpu {{ main-core {main_cpu} corelist-workers {first},{second} }}"
+            config += (
+                f"cpu {{ main-core {main_cpu} corelist-workers {first},{second} }}"
+            )
         sock = Path(runtime) / "api.sock"
         with subprocess.Popen([build / "bin/vpp", *config.split()]) as process:
             try:

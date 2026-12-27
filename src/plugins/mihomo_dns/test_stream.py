@@ -5,6 +5,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import ssl
 from struct import pack, unpack_from
 import subprocess
@@ -14,7 +15,7 @@ import time
 from scapy.all import IP, TCP, UDP, Ether, wrpcap
 from vpp_papi import VPPApiClient
 
-MODES = ("fallback", "tcp", "dot", "doh", "doq", "doh3")
+MODES = ("fallback", "tcp", "dot", "doh", "doq", "doh3", "doh1")
 HOST = "test.example"
 SERVER = "192.0.2.2"
 CLIENT = "192.0.2.1"
@@ -36,17 +37,21 @@ class Peer:
         self.buf = b""
         self.queries = []
         self.malformed = False
+        self.silent = 0
+        self.fin = False
         self.requests = {}
         self.quic = None
-        self.port = (53, 53, 853, 443, 853, 443)[MODES.index(mode)]
+        self.port = (53, 53, 853, 443, 853, 443, 443)[MODES.index(mode)]
         self.rx, self.tx = ssl.MemoryBIO(), ssl.MemoryBIO()
-        if mode in ("dot", "doh"):
+        if mode in ("dot", "doh", "doh1"):
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(root / "cert.pem", root / "key.pem")
             ctx.set_servername_callback(
                 lambda obj, name, context: self.sni.append(name)
             )
-            ctx.set_alpn_protocols(["dot" if mode == "dot" else "h2"])
+            ctx.set_alpn_protocols(
+                [{"dot": "dot", "doh": "h2", "doh1": "http/1.1"}[mode]]
+            )
             self.tls = ctx.wrap_bio(self.rx, self.tx, server_side=True)
 
     def send(self, packets):
@@ -69,7 +74,7 @@ class Peer:
             == (b"\x04node" if not self.queries else b"\x04host")
             + b"\x07example\0\0\1\0\1"
         )
-        if self.mode in ("doh", "doh3", "doq"):
+        if self.mode in ("doh", "doh3", "doh1", "doq"):
             assert query[:2] == bytes(2)
         self.queries.append(query)
         if self.malformed and self.mode == "doq":
@@ -109,8 +114,33 @@ class Peer:
             self.conn.send_headers(event.stream_id, fields)
             self.conn.send_data(event.stream_id, body, end_stream=True)
 
+    def http1(self):
+        assert self.tls.selected_alpn_protocol() == "http/1.1"
+        raw, sep, body = self.buf.partition(b"\r\n\r\n")
+        if not sep:
+            return
+        line, *fields = raw.split(b"\r\n")
+        assert line == b"POST /dns-query HTTP/1.1", line
+        headers = {k.lower(): v.strip() for k, v in (f.split(b":", 1) for f in fields)}
+        assert headers[b"host"] == HOST.encode()
+        assert headers[b"content-type"] == headers[b"accept"] == MIME
+        if len(body) < int(headers[b"content-length"]):
+            return
+        assert len(body) == int(headers[b"content-length"])
+        reply = self.answer(body)
+        mime = b"text/plain" if self.malformed else MIME
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: " + mime + b"\r\nAge: 15\r\n"
+        if len(self.queries) == 1:
+            self.tls.write(head + b"Content-Length: %d\r\n\r\n" % len(reply) + reply)
+        else:
+            self.tls.write(head + b"Transfer-Encoding: chunked\r\n\r\n")
+            for part in (reply[:12], reply[12:]):
+                self.tls.write(b"%x\r\n" % len(part) + part + b"\r\n")
+            self.tls.write(b"0\r\n\r\n")
+        self.buf = b""
+
     def process(self, data):
-        if self.mode in ("dot", "doh"):
+        if self.mode in ("dot", "doh", "doh1"):
             self.rx.write(data)
             try:
                 if not self.ready:
@@ -137,6 +167,10 @@ class Peer:
             except ssl.SSLError as exc:
                 if "ALERT" not in str(exc):
                     raise
+            if self.mode == "doh1":
+                if self.ready:
+                    self.http1()
+                return
             if self.mode == "doh" and self.ready:
                 for event in self.conn.receive_data(self.buf):
                     self.http(event)
@@ -238,6 +272,9 @@ class Peer:
                 break
             packet = Ether(data[self.offset + 16 : end])
             self.offset = end
+            if IP in packet and packet[IP].dst == "192.0.2.3":
+                self.silent += 1
+                continue
             if UDP in packet:
                 self.datagram(packet)
                 continue
@@ -245,6 +282,8 @@ class Peer:
                 continue
             t = packet[TCP]
             assert t.dport == self.port
+            if t.flags.F:
+                self.fin = True
             if t.flags.S:
                 assert self.ack is None, "unexpected second TCP connection"
                 self.client_port = t.sport
@@ -280,12 +319,25 @@ def exercise(api, root, mode, worker, fault):
     peer = Peer(root, mode, cli, worker)
     cli(f"packet-generator capture pg0 pcap {peer.capture}")
     settings = dict(
-        server=SERVER, transport=MODES.index(mode), capacity=4, timeout_ms=4000
+        server=SERVER,
+        transport=MODES.index("doh" if mode == "doh1" else mode),
+        capacity=4,
+        timeout_ms=4000,
     )
     if mode not in ("tcp", "fallback"):
         assert api.mihomo_dns_upstream(**settings).retval < 0
         settings["hostname"] = "wrong.example" if fault == "hostname" else HOST
-    result = api.mihomo_dns_upstream(**settings)
+    if fault == "failover":
+        cli("set ip neighbor pg0 192.0.2.3 02:00:00:00:02:03 static")
+        primary = dict(server="192.0.2.3", transport=4, hostname=HOST)
+        backup = dict(server=SERVER, transport=3, hostname=HOST)
+        result = api.mihomo_dns_upstreams(
+            count=2, endpoints=[primary, backup], capacity=4, timeout_ms=2400
+        )
+        cfg = api.mihomo_dns_upstream_get(index=1)
+        assert cfg.endpoint.path == "/dns-query" and cfg.endpoint.hostname == HOST, cfg
+    else:
+        result = api.mihomo_dns_upstream(**settings)
     assert result.retval == 0, result
     peer.malformed = fault == "malformed"
     names = ["node.example"] if fault else ["node.example", "host.example"]
@@ -300,7 +352,11 @@ def exercise(api, root, mode, worker, fault):
             break
         time.sleep(0.005)
     print(mode, worker, fault, stats)
-    if fault:
+    if fault == "failover":
+        assert peer.silent and len(peer.queries) == stats.resolved == stats.queries == 1
+        assert stats.timeouts == stats.failed == stats.pending == 0
+        assert api.mihomo_dns_resolve(name=names[0], lookup_only=True).state == 2
+    elif fault:
         assert (
             stats.resolved == stats.in_use == stats.pending == 0 and stats.failed == 1
         )
@@ -313,8 +369,31 @@ def exercise(api, root, mode, worker, fault):
         for name in names:
             hit = api.mihomo_dns_resolve(name=name, lookup_only=True)
             assert hit.state == 2 and str(hit.address) == "203.0.113.7"
-            if mode in ("doh", "doh3"):
+            if mode in ("doh", "doh3", "doh1"):
                 assert 40000 < hit.remaining_ms <= 45000, hit
+        if mode == "tcp":
+
+            def calls(node):
+                output = cli(f"show node mihomo-dns-{node} verbose")
+                rows = re.findall(
+                    r"^\s*(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s*$", output, re.M
+                )
+                assert len(rows) == (3 if worker else 1), output
+                return sum(int(n) for _, n in rows)
+
+            before = calls("stream"), calls("idle")
+            for _ in range(20):
+                assert api.mihomo_dns_resolve(name=names[0]).state == 2
+            time.sleep(0.25)
+            assert before == (calls("stream"), calls("idle"))
+            peer.pump()
+            assert not peer.fin
+            time.sleep(30.5)
+            peer.pump()
+            after = calls("stream"), calls("idle")
+            print("idle runtime", before, after, "FIN", peer.fin)
+            assert peer.fin and before[0] == after[0] and 1 <= after[1] - before[1] <= 2
+            assert api.mihomo_dns_resolve(name=names[0], lookup_only=True).state == 2
         settings["timeout_ms"] = 100
         assert api.mihomo_dns_upstream(**settings).retval == 0
         assert api.mihomo_dns_resolve(name=names[0], lookup_only=True).state == 0
@@ -412,8 +491,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     for case in [args.case] if args.case else MODES:
         run(args.build.resolve(), case, int(args.workers > 0), None)
+        if case == "doh":
+            run(args.build.resolve(), case, int(args.workers > 0), "failover")
         if case not in ("tcp", "fallback"):
             for fault in ("hostname", "untrusted"):
                 run(args.build.resolve(), case, int(args.workers > 0), fault)
-        if case in ("doh", "doq", "doh3"):
+        if case in ("doh", "doq", "doh3", "doh1"):
             run(args.build.resolve(), case, int(args.workers > 0), "malformed")

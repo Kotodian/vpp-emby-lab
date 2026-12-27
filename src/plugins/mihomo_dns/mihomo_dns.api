@@ -97,7 +97,7 @@ enum mihomo_dns_transport : u8
 /** Enable Session first. Configure one IPv4 upstream in table 0. Use the original config API to
     disable. The IPv4 address selects the peer without recursive lookup.
     Port zero selects 53, 853 or 443. Encrypted transports require a
-    certificate hostname. DoH uses HTTP/2, DoH3 uses HTTP/3.
+    certificate hostname. DoH negotiates HTTP/2 or HTTP/1.1. DoH3 uses HTTP/3.
     Both require the http plugin and default to POST /dns-query.
     Load tlsopenssl for DoT and DoH, quic and quic_quicly for DoQ and DoH3.
     Configure trusted roots for the corresponding TLS engine. */
@@ -112,4 +112,44 @@ autoreply define mihomo_dns_upstream
   string path[256];
   u32 capacity;
   u32 timeout_ms;
+};
+
+typedef mihomo_dns_endpoint
+{
+  vl_api_mihomo_dns_transport_t transport;
+  vl_api_ip4_address_t server;
+  u16 port;
+  string hostname[254];
+  string path[256];
+};
+
+/** Atomically replace the upstream list with 1..8 distinct endpoints.
+    Use either encrypted or cleartext endpoints. Each owner rotates the
+    starting peer and shares the original timeout among remaining attempts.
+    Retry transport errors, elapsed attempts and transient DNS errors.
+    NXDOMAIN and empty answers end the lookup. Each owner opens at most
+    one connection per upstream on demand. Stats report the first server. */
+autoreply define mihomo_dns_upstreams
+{
+  u32 client_index;
+  u32 context;
+  u32 capacity;
+  u32 timeout_ms;
+  u8 count;
+  vl_api_mihomo_dns_endpoint_t endpoints[count];
+};
+
+define mihomo_dns_upstream_get
+{
+  u32 client_index;
+  u32 context;
+  u8 index;
+};
+
+define mihomo_dns_upstream_get_reply
+{
+  u32 context;
+  i32 retval;
+  u8 count;
+  vl_api_mihomo_dns_endpoint_t endpoint;
 };

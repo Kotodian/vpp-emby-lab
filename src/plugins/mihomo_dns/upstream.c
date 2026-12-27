@@ -134,7 +134,7 @@ answer (const u8 *msg, u32 size, u32 pos, u32 count, u8 *target, ip4_address_t *
 
 void
 bootstrap_receive (vlib_main_t *vm, bootstrap_worker_t *worker, ip4_address_t local, const u8 *msg,
-		   u32 size, bool stream, u32 age)
+		   u32 size, bootstrap_entry_t *stream, u8 upstream, u32 age)
 {
   const dns_header_t *dns = (const void *) msg;
   u8 name[255];
@@ -152,14 +152,20 @@ bootstrap_receive (vlib_main_t *vm, bootstrap_worker_t *worker, ip4_address_t lo
       q->class != clib_host_to_net_u16 (DNS_CLASS_IN))
     goto invalid;
 
-  bootstrap_entry_t *entry = bootstrap_pending (worker, dns->id, local, name, vlib_time_now (vm));
+  bootstrap_entry_t *entry = stream;
   if (!entry)
-    return;
-  if (entry->stream != stream)
     {
-      worker->late++;
-      return;
+      uword *index = hash_get (worker->by_id, dns->id);
+      if (!index)
+	goto late;
+      entry = pool_elt_at_index (worker->entries, *index);
+      if (entry->stream || entry->upstream != upstream || entry->source.as_u32 != local.as_u32)
+	goto late;
     }
+  else if (entry->id != dns->id)
+    goto invalid;
+  if (strcmp ((char *) name, (char *) entry->name) || entry->deadline <= vlib_time_now (vm))
+    goto late;
   if (!stream && (flags & DNS_TC) && !(flags & DNS_RCODE_MASK))
     {
       bootstrap_stream_queue (worker, entry);
@@ -176,7 +182,13 @@ bootstrap_receive (vlib_main_t *vm, bootstrap_worker_t *worker, ip4_address_t lo
       if (!result)
 	ttl = 0;
     }
-  bootstrap_complete (vm, worker, entry, address, ttl > age ? ttl - age : 0);
+  u16 rcode = flags & DNS_RCODE_MASK;
+  bootstrap_complete (vm, worker, entry, address, ttl > age ? ttl - age : 0,
+		      (flags & DNS_TC) || (rcode && rcode != DNS_RCODE_NAME_ERROR));
+  return;
+
+late:
+  worker->late++;
   return;
 
 invalid:

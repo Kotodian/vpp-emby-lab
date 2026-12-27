@@ -84,7 +84,6 @@ attach (void)
   if (rv)
     return rv;
   app_index = a.app_index;
-  dns_stream_init (app_index);
   vec_validate_aligned (channels, vlib_num_workers (), CLIB_CACHE_LINE_BYTES);
   return 0;
 }
@@ -134,12 +133,9 @@ unlisten_channel (u32 thread)
   channel->retry = false;
 }
 
-int
-bootstrap_channels_configure (u32 owners, bootstrap_transport_t transport)
+static int
+check_transport (bootstrap_transport_t transport)
 {
-  int rv = 0;
-  if (owners && !session_main_is_enabled ())
-    return VNET_API_ERROR_FEATURE_DISABLED;
   if ((transport == BOOT_DOH || transport == BOOT_DOH3) &&
       !vlib_get_plugin_symbol ("http_plugin.so", "vlib_plugin_registration"))
     return VNET_API_ERROR_UNSUPPORTED;
@@ -150,6 +146,19 @@ bootstrap_channels_configure (u32 owners, bootstrap_transport_t transport)
       (!vlib_get_plugin_symbol ("quic_plugin.so", "vlib_plugin_registration") ||
        !vlib_get_plugin_symbol ("quic_quicly_plugin.so", "vlib_plugin_registration")))
     return VNET_API_ERROR_UNSUPPORTED;
+  return 0;
+}
+
+int
+bootstrap_channels_configure (u32 owners, bootstrap_endpoint_t *endpoints, bool datagrams)
+{
+  int rv = 0;
+  if (owners && !session_main_is_enabled ())
+    return VNET_API_ERROR_FEATURE_DISABLED;
+  bootstrap_endpoint_t *ep;
+  vec_foreach (ep, endpoints)
+    if ((rv = check_transport (ep->transport)))
+      return rv;
   if (owners && app_index == APP_INVALID_INDEX)
     {
       rv = attach ();
@@ -158,8 +167,8 @@ bootstrap_channels_configure (u32 owners, bootstrap_transport_t transport)
     }
 
   /* Reserve new listeners before disposing of the live configuration. */
-  u32 old = bootstrap.endpoint.transport == BOOT_UDP ? bootstrap.owners : 0;
-  u32 target = transport == BOOT_UDP ? owners : 0;
+  u32 old = bootstrap.datagrams ? bootstrap.owners : 0;
+  u32 target = datagrams ? owners : 0;
   u32 active = old;
   while (active < target)
     {
@@ -175,8 +184,7 @@ bootstrap_channels_configure (u32 owners, bootstrap_transport_t transport)
   while (active > target)
     unlisten_channel (bootstrap_owner_thread (--active));
   if (!rv)
-    for (u32 i = 0; i < clib_max (bootstrap.owners, owners); i++)
-      bootstrap_stream_reset (bootstrap_owner_thread (i));
+    dns_stream_configure (app_index, owners, endpoints);
   if (!owners && app_index != APP_INVALID_INDEX)
     {
       vnet_app_detach_args_t detach = { .app_index = app_index, .api_client_index = ~0 };
@@ -206,14 +214,15 @@ int
 bootstrap_send (vlib_main_t *vm, bootstrap_entry_t *entry)
 {
   dns_channel_t *channel = &channels[vm->thread_index];
-  if (!ip4_sas (0, ~0, &bootstrap.server, &entry->source))
+  bootstrap_endpoint_t *ep = &bootstrap.endpoints[entry->upstream];
+  if (!ip4_sas (0, ~0, &ep->server, &entry->source))
     return VNET_API_ERROR_NO_MATCHING_INTERFACE;
   app_session_transport_t peer = {
     .is_ip4 = 1,
     .lcl_ip.ip4 = entry->source,
     .lcl_port = channel->port,
-    .rmt_ip.ip4 = bootstrap.server,
-    .rmt_port = clib_host_to_net_u16 (bootstrap.endpoint.port),
+    .rmt_ip.ip4 = ep->server,
+    .rmt_port = clib_host_to_net_u16 (ep->port),
   };
   u8 msg[512];
   u32 size = bootstrap_query (entry, msg);
@@ -246,14 +255,21 @@ VLIB_NODE_FN (dns_rx_node)
     {
       session_dgram_hdr_t hdr;
       svm_fifo_peek (rx, 0, sizeof (hdr), (u8 *) &hdr);
-      if (!hdr.is_ip4 || hdr.rmt_ip.ip4.as_u32 != bootstrap.server.as_u32 ||
-	  hdr.rmt_port != clib_host_to_net_u16 (bootstrap.endpoint.port) || hdr.data_length > 512)
+      u32 i;
+      vec_foreach_index (i, bootstrap.endpoints)
+	{
+	  const bootstrap_endpoint_t *ep = &bootstrap.endpoints[i];
+	  if (ep->transport == BOOT_UDP && ep->server.as_u32 == hdr.rmt_ip.ip4.as_u32 &&
+	      clib_host_to_net_u16 (ep->port) == hdr.rmt_port)
+	    break;
+	}
+      if (!hdr.is_ip4 || i == vec_len (bootstrap.endpoints) || hdr.data_length > 512)
 	worker->invalid++;
       else
 	{
 	  u8 msg[512];
 	  svm_fifo_peek (rx, sizeof (hdr), hdr.data_length, msg);
-	  bootstrap_receive (vm, worker, hdr.lcl_ip.ip4, msg, hdr.data_length, false, 0);
+	  bootstrap_receive (vm, worker, hdr.lcl_ip.ip4, msg, hdr.data_length, 0, i, 0);
 	}
       svm_fifo_dequeue_drop (rx, sizeof (hdr) + hdr.data_length);
       n++;

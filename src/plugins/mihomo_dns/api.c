@@ -109,11 +109,14 @@ static void
 vl_api_mihomo_dns_config_t_handler (vl_api_mihomo_dns_config_t *mp)
 {
   vl_api_mihomo_dns_config_reply_t *rmp;
-  ip4_address_t server = {};
+  bootstrap_endpoint_t *eps = 0;
   if (mp->enable)
-    ip4_address_decode (mp->server, &server);
-  int rv = bootstrap_configure (mp->enable, server, mp->capacity, mp->timeout_ms,
-				(bootstrap_endpoint_t){});
+    {
+      vec_validate (eps, 0);
+      ip4_address_decode (mp->server, &eps[0].server);
+    }
+  int rv = bootstrap_configure (eps, mp->capacity, mp->timeout_ms);
+  vec_free (eps);
   REPLY_MACRO_END (VL_API_MIHOMO_DNS_CONFIG_REPLY);
 }
 
@@ -129,23 +132,70 @@ valid_string (const u8 *s, u32 size)
   return true;
 }
 
+static int
+configure_upstreams (const vl_api_mihomo_dns_endpoint_t *list, u32 count, u32 capacity, u32 timeout)
+{
+  if (!count || count > BOOT_MAX_UPSTREAMS)
+    return VNET_API_ERROR_INVALID_VALUE;
+  bootstrap_endpoint_t *eps = 0;
+  vec_validate (eps, count - 1);
+  int rv = VNET_API_ERROR_INVALID_VALUE;
+  for (u32 i = 0; i < count; i++)
+    {
+      const vl_api_mihomo_dns_endpoint_t *src = &list[i];
+      if (!valid_string (src->hostname, sizeof (src->hostname)) ||
+	  !valid_string (src->path, sizeof (src->path)))
+	goto done;
+      ip4_address_decode (src->server, &eps[i].server);
+      eps[i].transport = (bootstrap_transport_t) src->transport;
+      eps[i].port = src->port;
+      clib_memcpy (eps[i].hostname, src->hostname, sizeof (eps[i].hostname));
+      clib_memcpy (eps[i].path, src->path, sizeof (eps[i].path));
+    }
+  rv = bootstrap_configure (eps, capacity, timeout);
+done:
+  vec_free (eps);
+  return rv;
+}
+
 static void
 vl_api_mihomo_dns_upstream_t_handler (vl_api_mihomo_dns_upstream_t *mp)
 {
   vl_api_mihomo_dns_upstream_reply_t *rmp;
-  int rv = VNET_API_ERROR_INVALID_VALUE;
-  if (valid_string (mp->hostname, sizeof (mp->hostname)) &&
-      valid_string (mp->path, sizeof (mp->path)))
-    {
-      ip4_address_t server;
-      ip4_address_decode (mp->server, &server);
-      bootstrap_endpoint_t ep = { .transport = (bootstrap_transport_t) mp->transport,
-				  .port = mp->port };
-      clib_memcpy (ep.hostname, mp->hostname, sizeof (ep.hostname));
-      clib_memcpy (ep.path, mp->path, sizeof (ep.path));
-      rv = bootstrap_configure (true, server, mp->capacity, mp->timeout_ms, ep);
-    }
+  vl_api_mihomo_dns_endpoint_t ep = { .transport = mp->transport, .port = mp->port };
+  clib_memcpy (ep.server, mp->server, sizeof (ep.server));
+  clib_memcpy (ep.hostname, mp->hostname, sizeof (ep.hostname));
+  clib_memcpy (ep.path, mp->path, sizeof (ep.path));
+  int rv = configure_upstreams (&ep, 1, mp->capacity, mp->timeout_ms);
   REPLY_MACRO_END (VL_API_MIHOMO_DNS_UPSTREAM_REPLY);
+}
+
+static void
+vl_api_mihomo_dns_upstreams_t_handler (vl_api_mihomo_dns_upstreams_t *mp)
+{
+  vl_api_mihomo_dns_upstreams_reply_t *rmp;
+  int rv = configure_upstreams (mp->endpoints, mp->count, mp->capacity, mp->timeout_ms);
+  REPLY_MACRO_END (VL_API_MIHOMO_DNS_UPSTREAMS_REPLY);
+}
+
+static void
+vl_api_mihomo_dns_upstream_get_t_handler (vl_api_mihomo_dns_upstream_get_t *mp)
+{
+  vl_api_mihomo_dns_upstream_get_reply_t *rmp;
+  int rv = mp->index < vec_len (bootstrap.endpoints) ? 0 : VNET_API_ERROR_NO_SUCH_ENTRY;
+  REPLY_MACRO2_ZERO_END (
+    VL_API_MIHOMO_DNS_UPSTREAM_GET_REPLY, ({
+      rmp->count = vec_len (bootstrap.endpoints);
+      if (!rv)
+	{
+	  bootstrap_endpoint_t *ep = &bootstrap.endpoints[mp->index];
+	  rmp->endpoint.transport = (vl_api_mihomo_dns_transport_t) ep->transport;
+	  rmp->endpoint.port = ep->port;
+	  ip4_address_encode (&ep->server, rmp->endpoint.server);
+	  clib_memcpy (rmp->endpoint.hostname, ep->hostname, sizeof (ep->hostname));
+	  clib_memcpy (rmp->endpoint.path, ep->path, sizeof (ep->path));
+	}
+    }));
 }
 
 static void
@@ -191,7 +241,8 @@ vl_api_mihomo_dns_stats_t_handler (vl_api_mihomo_dns_stats_t *mp)
   command_queue_t *queue;
   REPLY_MACRO2_ZERO_END (VL_API_MIHOMO_DNS_STATS_REPLY, ({
 			   rmp->enabled = bootstrap.capacity != 0;
-			   ip4_address_encode (&bootstrap.server, rmp->server);
+			   if (bootstrap.endpoints)
+			     ip4_address_encode (&bootstrap.endpoints[0].server, rmp->server);
 			   rmp->capacity = bootstrap.capacity;
 			   rmp->timeout_ms = bootstrap.timeout_ms;
 			   rmp->queue_drops = queue_drops;

@@ -11,7 +11,6 @@
    transfers ownership to the consumer until it publishes zero again. */
 typedef struct
 {
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u8 *data;
   u32 length;
   u32 capacity;
@@ -21,7 +20,7 @@ typedef struct
   bool fin;
 } pair_side_t;
 
-STATIC_ASSERT_SIZEOF (pair_side_t, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_SIZEOF (pair_side_t, 24);
 
 #define UP_IDLE	      SESSION_INVALID_HANDLE
 #define UP_REQUEST    (SESSION_INVALID_HANDLE - 1)
@@ -30,28 +29,43 @@ STATIC_ASSERT_SIZEOF (pair_side_t, CLIB_CACHE_LINE_BYTES);
 
 typedef struct
 {
-  /* A live handle routes work to its transport worker. Only the connect
-     thread processes requests and cancels half-opens. */
+  /* Connect thread and upstream endpoint. Pending interrupts can still
+     read the atomic routing fields while the owner resets the slot. */
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   session_handle_t upstream;
   session_handle_t half_open;
   bool cancelled;
+
+  /* The owner clears the non-atomic fields starting at udp. */
+  bool udp;
+  u16 dport;
+  ip4_address_t dst;
+  pair_side_t upstream_side;
+  u32 outbound_index;
+
+  /* Client endpoint and SFDP owner. */
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
   session_handle_t client;
   u32 flow_index;
-  u32 outbound_index;
-  bool udp;
+  ip4_address_t src;
+  u16 sport;
   bool accepted;
   bool connecting;
   bool cleanup_pending;
   bool used;
-  ip4_address_t src, dst;
-  u16 sport, dport;
-
-  /* Keep control state and the two independently published blocks on
-     separate cache lines, including across adjacent vector elements. */
-  pair_side_t sides[2];
+  pair_side_t client_side;
 } session_pair_t;
 
-STATIC_ASSERT_SIZEOF (session_pair_t, 3 * CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_SIZEOF (session_pair_t, 2 * CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_OFFSET_OF (session_pair_t, client, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_OFFSET_OF (session_pair_t, upstream_side.length, 32);
+STATIC_ASSERT_OFFSET_OF (session_pair_t, client_side.length, CLIB_CACHE_LINE_BYTES + 32);
+
+static inline pair_side_t *
+pair_side (session_pair_t *p, bool active)
+{
+  return active ? &p->upstream_side : &p->client_side;
+}
 
 static session_pair_t *pairs;
 static u32 *pair_by_flow;
@@ -185,7 +199,7 @@ pair_bind (u32 index, session_t *s)
      SYN or a half-close must not discard the binding before TCP finishes. */
   if (!p->udp && (!p->accepted || p->connecting))
     set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
-  else if (!p->udp && p->outbound_index && p->sides[0].fin)
+  else if (!p->udp && p->outbound_index && p->client_side.fin)
     set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
   p->client = s->handle;
   s->opaque = id;
@@ -377,7 +391,7 @@ disconnected (session_t *s)
     }
   if (s->listener_handle == listener && !p->connecting)
     set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
-  p->sides[s->listener_handle != listener].fin = true;
+  pair_side (p, s->listener_handle != listener)->fin = true;
   wake (s->thread_index, id);
 }
 
@@ -453,7 +467,7 @@ static void
 read_block (session_t *s, u32 id, bool active)
 {
   session_pair_t *p = &pairs[id];
-  pair_side_t *out = &p->sides[active];
+  pair_side_t *out = pair_side (p, active);
   if (clib_atomic_load_acq_n (&out->length) || out->eof)
     return;
 
@@ -514,8 +528,8 @@ static void
 write_block (session_t *s, u32 id, bool active)
 {
   session_pair_t *p = &pairs[id];
-  pair_side_t *in = &p->sides[!active];
-  pair_side_t *side = &p->sides[active];
+  pair_side_t *in = pair_side (p, !active);
+  pair_side_t *side = pair_side (p, active);
   ingress_worker_t *w = &workers[s->thread_index];
   svm_fifo_t *tx = s->tx_fifo;
   u32 length = clib_atomic_load_acq_n (&in->length);
@@ -613,13 +627,13 @@ service_owner (u32 id)
 	  p->connecting = false;
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
 	}
-      if (up == UP_DONE && !p->sides[0].shutdown)
+      if (up == UP_DONE && !p->client_side.shutdown)
 	clib_atomic_store_rel_n (&p->cancelled, true);
       service_side (id, p->client, false);
     }
   if (p->accepted && p->client == SESSION_INVALID_HANDLE && up != UP_IDLE && up != UP_DONE)
     {
-      if (!p->sides[0].shutdown)
+      if (!p->client_side.shutdown)
 	clib_atomic_store_rel_n (&p->cancelled, true);
       wake_upstream (id);
     }
@@ -630,12 +644,13 @@ service_owner (u32 id)
   if (p->flow_index != ~0 || p->cleanup_pending || (up != UP_IDLE && up != UP_DONE) ||
       clib_atomic_load_acq_n (&p->half_open) != SESSION_INVALID_HANDLE)
     return;
-  for (int i = 0; i < 2; i++)
-    if (p->sides[i].data)
-      clib_mem_free (p->sides[i].data);
+  if (p->client_side.data)
+    clib_mem_free (p->client_side.data);
+  if (p->upstream_side.data)
+    clib_mem_free (p->upstream_side.data);
   clib_atomic_store_rel_n (&p->upstream, UP_IDLE);
   clib_atomic_store_rel_n (&p->cancelled, false);
-  clib_memset (&p->client, 0, sizeof (*p) - STRUCT_OFFSET_OF (session_pair_t, client));
+  clib_memset (&p->udp, 0, sizeof (*p) - STRUCT_OFFSET_OF (session_pair_t, udp));
   vec_add1 (workers[owner (id)].free_slots, id);
 }
 

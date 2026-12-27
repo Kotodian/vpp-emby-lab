@@ -164,7 +164,12 @@ def lifecycle(api, workers, capacity, *, with_mock):
             wait_empty()
             check(api.mihomo_group_select(group="media", outbound="mock"))
 
-        def handshake(sport, *, switch_after_syn=False):
+        # The mock refuses a different destination before vnet_connect.
+        refused = IP(src=client.src, dst="198.51.100.3")
+        send([refused / UDP(sport=5098, dport=5353) / b"refused"], worker=1)
+        wait_empty()
+
+        def handshake(sport, *, switch_after_syn=False, early=b""):
             incoming = capture(1)
             send([client / TCP(sport=sport, dport=443, seq=100, flags="S")], worker=1)
             (synack,) = read(1, incoming)
@@ -173,7 +178,9 @@ def lifecycle(api, workers, capacity, *, with_mock):
             if switch_after_syn:
                 check(api.mihomo_group_select(group="media", outbound="mock"))
             outgoing = capture(2)
-            send([client / TCP(sport=sport, dport=443, seq=101, ack=ack, flags="A")])
+            flags = "PA" if early else "A"
+            tcp = TCP(sport=sport, dport=443, seq=101, ack=ack, flags=flags)
+            send([client / tcp / early])
             (syn,) = read(2, outgoing)
             assert syn[TCP].flags == "S"
             assert syn[IP].dst == backend.src
@@ -198,6 +205,26 @@ def lifecycle(api, workers, capacity, *, with_mock):
         # The connect callback must use the DPO pinned by the SYN.
         check(api.mihomo_group_select(group="media", outbound="alternate"))
         handshake(5101, switch_after_syn=True)
+        wait_empty()
+        # Data arrives with the client ACK, then FIN before the upstream
+        # answers. The connected callback must resume the client FIFO.
+        early = b"early data"
+        ack, port, start = handshake(5102, early=early)
+        fin = TCP(sport=5102, dport=443, seq=101 + len(early), ack=ack, flags="FA")
+        send([client / fin])
+        outgoing = capture(2)
+        synack = TCP(sport=9000, dport=port, seq=500, ack=start, flags="SA")
+        send([backend / synack], upstream=True)
+        packets = read(2, outgoing)
+        assert b"".join(bytes(p[TCP].payload) for p in packets) == early, diagnostics()
+        if not any(p[TCP].flags.F for p in packets):
+            outgoing = capture(2)
+            received = (start + len(early)) & 0xFFFFFFFF
+            tcp = TCP(sport=9000, dport=port, seq=501, ack=received, flags="A")
+            send([backend / tcp], upstream=True)
+            packets = read(2, outgoing)
+        assert any(p[TCP].flags.F for p in packets), diagnostics()
+        check(api.sfdp_kill_session(is_all=True))
         wait_empty()
         ack, port, start = handshake(5200)
 

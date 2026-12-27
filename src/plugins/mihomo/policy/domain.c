@@ -10,7 +10,6 @@
 domain_table_t *domain_tables;
 domain_policy_t *domain_policies;
 u32 *domain_by_fib;
-static uword *table_by_id;
 static u32 generation;
 
 static inline bool
@@ -90,7 +89,7 @@ static bool
 reuse_patterns (domain_table_t *t)
 {
   domain_table_t *other;
-  pool_foreach (other, domain_tables)
+  vec_foreach (other, domain_tables)
     {
       if (vec_len (other->pattern_ids) != vec_len (t->pattern_ids))
 	continue;
@@ -98,7 +97,8 @@ reuse_patterns (domain_table_t *t)
       for (u32 j = 0; j < vec_len (other->pattern_ids); j++)
 	{
 	  domain_key_t *key = &other->keys[other->pattern_ids[j]];
-	  u32 id = domain_find (t, key->kind, key->pattern, strlen ((char *) key->pattern));
+	  u32 id =
+	    domain_fib_find_key (t->index, key->kind, key->pattern, strlen ((char *) key->pattern));
 	  if (id == ~0)
 	    break;
 	  vec_add1 (ids, id);
@@ -192,42 +192,19 @@ on_match (unsigned id, unsigned long long from, unsigned long long to, unsigned 
   result->best = clib_min (result->best, result->rank[result->pattern_ids[id]]);
   return 0;
 }
-#endif
 
-u32
-domain_lookup (domain_policy_t *p, const char *name)
+static u32
+scan_patterns (u32 fi, const u8 *name, u32 len, const u32 *ranks, u32 best)
 {
-  domain_table_t *t = pool_elt_at_index (domain_tables, p->table_index);
-  u32 best = p->fallback;
-  if (!name || !*name)
-    return best;
-  u32 len = strnlen (name, 254);
-  if (len > 253)
-    return ~0;
-  u8 normalized[254];
-  for (u32 i = 0; i < len; i++)
-    normalized[i] = name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i];
-  if (t->exact)
-    {
-      u32 id = domain_find (t, DOMAIN_EXACT, normalized, len);
-      if (id != ~0)
-	best = clib_min (best, p->rank[id]);
-    }
-  if (best && !all_zero (t->suffix_lengths, sizeof (t->suffix_lengths)))
-    best = CLIB_MARCH_FN_SELECT (domain_suffix) (t, p->rank, normalized, len, best);
-#ifdef MIHOMO_HAVE_HS
+  domain_table_t *t = domain_tables + fi;
   domain_program_t *program = t->program;
-  if (best && program)
-    {
-      scan_result_t result = { p->rank, t->pattern_ids, best };
-      if (hs_scan (program->database, (char *) normalized, len, 0,
-		   program->scratch[vlib_get_thread_index ()], on_match, &result) != HS_SUCCESS)
-	return ~0;
-      best = result.best;
-    }
-#endif
-  return best;
+  scan_result_t result = { ranks, t->pattern_ids, best };
+  if (hs_scan (program->database, (const char *) name, len, 0,
+	       program->scratch[vlib_get_thread_index ()], on_match, &result) != HS_SUCCESS)
+    return ~0;
+  return result.best;
 }
+#endif
 
 static void
 free_table (domain_table_t *t)
@@ -245,21 +222,14 @@ free_table (domain_table_t *t)
     }
 #endif
   vec_free (t->pattern_ids);
-  clib_bihash_free_8_8 (t->names);
-  clib_mem_free (t->names);
   vec_free (t->keys);
-  vec_free (t->collision);
-  vec_free (t->canonical);
-  vec_free (t->paths);
 }
 
 static int
-prepare_table (domain_table_t *t, domain_key_t *keys, u32 count)
+prepare_table (domain_table_t *t, domain_key_t *keys, u32 count, index_t **groups)
 {
   CLIB_UNUSED (bool regex) = false;
-  t->names = clib_mem_alloc_aligned (sizeof (*t->names), CLIB_CACHE_LINE_BYTES);
-  clib_memset (t->names, 0, sizeof (*t->names));
-  clib_bihash_init_8_8 (t->names, "mihomo-domain", count, 0);
+  t->index = domain_fib_index_alloc (count);
   vec_add (t->keys, keys, count);
   for (u32 i = 0; i < count; i++)
     {
@@ -271,23 +241,11 @@ prepare_table (domain_table_t *t, domain_key_t *keys, u32 count)
       int rv = target_group (key->group, &group);
       if (rv)
 	return rv;
-      vec_add1 (t->paths, group);
-      u32 id = domain_find (t, key->kind, key->pattern, len);
-      vec_add1 (t->canonical, id == ~0 ? i : id);
-      vec_add1 (t->collision, ~0);
-      if (id != ~0)
-	continue;
-      clib_bihash_kv_8_8_t kv = { .key = domain_hash (key->kind, key->pattern, len) };
-      if (!clib_bihash_search_inline_8_8 (t->names, &kv))
-	t->collision[i] = kv.value;
-      kv.value = i;
-      if (clib_bihash_add_del_8_8 (t->names, &kv, 1))
-	return VNET_API_ERROR_NO_MEMORY;
-      if (key->kind == DOMAIN_EXACT)
-	t->exact = true;
-      else if (key->kind == DOMAIN_SUFFIX)
-	t->suffix_lengths[len >> 6] |= 1ULL << (len & 63);
-      else
+      vec_add1 (*groups, group);
+      rv = domain_fib_index_add (t->index, key->kind, key->pattern, len);
+      if (rv)
+	return rv;
+      if (key->kind >= DOMAIN_KEYWORD && t->index->keys[i].canonical == i)
 	{
 	  vec_add1 (t->pattern_ids, i);
 	  regex |= key->kind == DOMAIN_REGEX;
@@ -302,58 +260,98 @@ prepare_table (domain_table_t *t, domain_key_t *keys, u32 count)
 #endif
 }
 
+/* Keep only API and scanner state alongside the native FIB. Every
+   occurrence owns a FIB entry, including duplicates with different actions. */
+static void
+install_table (domain_table_t *t, index_t *groups)
+{
+  u32 fi = fib_table_find_or_create_and_lock (FIB_PROTOCOL_DOMAIN, t->id, mihomo_main.source);
+  vec_validate_aligned (domain_tables, fi, CLIB_CACHE_LINE_BYTES);
+  domain_tables[fi] = *t;
+  domain_fib_t *fib = domain_fib_get (fi);
+  fib->index = t->index;
+#ifdef MIHOMO_HAVE_HS
+  if (t->program)
+    fib->scan = scan_patterns;
+#endif
+  uword *seen = 0;
+  dpo_id_t *rules = 0;
+  for (u32 i = 0; i < vec_len (groups); i++)
+    {
+      uword *found = hash_get (seen, groups[i]);
+      if (!found)
+	{
+	  dpo_id_t rule = DPO_INVALID;
+	  mihomo_rule_key_t key = { .len = MIHOMO_DOMAIN_RULE };
+	  mihomo_rule_create (key, groups[i], &rule);
+	  hash_set (seen, groups[i], vec_len (rules));
+	  vec_add1 (rules, rule);
+	}
+      u32 target = found ? *found : vec_len (rules) - 1;
+      fib_prefix_t prefix = { .fp_proto = FIB_PROTOCOL_DOMAIN, .fp_domain = i };
+      fib_table_entry_special_dpo_update (fi, &prefix, mihomo_main.source, FIB_ENTRY_FLAG_EXCLUSIVE,
+					  rules + target);
+    }
+  dpo_id_t *rule;
+  vec_foreach (rule, rules)
+    dpo_reset (rule);
+  vec_free (rules);
+  hash_free (seen);
+}
+
 int
 domain_table_replace (u32 id, domain_key_t *keys, u32 count)
 {
   if (!id || count > DOMAIN_LIMIT)
     return VNET_API_ERROR_INVALID_VALUE;
-  uword *found = hash_get (table_by_id, id);
-  index_t old = found ? *found : INDEX_INVALID;
-  if (found)
+  u32 old = fib_table_find (FIB_PROTOCOL_DOMAIN, id);
+  if (old != INDEX_INVALID)
     {
-      domain_table_t *t = pool_elt_at_index (domain_tables, old);
+      if (old >= vec_len (domain_tables) || !domain_tables[old].keys)
+	return VNET_API_ERROR_RSRC_IN_USE;
+      domain_table_t *t = domain_tables + old;
       if (vec_len (t->keys) == count && !memcmp (keys, t->keys, count * sizeof (*keys)))
 	return 0;
-      if (t->users)
+      if (domain_fib_get (old)->table.ft_total_locks != 1)
 	return VNET_API_ERROR_RSRC_IN_USE;
     }
   else if (!count)
     return 0;
 
-  domain_table_t next = { .id = id }, retired;
+  domain_table_t next = { .id = id }, retired = { .id = 0 };
+  index_t *groups = 0;
   if (count)
     {
-      int rv = prepare_table (&next, keys, count);
+      int rv = prepare_table (&next, keys, count, &groups);
       if (rv)
 	{
+	  vec_free (groups);
+	  domain_fib_index_free (next.index);
 	  free_table (&next);
 	  return rv;
 	}
     }
   vlib_main_t *vm = vlib_get_main ();
   vlib_worker_thread_barrier_sync (vm);
+  if (old != INDEX_INVALID)
+    {
+      retired = domain_tables[old];
+      domain_tables[old] = (domain_table_t){ .id = 0 };
+      for (u32 i = 0; i < vec_len (retired.keys); i++)
+	{
+	  fib_prefix_t prefix = { .fp_proto = FIB_PROTOCOL_DOMAIN, .fp_domain = i };
+	  fib_table_entry_special_remove (old, &prefix, mihomo_main.source);
+	}
+      fib_table_unlock (old, FIB_PROTOCOL_DOMAIN, mihomo_main.source);
+    }
   if (count)
-    {
-      domain_table_t *t;
-      pool_get_aligned (domain_tables, t, CLIB_CACHE_LINE_BYTES);
-      *t = next;
-      domain_bind_paths (t);
-      hash_set (table_by_id, id, t - domain_tables);
-    }
-  else
-    hash_unset (table_by_id, id);
-  if (old != INDEX_INVALID)
-    {
-      domain_table_t *t = pool_elt_at_index (domain_tables, old);
-      domain_unbind_paths (t);
-      retired = *t;
-      pool_put (domain_tables, t);
-    }
+    install_table (&next, groups);
   vlib_worker_thread_barrier_release (vm);
-  if (old != INDEX_INVALID)
-    free_table (&retired);
+  vec_free (groups);
+  free_table (&retired);
   return 0;
 }
+
 static void
 free_policy (domain_policy_t *p)
 {
@@ -369,7 +367,7 @@ free_policy (domain_policy_t *p)
 static int
 prepare_policy (domain_policy_t *p, domain_entry_t *entries, u32 count)
 {
-  domain_table_t *t = pool_elt_at_index (domain_tables, p->table_index);
+  domain_table_t *t = domain_tables + p->table_index;
   vec_validate_init_empty (p->rank, vec_len (t->keys) - 1, ~0);
   vec_add (p->entries, entries, count);
   dpo_id_t invalid = DPO_INVALID;
@@ -390,7 +388,7 @@ prepare_policy (domain_policy_t *p, domain_entry_t *entries, u32 count)
 	  if (e->domain_index >= vec_len (t->keys) || t->keys[e->domain_index].kind != e->kind ||
 	      !all_zero (e->group, sizeof (e->group)))
 	    return VNET_API_ERROR_INVALID_VALUE;
-	  u32 id = t->canonical[e->domain_index];
+	  u32 id = t->index->keys[e->domain_index].canonical;
 	  p->rank[id] = clib_min (p->rank[id], i);
 	  p->first_domain = clib_min (p->first_domain, i);
 	  continue;
@@ -457,13 +455,13 @@ domain_policy_replace (u32 id, u32 table_id, domain_entry_t *entries, u32 count)
   index_t previous = old ? old - domain_policies : INDEX_INVALID;
   if (count)
     {
-      uword *index = hash_get (table_by_id, table_id);
-      if (!index)
+      u32 fi = fib_table_find (FIB_PROTOCOL_DOMAIN, table_id);
+      if (fi >= vec_len (domain_tables) || !domain_tables[fi].keys)
 	return VNET_API_ERROR_NO_SUCH_ENTRY;
-      if (old && old->table_index == *index && vec_len (old->entries) == count &&
+      if (old && old->table_index == fi && vec_len (old->entries) == count &&
 	  !memcmp (old->entries, entries, count * sizeof (*entries)))
 	return 0;
-      domain_policy_t next = { .id = id, .fib = fib, .table_index = *index };
+      domain_policy_t next = { .id = id, .fib = fib, .table_index = fi };
       int rv = prepare_policy (&next, entries, count);
       if (rv)
 	{
@@ -476,7 +474,7 @@ domain_policy_replace (u32 id, u32 table_id, domain_entry_t *entries, u32 count)
       if (!++generation)
 	++generation;
       p->generation = generation;
-      domain_tables[p->table_index].users++;
+      fib_table_lock (fi, FIB_PROTOCOL_DOMAIN, mihomo_main.source);
       fib_table_lock (fib, FIB_PROTOCOL_IP4, mihomo_main.source);
       vec_validate (domain_by_fib, fib);
       domain_by_fib[fib] = 1 + (p - domain_policies);
@@ -486,7 +484,7 @@ domain_policy_replace (u32 id, u32 table_id, domain_entry_t *entries, u32 count)
   if (previous != INDEX_INVALID)
     {
       old = pool_elt_at_index (domain_policies, previous);
-      domain_tables[old->table_index].users--;
+      fib_table_unlock (old->table_index, FIB_PROTOCOL_DOMAIN, mihomo_main.source);
       free_policy (old);
       pool_put (domain_policies, old);
       fib_table_unlock (fib, FIB_PROTOCOL_IP4, mihomo_main.source);

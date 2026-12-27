@@ -23,16 +23,11 @@ add_vpp_plugin(mihomo
   policy/outbound.c
   policy/fib.c
   policy/domain.c
-  policy/domain_path.c
-  policy/suffix.c
   dpo/group.c
   dpo/rule.c
   dpo/fakeip.c
   flow/binding.c
   flow/fakeip.c
-
-  MULTIARCH_SOURCES
-  policy/suffix.c
 
   LINK_LIBRARIES
   ${mihomo_libs}

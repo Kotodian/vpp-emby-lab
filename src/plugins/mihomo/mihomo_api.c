@@ -240,8 +240,10 @@ vl_api_mihomo_domain_table_dump_t_handler (vl_api_mihomo_domain_table_dump_t *mp
   u32 context = mp->context;
   if (!rp)
     return;
-  pool_foreach (item, domain_tables)
+  vec_foreach (item, domain_tables)
     {
+      if (!item->keys)
+	continue;
       u32 bytes = vec_bytes (item->keys);
       REPLY_MACRO_DETAILS5_END (VL_API_MIHOMO_DOMAIN_TABLE_DETAILS, bytes, rp, context, ({
 				  rmp->domain_table_id = item->id;

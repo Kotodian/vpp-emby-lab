@@ -4,6 +4,7 @@
 #include <vnet/sfdp/timer/timer.h>
 #include <mihomo_session/sniff/sniff.h>
 #include <vnet/tcp/tcp.h>
+#include <vnet/session/segment_manager.h>
 #include <vnet/udp/udp.h>
 #include <vppinfra/interrupt.h>
 #include <vppinfra/tw_timer_2t_2w_512sl.h>
@@ -12,7 +13,7 @@
    producer grows the allocation, while the published length is zero. */
 static u8 **payloads[2];
 
-#define PAIR_BLOCK_SIZE (16 << 10)
+static inline u8 *ensure_payload (u32 id, bool active, u32 n);
 
 enum
 {
@@ -21,6 +22,7 @@ enum
   PAIR_BLOCKED,
   PAIR_FORWARDED,
   PAIR_FULL,
+  PAIR_DGRAM_DROPS,
 };
 
 static vlib_simple_counter_main_t pair_counters[] = {
@@ -28,6 +30,7 @@ static vlib_simple_counter_main_t pair_counters[] = {
   [PAIR_RELEASES] = { .stat_segment_name = "/mihomo/session/released" },
   [PAIR_BLOCKED] = { .stat_segment_name = "/mihomo/session/blocked" },
   [PAIR_FORWARDED] = { .stat_segment_name = "/mihomo/session/forwarded-bytes" },
+  [PAIR_DGRAM_DROPS] = { .stat_segment_name = "/mihomo/session/udp-tx-drops" },
   [PAIR_FULL] = { .stat_segment_name = "/mihomo/session/full" },
 };
 
@@ -48,7 +51,6 @@ enum
   RX_OPEN,
   RX_FIN,
   RX_EOF,
-  RX_DATAGRAM, /* Authenticated upstream activity awaiting the SFDP owner. */
 };
 
 typedef struct
@@ -89,11 +91,7 @@ typedef struct
      the connect thread, which consumes it before publishing a new route. */
   union
   {
-    struct
-    {
-      ip4_address_t src, dst;
-      u16 sport, dport;
-    } pending;
+    mihomo_tuple_t pending;
     pair_progress_t progress[2];
   };
   u32 length[2];
@@ -108,6 +106,35 @@ STATIC_ASSERT_SIZEOF (pair_progress_t, 8);
 STATIC_ASSERT_OFFSET_OF (session_pair_t, progress, 32);
 STATIC_ASSERT_OFFSET_OF (session_pair_t, length, 48);
 STATIC_ASSERT_OFFSET_OF (session_pair_t, cancelled, 63);
+
+/* Each additional codec borrows a free slot from this pair's owner.
+   Only the root has a transport handle, callbacks or an SFDP association. */
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  u32 outbound[MIHOMO_DIALER_DEPTH];
+  u32 extra[MIHOMO_DIALER_DEPTH - 1];
+  u8 count;
+  bool packet;
+  bool activity; /* Authenticated datagram awaiting the SFDP owner, independent of FIN. */
+} dial_path_t;
+
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  u8 data[MIHOMO_PAIR_BLOCK_SIZE];
+} dial_scratch_t;
+
+STATIC_ASSERT_SIZEOF (dial_path_t, CLIB_CACHE_LINE_BYTES);
+static dial_path_t *paths;
+static mihomo_io_t *pipes;
+static dial_scratch_t *scratch;
+
+static_always_inline const session_outbound_t *
+hop (const dial_path_t *path, u32 i)
+{
+  return &mihomo_session_main.outbounds[path->outbound[i] - 1];
+}
 
 static session_pair_t *pairs;
 static u32 *pair_by_flow;
@@ -168,12 +195,20 @@ set_domain (u32 id, const char *name)
 }
 
 __clib_export const char *
-mihomo_session_target_domain (u32 id)
+mihomo_session_final_domain (u32 id)
 {
   if (!id || id > vec_len (targets))
     return 0;
   u32 slot = targets[id - 1].domain_plus_one;
   return slot ? target_workers[mihomo_pair_owner (id)].domains[slot - 1].name : 0;
+}
+
+/* A transport dialer always targets the next server's literal IPv4 address.
+   The innermost adapter alone receives the original DNS or sniffed name. */
+__clib_export const char *
+mihomo_session_target_domain (u32 id)
+{
+  return id < vec_len (paths) && paths[id].count ? 0 : mihomo_session_final_domain (id);
 }
 
 /* Control plane only, with workers stopped. Includes pending opens and
@@ -232,6 +267,9 @@ pair_init (void)
     vlib_validate_simple_counter (&pair_counters[i], 0);
   vec_validate_aligned (sm->workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (paths, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (pipes, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (scratch, n - 1, CLIB_CACHE_LINE_BYTES);
   for (u32 side = 0; side < 2; side++)
     vec_validate_aligned (payloads[side], n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (targets, n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
@@ -422,21 +460,103 @@ flows_deleted (const u32 *indices, u32 count)
 SFDP_REGISTER_DELETED_SESSIONS_CALLBACK (mihomo_pair) = { .fun = flows_deleted };
 
 static void
+release_path (u32 id)
+{
+  dial_path_t *path = &paths[id];
+  ingress_worker_t *w = &mihomo_session_main.workers[mihomo_pair_owner (id)];
+  for (u32 i = 1; i < path->count; i++)
+    {
+      u32 slot = path->extra[i - 1];
+      const mihomo_stream_vft_t *vft = hop (path, i)->stream;
+      if (path->packet)
+	{
+	  if (vft->datagram->release)
+	    vft->datagram->release (slot);
+	}
+      else
+	{
+	  if (vft->tcp)
+	    vft->tcp->release (slot);
+	  segment_manager_dealloc_fifos (pipes[slot].rx_fifo, pipes[slot].tx_fifo);
+	  pipes[slot] = (mihomo_io_t){};
+	}
+      w->outbound_refs[path->outbound[i] - 1]--;
+      vec_add1 (w->free_slots, slot);
+    }
+  path->count = 0;
+  path->packet = false;
+}
+
+static bool
+reserve_path (u32 id)
+{
+  session_pair_t *p = &pairs[id];
+  dial_path_t *path = &paths[id];
+  int count = mihomo_dialer_resolve (p->outbound_index, p->udp, path->outbound);
+  if (count <= 1)
+    return count == 1;
+  u32 owner = mihomo_pair_owner (id);
+  ingress_worker_t *w = &mihomo_session_main.workers[owner];
+  if (vec_len (w->free_slots) < count - 1)
+    {
+      pair_count (PAIR_FULL, 1);
+      return false;
+    }
+  path->packet = p->udp && hop (path, 0)->stream->datagram->native_udp;
+  session_t *client = session_get_from_handle_if_valid (p->client);
+  if (!client)
+    return false;
+  u32 sm_index = segment_manager_handle_sm_index (client->rx_fifo->segment_handle);
+  path->count = 1;
+  for (u32 i = 1; i < count; i++)
+    {
+      u32 slot = vec_pop (w->free_slots);
+      mihomo_io_t *io = &pipes[slot];
+      if (!path->packet)
+	{
+	  io->handle = SESSION_INVALID_HANDLE;
+	  if (segment_manager_alloc_session_fifos (segment_manager_get (sm_index), owner,
+						   &io->rx_fifo, &io->tx_fifo))
+	    {
+	      vec_add1 (w->free_slots, slot);
+	      release_path (id);
+	      return false;
+	    }
+	  io->rx_fifo->vpp_sh = io->tx_fifo->vpp_sh = SESSION_INVALID_HANDLE;
+	}
+      path->extra[i - 1] = slot;
+      w->outbound_refs[path->outbound[i] - 1]++;
+      path->count++;
+    }
+  return true;
+}
+
+static void
 request_upstream (u32 id)
 {
   session_pair_t *p = &pairs[id];
   if (p->outbound_index)
     {
-      const mihomo_stream_vft_t *stream =
-	mihomo_session_main.outbounds[p->outbound_index - 1].stream;
-      if (!p->udp || (stream && stream->datagram))
+      const session_outbound_t *ob = &mihomo_session_main.outbounds[p->outbound_index - 1];
+      const mihomo_stream_vft_t *stream = ob->stream;
+      if (ob->dialer || (stream && stream->require_dialer && stream->require_dialer (ob->config)))
+	{
+	  if (!reserve_path (id))
+	    {
+	      cancel_pair (id);
+	      return;
+	    }
+	  if (paths[id].count)
+	    stream = hop (&paths[id], paths[id].count - 1)->stream;
+	}
+      if (!p->udp || (stream && stream->datagram) || paths[id].count)
 	{
 	  p->connecting = true;
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
 	}
       /* XHTTP can reuse a parent on the calling worker. Only native
 	 transport connects need to be handed to the connect thread. */
-      if (!p->udp && stream && stream->open)
+      if (stream && stream->open)
 	{
 	  clib_atomic_store_rel_n (&p->upstream, UP_STREAM_REQUEST);
 	  wake (mihomo_pair_owner (id), id);
@@ -657,12 +777,11 @@ connect_upstream (u32 id)
   session_pair_t *p = &pairs[id];
   /* UP_REQUEST publishes the pinned DPO index. The owner cannot recycle
      this slot until the connect thread and both endpoints have finished. */
-  ip4_address_t src = p->pending.src;
-  u16 sport = p->pending.sport;
-  ip4_address_t dst = p->pending.dst;
-  u16 dport = p->pending.dport;
+  mihomo_tuple_t client = p->pending;
+  ip4_address_t dst = client.dst;
+  u16 dport = client.dport;
   clib_memset (p->progress, 0, sizeof (p->progress));
-  session_outbound_t *ob = &mihomo_session_main.outbounds[p->outbound_index - 1];
+  const session_outbound_t *ob = &mihomo_session_main.outbounds[p->outbound_index - 1];
   if (clib_atomic_load_acq_n (&p->cancelled))
     {
       upstream_done (id);
@@ -670,26 +789,52 @@ connect_upstream (u32 id)
     }
   const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
   const mihomo_tcp_vft_t *tcp = tcp_adapter (p);
-  if (!p->udp && ob->stream && ob->stream->open)
-    {
-      clib_atomic_store_rel_n (&p->upstream, UP_STREAM_OPENING);
-      if (ob->stream->open (ob->config, id, &dst, dport, stream_notify))
-	upstream_done (id);
-      return;
-    }
+  dial_path_t *path = &paths[id];
   vnet_connect_args_t a = { .app_index = mihomo_session_main.app_index,
 			    .api_context = id,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
   a.sep.transport_proto =
     p->udp && (!adapter || adapter->native_udp) ? TRANSPORT_PROTO_UDP : TRANSPORT_PROTO_TCP;
+  for (u32 i = 0;; i++)
+    {
+      u32 slot = i ? path->extra[i - 1] : id;
+      if (adapter && adapter->open)
+	{
+	  const mihomo_packet_codec_t *codec = i ? datagram_adapter (p)->codec : 0;
+	  u8 *block = ensure_payload (id, true, MIHOMO_PAIR_BLOCK_SIZE);
+	  clib_atomic_store_rel_n (&p->upstream, UP_STREAM_OPENING);
+	  if (adapter->open (ob->config, id, &client, &dst, dport, codec, block, stream_notify))
+	    upstream_done (id);
+	  return;
+	}
+      if (ob->stream && ob->stream->open && (!p->udp || i))
+	{
+	  clib_atomic_store_rel_n (&p->upstream, UP_STREAM_OPENING);
+	  if (ob->stream->open (ob->config, id, &dst, dport, stream_notify))
+	    upstream_done (id);
+	  return;
+	}
+      if (adapter)
+	{
+	  adapter->prepare (ob->config, slot, &a.sep_ext, &client.src, client.sport, &dst, dport);
+	  if (path->packet && i + 1 < path->count &&
+	      hop (path, i + 1)->stream->datagram->native_udp)
+	    adapter->link (slot, path->extra[i]);
+	}
+      else if (tcp)
+	tcp->prepare (ob->config, slot, &a.sep_ext, &dst, dport);
+      if (i + 1 >= path->count)
+	break;
+      dst = a.sep.ip.ip4;
+      dport = a.sep.port;
+      ob = hop (path, i + 1);
+      adapter = path->packet ? ob->stream->datagram : 0;
+      tcp = path->packet ? 0 : ob->stream->tcp;
+    }
   clib_atomic_store_rel_n (&p->upstream, UP_CONNECTING);
   if (a.sep.transport_proto == TRANSPORT_PROTO_TCP)
     clib_atomic_store_rel_n (&p->half_open, UP_CONNECTING);
-  if (adapter)
-    adapter->prepare (ob->config, id, &a.sep_ext, &src, sport, &dst, dport);
-  else if (tcp)
-    tcp->prepare (ob->config, id, &a.sep_ext, &dst, dport);
   if (adapter || tcp ? vnet_connect (&a) : ob->connect_fn (&a, &dst, dport))
     {
       clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
@@ -745,7 +890,7 @@ disconnected (session_t *s)
 {
   u32 id = s->opaque;
   session_pair_t *p = &pairs[id];
-  if (!id || !p->outbound_index || p->udp)
+  if (!id || !p->outbound_index || (p->udp && (!paths[id].count || paths[id].packet)))
     {
       session_close (s);
       return;
@@ -838,13 +983,13 @@ take_block (ingress_worker_t *w)
 {
   if (w->n_spare)
     return w->spare[--w->n_spare];
-  return clib_mem_alloc_aligned (PAIR_BLOCK_SIZE, CLIB_CACHE_LINE_BYTES);
+  return clib_mem_alloc_aligned (MIHOMO_PAIR_BLOCK_SIZE, CLIB_CACHE_LINE_BYTES);
 }
 
 static_always_inline void
 put_block (ingress_worker_t *w, u8 *data, u32 capacity)
 {
-  if (capacity == PAIR_BLOCK_SIZE && w->n_spare < ARRAY_LEN (w->spare))
+  if (capacity == MIHOMO_PAIR_BLOCK_SIZE && w->n_spare < ARRAY_LEN (w->spare))
     w->spare[w->n_spare++] = data;
   else
     clib_mem_free (data);
@@ -861,7 +1006,7 @@ ensure_payload (u32 id, bool active, u32 n)
       if (*data)
 	put_block (w, *data, progress->capacity);
       progress->capacity = max_pow2 (n);
-      *data = progress->capacity == PAIR_BLOCK_SIZE ?
+      *data = progress->capacity == MIHOMO_PAIR_BLOCK_SIZE ?
 		take_block (w) :
 		clib_mem_alloc_aligned (progress->capacity, CLIB_CACHE_LINE_BYTES);
     }
@@ -889,7 +1034,7 @@ read_block (session_t *s, u32 id, bool active)
       return;
     }
 
-  u32 n = clib_min (available, PAIR_BLOCK_SIZE);
+  u32 n = clib_min (available, MIHOMO_PAIR_BLOCK_SIZE);
   if (p->udp)
     {
       session_dgram_pre_hdr_t hdr;
@@ -989,6 +1134,121 @@ write_block (session_t *s, u32 id, bool active)
   finish_side (s, p, active);
 }
 
+static bool
+service_datagram (u32 id, session_t *s, mihomo_io_t *io, bool draining)
+{
+  session_pair_t *p = &pairs[id];
+  const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
+  if (paths[id].count && paths[id].packet)
+    adapter = hop (&paths[id], paths[id].count - 1)->stream->datagram;
+  u32 length = draining ? 0 : clib_atomic_load_acq_n (&p->length[0]);
+  u32 header = sizeof (session_dgram_hdr_t);
+  const u8 *data = length ? payloads[0][id - 1] + header : 0;
+  bool activity = false;
+  u32 size = length ? length - header : 0;
+  int rv;
+  if (adapter->pump)
+    rv = adapter->pump (id, payloads[1][id - 1], data, size, &activity);
+  else if (io)
+    rv = adapter->tunnel (id, io, data, size, &activity);
+  else
+    rv = adapter->service (id, s, data, size, &activity);
+  if (activity)
+    {
+      clib_atomic_store_rel_n (&paths[id].activity, true);
+      wake (mihomo_pair_owner (id), id);
+    }
+  if (rv < 0)
+    return false;
+  else if (length && rv)
+    {
+      if (rv == MIHOMO_DGRAM_DROPPED)
+	pair_count (PAIR_DGRAM_DROPS, 1);
+      else
+	pair_count (PAIR_FORWARDED, size);
+      clib_atomic_store_rel_n (&p->length[0], 0);
+      wake (mihomo_pair_owner (id), id);
+    }
+  else if (length)
+    pair_count (PAIR_BLOCKED, 1);
+
+  return true;
+}
+
+/* Each invocation moves at most one pair block per edge and direction.
+   Only progress schedules another pass. Full links wait for downstream IO. */
+static bool
+pull_path (u32 id, mihomo_io_t *terminal, bool *eof)
+{
+  dial_path_t *path = &paths[id];
+  u32 thread = vlib_get_thread_index ();
+  u8 *data = scratch[thread].data;
+  bool progress = false;
+  for (u32 i = path->count - 1; i; i--)
+    {
+      u32 slot = path->extra[i - 1];
+      const mihomo_stream_vft_t *vft = hop (path, i)->stream;
+      mihomo_io_t *io = i + 1 == path->count ? terminal : &pipes[path->extra[i]];
+      pipes[slot].thread_index = thread;
+      svm_fifo_t *rx = pipes[slot].rx_fifo;
+      u32 space = clib_min (MIHOMO_PAIR_BLOCK_SIZE, svm_fifo_max_enqueue_prod (rx));
+      if (!space)
+	{
+	  *eof = false;
+	  continue;
+	}
+      u32 head = io ? io->rx_fifo->shr->head : 0;
+      int n = io ? vft->tcp->read (slot, io, data, space, *eof) :
+		   (*eof ? 0 : vft->read (id, data, space));
+      if (n < 0)
+	return false;
+      if (n)
+	{
+	  if (svm_fifo_enqueue (rx, n, data) != n)
+	    return false;
+	  progress = true;
+	  *eof = false;
+	}
+      /* A partial record can free a full link without yielding plaintext. */
+      else if (io && io != terminal && io->rx_fifo->shr->head != head)
+	progress = true;
+    }
+  if (progress)
+    wake (thread, id);
+  return true;
+}
+
+static bool
+push_path (u32 id, mihomo_io_t *terminal, bool *pending)
+{
+  dial_path_t *path = &paths[id];
+  bool progress = false;
+  for (u32 i = 1; i < path->count; i++)
+    {
+      u32 slot = path->extra[i - 1];
+      const mihomo_stream_vft_t *vft = hop (path, i)->stream;
+      mihomo_io_t *io = i + 1 == path->count ? terminal : &pipes[path->extra[i]];
+      svm_fifo_t *tx = pipes[slot].tx_fifo;
+      u32 available = svm_fifo_max_dequeue_cons (tx);
+      if (!available)
+	continue;
+      svm_fifo_seg_t seg;
+      u32 segments = 1;
+      u32 size =
+	svm_fifo_segments (tx, 0, &seg, &segments, clib_min (available, MIHOMO_PAIR_BLOCK_SIZE));
+      if (!size)
+	return false;
+      int n = io ? vft->tcp->write (slot, io, seg.data, size) : vft->write (id, seg.data, size);
+      if (n < 0 || (n && svm_fifo_dequeue_drop (tx, n) != n))
+	return false;
+      progress |= n > 0;
+      *pending |= n < available;
+    }
+  if (progress)
+    wake (vlib_get_thread_index (), id);
+  return true;
+}
+
 /* As with a Session upstream, each direction has one outstanding block.
    A packet-up client FIN stops uploads. The download remains open for
    the response until the transport reports EOF or times out. */
@@ -997,28 +1257,68 @@ service_stream (u32 id, session_t *s)
 {
   session_pair_t *p = &pairs[id];
   const mihomo_stream_vft_t *vft = mihomo_session_main.outbounds[p->outbound_index - 1].stream;
-  bool cancelled = clib_atomic_load_acq_n (&p->cancelled);
+  dial_path_t *path = &paths[id];
+  mihomo_io_t native;
+  if (s)
+    native = (mihomo_io_t){ .rx_fifo = s->rx_fifo,
+			    .tx_fifo = s->tx_fifo,
+			    .handle = s->handle,
+			    .thread_index = s->thread_index };
+  mihomo_io_t *terminal = s ? &native : 0;
+  mihomo_io_t *io = path->count ? &pipes[path->extra[0]] : terminal;
   bool eof = p->sides[1].rx_state == RX_FIN;
-  if (!s && eof)
+  bool closed = !s && eof;
+  bool pending = false;
+  if (clib_atomic_load_acq_n (&p->cancelled))
+    goto close;
+  if (!s && p->udp && (!path->count || path->packet))
     {
-      if (!cancelled && clib_atomic_load_acq_n (&p->length[1]))
+      if (closed || !service_datagram (id, 0, 0, false))
+	goto close;
+      return;
+    }
+  if (closed && !path->count)
+    {
+      if (clib_atomic_load_acq_n (&p->length[1]))
 	return;
       clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_EOF);
       upstream_done (id);
       return;
     }
-  if (cancelled)
+  if (path->count && !pull_path (id, terminal, &eof))
     goto close;
-
+  if (p->udp)
+    {
+      /* A final stream read may have filled one or more tunnel batches.
+	 Drain them before closing, without writing to a finished transport. */
+      u32 head = io->rx_fifo->shr->head;
+      bool draining = p->sides[1].rx_state == RX_FIN;
+      if (!service_datagram (id, s, io, draining))
+	goto close;
+      bool consumed = io->rx_fifo->shr->head != head;
+      if (consumed)
+	wake (vlib_get_thread_index (), id);
+      if (draining)
+	{
+	  if (eof && !consumed)
+	    goto close;
+	  return;
+	}
+      if (!push_path (id, terminal, &pending))
+	goto close;
+      return;
+    }
   u32 length = clib_atomic_load_acq_n (&p->length[0]);
-  if (s && !length && !p->sides[1].shutdown && vft->tcp->write (id, s, 0, 0) < 0)
+  if (io && !closed && !length && !p->sides[1].shutdown && vft->tcp->write (id, io, 0, 0) < 0)
     goto close;
   if (length)
     {
       pair_progress_t *progress = &p->progress[0];
       const u8 *src = payloads[0][id - 1] + progress->offset;
       u32 remaining = length - progress->offset;
-      int n = s ? vft->tcp->write (id, s, src, remaining) : vft->write (id, src, remaining);
+      if (closed)
+	goto close;
+      int n = io ? vft->tcp->write (id, io, src, remaining) : vft->write (id, src, remaining);
       if (n < 0)
 	goto close;
       progress->offset += n;
@@ -1034,9 +1334,10 @@ service_stream (u32 id, session_t *s)
     }
   if (p->sides[1].rx_state != RX_EOF && !clib_atomic_load_acq_n (&p->length[1]))
     {
-      u8 *data = ensure_payload (id, true, PAIR_BLOCK_SIZE);
-      int n = s ? vft->tcp->read (id, s, data, PAIR_BLOCK_SIZE, eof) :
-		  vft->read (id, data, PAIR_BLOCK_SIZE);
+      u8 *data = ensure_payload (id, true, MIHOMO_PAIR_BLOCK_SIZE);
+      u32 head = io ? io->rx_fifo->shr->head : 0;
+      int n = io ? vft->tcp->read (id, io, data, MIHOMO_PAIR_BLOCK_SIZE, eof) :
+		   vft->read (id, data, MIHOMO_PAIR_BLOCK_SIZE);
       if (n <= 0)
 	{
 	  ingress_worker_t *w = &mihomo_session_main.workers[vlib_get_thread_index ()];
@@ -1051,13 +1352,23 @@ service_stream (u32 id, session_t *s)
 	  clib_atomic_store_rel_n (&p->length[1], n);
 	  wake (mihomo_pair_owner (id), id);
 	}
-      else if (s && eof)
+      else if (!eof && path->count && io->rx_fifo->shr->head != head)
+	wake (vlib_get_thread_index (), id);
+      else if (eof)
 	{
 	  clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_EOF);
 	  wake_peer (id, true);
 	}
     }
-  if (s)
+  if (closed)
+    {
+      if (p->sides[1].rx_state == RX_EOF)
+	upstream_done (id);
+      return;
+    }
+  if (path->count && !push_path (id, terminal, &pending))
+    goto close;
+  if (s && !pending)
     finish_side (s, p, true);
   return;
 close:
@@ -1066,7 +1377,12 @@ close:
       cancel_pair (id);
       return;
     }
-  vft->close (id);
+  if (!closed)
+    {
+      if (path->count)
+	vft = hop (path, path->count - 1)->stream;
+      vft->close (id);
+    }
   clib_atomic_store_rel_n (&p->cancelled, true);
   upstream_done (id);
 }
@@ -1111,31 +1427,13 @@ service_side (u32 id, session_handle_t sh, bool active)
       cancel_pair (id);
       return;
     }
-  if (adapter)
+  if (adapter && (!paths[id].count || paths[id].packet))
     {
-      u32 length = clib_atomic_load_acq_n (&p->length[0]);
-      u32 header = sizeof (session_dgram_hdr_t);
-      const u8 *data = length ? payloads[0][id - 1] + header : 0;
-      bool activity = false;
-      int rv = adapter->service (id, s, data, length ? length - header : 0, &activity);
-      if (activity)
-	{
-	  clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_DATAGRAM);
-	  wake (mihomo_pair_owner (id), id);
-	}
-      if (rv < 0)
+      if (!service_datagram (id, s, 0, false))
 	cancel_pair (id);
-      else if (length && rv)
-	{
-	  pair_count (PAIR_FORWARDED, length - header);
-	  clib_atomic_store_rel_n (&p->length[0], 0);
-	  wake (mihomo_pair_owner (id), id);
-	}
-      else if (length)
-	pair_count (PAIR_BLOCKED, 1);
       return;
     }
-  if (active && tcp_adapter (p))
+  if (active && (tcp_adapter (p) || paths[id].count))
     {
       service_stream (id, s);
       return;
@@ -1153,9 +1451,8 @@ service_owner (u32 id)
   session_handle_t up = clib_atomic_load_acq_n (&p->upstream);
   if (p->state == PAIR_ACCEPTED)
     {
-      if (p->udp && clib_atomic_load_acq_n (&p->sides[1].rx_state) == RX_DATAGRAM)
+      if (p->udp && clib_atomic_swap_acq_n (&paths[id].activity, false))
 	{
-	  clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_OPEN);
 	  p->connecting = false;
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (ESTABLISHED));
 	}
@@ -1207,10 +1504,12 @@ service_owner (u32 id)
     return;
   /* UP_IDLE never left the tuple phase. UP_DONE has no remaining consumer. */
   const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
-  if (up == UP_DONE && adapter && !adapter->release (id))
+  if (up == UP_DONE && adapter && adapter->release && !adapter->release (id))
     return;
   if (up == UP_DONE && tcp_adapter (p))
     tcp_adapter (p)->release (id);
+  if (paths[id].count)
+    release_path (id);
   if (up == UP_DONE)
     for (int i = 0; i < 2; i++)
       if (payloads[i][id - 1])
@@ -1228,6 +1527,7 @@ service_owner (u32 id)
 			target->domain_plus_one - 1);
       *target = (pair_target_t){ 0 };
     }
+  paths[id].activity = false;
   clib_atomic_store_rel_n (&p->upstream, UP_IDLE);
   clib_atomic_store_rel_n (&p->cancelled, false);
   release_outbound (id);

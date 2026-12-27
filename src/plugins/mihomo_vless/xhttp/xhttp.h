@@ -51,6 +51,7 @@ __clib_export int mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cook
 				     mihomo_xhttp_notify_t notify);
 __clib_export int mihomo_xhttp_read (u64 handle, u8 *dst, u32 size);
 __clib_export int mihomo_xhttp_write (u64 handle, const u8 *src, u32 size);
+int xh_write_packet (u64 handle, const u8 *header, u32 hlen, const u8 *data, u32 size);
 __clib_export void mihomo_xhttp_close (u64 handle);
 
 int xh_probe_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify,

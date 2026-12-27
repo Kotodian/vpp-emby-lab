@@ -85,3 +85,23 @@ mihomo_xhttp_write (u64 handle, const u8 *src, u32 size)
     }
   return n;
 }
+
+/* Reserve both spans together. A blocked datagram never leaves a partial
+   header or ciphertext behind in the next POST. */
+int
+xh_write_packet (u64 handle, const u8 *header, u32 hlen, const u8 *data, u32 size)
+{
+  xh_flow_t *f = xh_lookup (handle);
+  if (!f || !f->ready || f->failed || f->get.eof || hlen + size > XH_POST)
+    return -1;
+  if (XH_POST - vec_len (f->pending) < hlen + size)
+    {
+      f->writable = true;
+      xh_count (&xh_counters.blocked);
+      return 0;
+    }
+  if (mihomo_xhttp_write (handle, header, hlen) != hlen)
+    return -1;
+  vec_add (f->pending, data, size);
+  return 1;
+}

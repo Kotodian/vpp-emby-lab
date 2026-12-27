@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_vless/vless.h>
+#include <mihomo_vless/xudp.h>
 #include <stdio.h>
 
 #define CHECK(expr)                                                                                \
@@ -38,6 +38,64 @@ mihomo_xhttp_read (u64 handle, u8 *dst, u32 size)
   clib_memcpy_fast (dst, wire + offset, n);
   offset += n;
   return n;
+}
+
+int
+xh_write_packet (u64 handle, const u8 *header, u32 hlen, const u8 *data, u32 size)
+{
+  if (limit < hlen + size)
+    return 0;
+  memcpy (wire + available, header, hlen);
+  memcpy (wire + available + hlen, data, size);
+  available += hlen + size;
+  return 1;
+}
+
+static int
+test_xudp (void)
+{
+  vless_flow_t flow = { .handle = 0 };
+  u8 storage[MIHOMO_PAIR_BLOCK_SIZE] __clib_aligned (CLIB_CACHE_LINE_BYTES)
+  = { 0 };
+  xudp_flow_t *x = (xudp_flow_t *) storage;
+  const ip4_address_t target = { .as_u8 = { 198, 51, 100, 42 } };
+  u8 uuid[16] = { 0 };
+  vless_init_request (&flow, uuid, &target, clib_host_to_net_u16 (9000), 0);
+  flow.request.command = VLESS_CMD_MUX;
+  flow.request_size = STRUCT_OFFSET_OF (vless_ip4_request_t, dst_port);
+  available = offset = 0;
+  limit = 64;
+  CHECK (vless_write_request (&flow, 0) == 1 && available == 19 && wire[18] == 3);
+  u8 data[] = { 1, 2, 3 };
+  limit = 18;
+  CHECK (!xudp_write (&flow, x, data, 3) && !x->sent && available == 19);
+  limit = 19;
+  CHECK (xudp_write (&flow, x, data, 3) && wire[23] == XUDP_NEW);
+  available = 2;
+  wire[0] = wire[1] = 0;
+  CHECK (xudp_write (&flow, x, data, 3) && wire[6] == XUDP_KEEP);
+  u8 *payload;
+  for (available = 0; available < 21; available++)
+    CHECK (!xudp_read (&flow, x, &payload));
+  CHECK (xudp_read (&flow, x, &payload) == 3 && !memcmp (payload, data, 3));
+  offset = 2;
+  wire[11] ^= 1; /* Wrong source port on the return path. */
+  CHECK (xudp_read (&flow, x, &payload) < 0);
+  x->received = 0;
+  /* Keepalive followed by a compact reply without an address. */
+  const u8 frames[] = { 0, 4, 0, 0, 4, 0, 0, 4, 0, 0, 2, 1, 0, 1, 42 };
+  memcpy (wire, frames, sizeof (frames));
+  offset = 0;
+  available = sizeof (frames);
+  CHECK (xudp_read (&flow, x, &payload) == 1 && !payload);
+  CHECK (xudp_read (&flow, x, &payload) == 1 && payload && payload[0] == 42);
+  offset = 6;
+  wire[12] = 0xff;
+  CHECK (xudp_read (&flow, x, &payload) < 0);
+  x->received = offset = 0;
+  wire[1] = 3;
+  CHECK (xudp_read (&flow, x, &payload) < 0);
+  return 0;
 }
 
 int
@@ -115,5 +173,5 @@ main (void)
   CHECK (vless_read_payload (&flow, dst, sizeof (dst)) < 0);
   limit = -1;
   CHECK (vless_read_payload (&flow, dst, sizeof (dst)) < 0);
-  return 0;
+  return test_xudp ();
 }

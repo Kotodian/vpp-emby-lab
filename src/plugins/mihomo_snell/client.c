@@ -25,18 +25,30 @@ snell_main_t snell_main = {
 };
 
 static void
+endpoint (u32 config, ip4_address_t *ip, u16 *port)
+{
+  const snell_config_t *cfg = pool_elt_at_index (snell_main.configs, config);
+  *ip = cfg->server;
+  *port = cfg->port;
+}
+
+static bool
+require_dialer (u32 config)
+{
+  return pool_elt_at_index (snell_main.configs, config)->require_dialer;
+}
+
+static void
 prepare (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src, u16 sport,
 	 const ip4_address_t *dst, u16 dport)
 {
-  snell_config_t *cfg = pool_elt_at_index (snell_main.configs, config);
   snell_flow_t *f = &snell_main.flows[id];
   f->config_index = config;
   f->client = *src;
   f->target = *dst;
   f->sport = sport;
   f->dport = dport;
-  ep->ip.ip4 = cfg->server;
-  ep->port = cfg->port;
+  endpoint (config, &ep->ip.ip4, &ep->port);
   snell_count (SNELL_OPENED);
 }
 
@@ -59,12 +71,25 @@ release (u32 id)
   return true;
 }
 
+static int
+service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
+{
+  mihomo_io_t io = { .rx_fifo = s->rx_fifo,
+		     .tx_fifo = s->tx_fifo,
+		     .handle = s->handle,
+		     .thread_index = s->thread_index };
+  return snell_tunnel (id, &io, payload, size, activity);
+}
+
 static const mihomo_dgram_vft_t datagram = {
   .prepare = prepare,
-  .service = snell_service,
+  .service = service,
+  .tunnel = snell_tunnel,
   .release = release,
 };
-static const mihomo_stream_vft_t vft = { .datagram = &datagram };
+static const mihomo_stream_vft_t vft = { .datagram = &datagram,
+					 .endpoint = endpoint,
+					 .require_dialer = require_dialer };
 
 static int
 initialize (void)
@@ -134,8 +159,8 @@ configure (snell_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4
   clib_memcpy_fast (next->psk, psk, next->psk_len);
   clib_memcpy_fast (next->userkey, userkey, next->userkey_len);
   bool equal = old && old->server.as_u32 == next->server.as_u32 && old->port == next->port &&
-	       old->mode == next->mode && old->psk_len == next->psk_len &&
-	       old->userkey_len == next->userkey_len &&
+	       old->require_dialer == next->require_dialer && old->mode == next->mode &&
+	       old->psk_len == next->psk_len && old->userkey_len == next->userkey_len &&
 	       !memcmp (old->psk, next->psk, next->psk_len) &&
 	       !memcmp (old->userkey, next->userkey, next->userkey_len);
   if (matches)
@@ -164,7 +189,7 @@ static void
 vl_api_mihomo_snell_add_del_t_handler (vl_api_mihomo_snell_add_del_t *mp)
 {
   vl_api_mihomo_snell_add_del_reply_t *rmp;
-  snell_config_t next = {};
+  snell_config_t next = { .require_dialer = mp->require_dialer };
   int rv = configure (&next, mp->is_add, 0, mp->name, mp->server, mp->port, mp->mode, mp->psk_len,
 		      mp->psk, mp->userkey_len, mp->userkey);
   explicit_bzero (&next, sizeof (next));
@@ -177,7 +202,7 @@ static void
 vl_api_mihomo_snell_matches_t_handler (vl_api_mihomo_snell_matches_t *mp)
 {
   vl_api_mihomo_snell_matches_reply_t *rmp;
-  snell_config_t next = {};
+  snell_config_t next = { .require_dialer = mp->require_dialer };
   bool matches = false;
   int rv = configure (&next, true, &matches, mp->name, mp->server, mp->port, mp->mode, mp->psk_len,
 		      mp->psk, mp->userkey_len, mp->userkey);
@@ -203,6 +228,7 @@ vl_api_mihomo_snell_dump_t_handler (vl_api_mihomo_snell_dump_t *mp)
 				  ip4_address_encode (&cfg->server, rmp->server);
 				  rmp->port = clib_net_to_host_u16 (cfg->port);
 				  rmp->mode = cfg->mode;
+				  rmp->require_dialer = cfg->require_dialer;
 				}));
     }
 }

@@ -21,14 +21,14 @@ RULE = dict(table_id=101, group="media", prefix="198.51.100.0/24")
 
 
 @contextmanager
-def server(binary, cipher, keys):
+def server(binary, cipher, keys, *forward):
     width = 16 if cipher == 1 else 32
     password = ":".join(
         base64.b64encode(keys[i : i + width]).decode()
         for i in range(0, len(keys), width)
     )
     with subprocess.Popen(
-        [binary.resolve(), CIPHERS[cipher]],
+        [binary.resolve(), CIPHERS[cipher], *forward],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real Xray inbound and a loopback-only TCP target for the PG test."""
+"""Real Xray inbound and a loopback-only TCP or UDP target for the PG test."""
 
 import json
 import os
@@ -14,7 +14,7 @@ USER = UUID("12345678-1234-4234-8234-123456789abc")
 TARGET = "198.51.100.42"
 
 
-def config(root, port, target_port):
+def config(root, port, target_port, network="tcp"):
     return {
         "log": {"loglevel": "info"},
         "policy": {"levels": {"0": {"uplinkOnly": 1}}},
@@ -70,7 +70,7 @@ def config(root, port, target_port):
                 {
                     "ip": [TARGET + "/32"],
                     "port": str(target_port),
-                    "network": "tcp",
+                    "network": network,
                     "outboundTag": "echo",
                 }
             ]
@@ -79,7 +79,7 @@ def config(root, port, target_port):
 
 
 @contextmanager
-def endpoint(root, binary, trace):
+def endpoint(root, binary, trace, target_port=None, *, udp=False):
     subprocess.run(
         [
             "openssl",
@@ -104,10 +104,18 @@ def endpoint(root, binary, trace):
         check=True,
     )
     raw = root / "xray.log"
-    with socket.create_server(("127.0.0.1", 0)) as echo, raw.open("w") as log:
+    if udp:
+        echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        echo.bind(("127.0.0.1", 0))
+        echo.setblocking(False)
+    else:
+        echo = socket.create_server(("127.0.0.1", 0))
+    with echo, raw.open("w") as log:
         with socket.create_server(("127.0.0.1", 0)) as reservation:
             port = reservation.getsockname()[1]
-        settings = config(root, port, echo.getsockname()[1])
+        settings = config(
+            root, port, target_port or echo.getsockname()[1], "udp" if udp else "tcp"
+        )
         (root / "server.json").write_text(json.dumps(settings))
         with subprocess.Popen(
             [binary, "run", "-c", "server.json"],

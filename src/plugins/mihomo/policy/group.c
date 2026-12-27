@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo/mihomo.h>
+#include <mihomo/dpo/forward.h>
 #include <vppinfra/xxhash.h>
 #include <vppinfra/crc32.h>
 
@@ -216,6 +216,50 @@ named_group (const u8 *s)
   uword *match = hash_get_mem (mihomo_main.group_by_name, key);
   vec_free (key);
   return match ? *match : INDEX_INVALID;
+}
+
+/* A dialer binding pins the group, not its current selection. The Session
+   owner resolves the leaf once per connection and holds the outbound. */
+__clib_export int
+mihomo_dialer_group_lock (const char *name, u32 *index)
+{
+  index_t id = named_group ((const u8 *) name);
+  if (id == INDEX_INVALID)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  mihomo_group_t *g = mihomo_group_get (id);
+  if (g->selected == INDEX_INVALID)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  g->locks++;
+  *index = id;
+  return 0;
+}
+
+__clib_export const u8 *
+mihomo_dialer_group_name (u32 index)
+{
+  return mihomo_group_get (index)->name;
+}
+
+__clib_export void
+mihomo_dialer_group_unlock (u32 index)
+{
+  mihomo_group_t *g = mihomo_group_get (index);
+  ASSERT (g->locks);
+  g->locks--;
+}
+
+__clib_export int
+mihomo_dialer_group_pick (u32 index, ip4_address_t dst)
+{
+  index_t leaf = mihomo_group_pick (index, dst, true, false);
+  if (leaf == INDEX_INVALID)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  const mihomo_outbound_t *ob = mihomo_outbound_get (leaf);
+  if (ob->action == MIHOMO_ACTION_DIRECT)
+    return 0;
+  if (ob->action != MIHOMO_ACTION_SESSION || !ob->dpo.dpoi_index)
+    return VNET_API_ERROR_UNSUPPORTED;
+  return ob->dpo.dpoi_index;
 }
 
 int

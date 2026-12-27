@@ -17,6 +17,7 @@ dont_trace autoreply define mihomo_vless_add_del
   string hostname[256];
   string path[1024];
   u8 uuid[16];
+  bool xudp;
 };
 
 define mihomo_vless_dump
@@ -34,4 +35,5 @@ dont_trace define mihomo_vless_details
   string hostname[256];
   string path[1024];
   u8 uuid[16];
+  bool xudp;
 };

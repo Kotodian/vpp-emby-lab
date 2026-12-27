@@ -13,6 +13,7 @@ typedef struct
   ip4_address_t server;
   u16 port;
   u8 mode, psk_len, userkey_len;
+  bool require_dialer;
   u8 name[128], psk[255], userkey[255];
 } snell_config_t;
 
@@ -95,4 +96,4 @@ snell_count (u32 index)
 void snell_kdf_init (void);
 int snell_derive_key (u32 pair_index);
 bool snell_cancel (u32 pair_index);
-int snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity);
+int snell_tunnel (u32 id, mihomo_io_t *s, const u8 *payload, u32 size, bool *activity);

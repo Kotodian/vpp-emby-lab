@@ -68,9 +68,11 @@ def encode(case):
 
 
 @contextmanager
-def instance(build, root, workers):
+def instance(build, root, workers, dialer=False):
     plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_snell_plugin.so")).parent
     names = "acl sfdp_services mihomo mihomo_session mihomo_snell"
+    if dialer:
+        names += " mihomo_ss"
     enabled = " ".join(
         f"plugin {name}_plugin.so {{ enable }}" for name in names.split()
     )
@@ -137,7 +139,8 @@ def credentials(api, case, active):
         return api.mihomo_snell_add_del(
             is_add=True,
             name="local",
-            server=SERVER,
+            server=case.get("Server", SERVER),
+            require_dialer="Server" in case,
             port=443,
             mode=MODES.index(case["Mode"]),
             psk=psk,
@@ -183,10 +186,11 @@ def policy(api, cli, case):
     (node,) = api.mihomo_snell_dump()
     assert (node.name, str(node.server), node.port, node.mode) == (
         "local",
-        SERVER,
+        case.get("Server", SERVER),
         443,
         mode,
     )
+    assert node.require_dialer == ("Server" in case)
     assert not hasattr(node, "psk") and not hasattr(node, "userkey")
     member = dict(group="media", outbound="local")
     rule = dict(table_id=101, group="media", prefix="198.51.100.0/24")
@@ -383,7 +387,17 @@ def exercise(api, bridge, case, check_threads):
     segment = VPPStats(socketname=str(bridge.root / "stats.sock"))
     try:
         blocked = sum(row[0] for row in segment["/mihomo/snell/blocked"])
+        if "Server" in case:
+            blocked += sum(row[0] for row in segment["/mihomo/ss/tcp/blocked"])
         assert reject or blocked > 0, blocked
+        # The injected 16375-byte datagram exceeds the Snell request limit.
+        drops = sum(row[0] for row in segment["/mihomo/session/udp-tx-drops"])
+        forwarded = sum(row[0] for row in segment["/mihomo/session/forwarded-bytes"])
+        if not reject:
+            assert drops == 1, drops
+            assert forwarded == sum(
+                len(packet["Request"]) for packet in case["Packets"]
+            ), forwarded
         for name, count in (
             ("opened", 1),
             ("ready", int(not reject)),

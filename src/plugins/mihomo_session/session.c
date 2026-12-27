@@ -113,7 +113,7 @@ mihomo_session_set_stream (const char *name, const mihomo_stream_vft_t *vft, u32
   session_outbound_t *ob = lookup_outbound (name, vft != 0);
   if (!ob)
     return 0;
-  if (ob->connect_fn || (ob->locks && (!vft || !ob->stream)) ||
+  if ((!vft && ob->dialer) || ob->connect_fn || (ob->locks && (!vft || !ob->stream)) ||
       (ob->stream && (ob->config != config || (vft && vft != ob->stream))) ||
       pair_uses_outbound (ob - mihomo_session_main.outbounds + 1))
     return VNET_API_ERROR_RSRC_IN_USE;

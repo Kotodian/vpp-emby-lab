@@ -67,7 +67,7 @@ class Bridge:
             self.send(packets)
 
 
-def exchange(api, bridge, proc, cfg, corrupt):
+def exchange(api, bridge, proc, cfg, corrupt, depth=1, on_ready=None):
     first, target = FIRST, TARGET
     if cfg["cipher"] == 2 and cfg["key_count"] == 1:
         target = "media.example"
@@ -99,6 +99,8 @@ def exchange(api, bridge, proc, cfg, corrupt):
         client.until(lambda: len(client.data) >= len(first))
         assert api.mihomo_ss_add_del(is_add=True, **dict(cfg, port=444)).retval < 0
         check(api.mihomo_ss_add_del(is_add=True, **cfg))
+        if on_ready:
+            on_ready()
         # Hold upstream ACKs until the 64 KiB TX FIFO blocks, then resume.
         client.send("PA", BODY[:48000])
         client.send("PA", BODY[48000:80000])
@@ -126,10 +128,14 @@ def exchange(api, bridge, proc, cfg, corrupt):
         def total(name):
             return sum(row[0] for row in stats[f"/mihomo/ss/tcp/{name}"])
 
-        assert total("opened") == total("closed") == 1
+        assert total("opened") == total("closed") == depth
         assert total("errors") == int(corrupt)
-        assert total("rx-bytes") == len(client.data)
-        assert total("tx-bytes") == (len(first) if corrupt else len(client.data))
+        if depth == 1:
+            assert total("rx-bytes") == len(client.data)
+            assert total("tx-bytes") == (len(first) if corrupt else len(client.data))
+        else:
+            assert total("rx-bytes") > depth * len(client.data)
+            assert total("tx-bytes") > depth * len(client.data)
         if not corrupt:
             assert total("blocked") > 0
         print("bytes", len(client.data), "blocked", total("blocked"), flush=True)

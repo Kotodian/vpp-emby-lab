@@ -34,19 +34,55 @@ typedef const char *mihomo_session_target_domain_fn (u32 id);
 
 typedef void mihomo_stream_notify_fn (u32 id, mihomo_stream_event_t event);
 
-/* Datagram adapters use a connected UDP or TCP Session. The connect thread
-   prepares the endpoint, then the transport owner services whole payloads.
-   A null payload only pumps IO. Return 1 on consumption, 0 on backpressure
-   or -1 on failure. Set activity after authentication to refresh the SFDP
-   timer. Release tolerates cancellation before prepare and failed connects. */
+/* Intermediate FIFOs have no transport handle. The pair owner allocates
+   and frees them, and the upstream owner pumps them on Session events. */
+typedef struct
+{
+  svm_fifo_t *rx_fifo, *tx_fifo;
+  session_handle_t handle;
+  clib_thread_index_t thread_index;
+} mihomo_io_t;
+
+/* A packet transport can carry an existing native datagram codec.
+   Scratch output is valid only for the duration of the owner callback. */
+typedef struct
+{
+  int (*encode) (u32 id, const u8 **data, u32 size);
+  u8 *(*decode) (u32 id, u8 *data, u32 *size);
+} mihomo_packet_codec_t;
+
+typedef struct
+{
+  ip4_address_t src, dst;
+  u16 sport, dport;
+} mihomo_tuple_t;
+
+#define MIHOMO_PAIR_BLOCK_SIZE (16 << 10)
 typedef void mihomo_wake_fn (u32 thread, u32 id);
+
+/* Consume the client datagram without crediting forwarded bytes. */
+#define MIHOMO_DGRAM_DROPPED 2
+
+/* Connected transports prepare on the connect thread. Packet streams open
+   on the pair owner. The transport owner services complete datagrams.
+   A null payload only pumps IO. Return 1 on forwarding, MIHOMO_DGRAM_DROPPED
+   on discard, 0 on backpressure or -1 on failure. Set activity after authentication to refresh
+   SFDP. */
 typedef struct
 {
   bool native_udp;
+  const mihomo_packet_codec_t *codec;
+  /* The pair pins one block until the terminal event or close. */
+  int (*open) (u32 config, u32 id, const mihomo_tuple_t *client, const ip4_address_t *target,
+	       u16 port, const mihomo_packet_codec_t *codec, u8 *block,
+	       mihomo_stream_notify_fn *notify);
+  int (*pump) (u32 id, u8 *block, const u8 *data, u32 size, bool *activity);
+  void (*link) (u32 id, u32 next);
   bool (*enabled) (u32 config);
   void (*prepare) (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src,
 		   u16 sport, const ip4_address_t *dst, u16 dport);
   int (*service) (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity);
+  int (*tunnel) (u32 id, mihomo_io_t *io, const u8 *payload, u32 size, bool *activity);
   /* Return false to retain the pair and its outbound until the adapter
      wakes the pair owner to retry release. */
   bool (*release) (u32 id);
@@ -58,8 +94,8 @@ typedef struct
 {
   void (*prepare) (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *target,
 		   u16 port);
-  int (*read) (u32 id, session_t *s, u8 *dst, u32 size, bool eof);
-  int (*write) (u32 id, session_t *s, const u8 *src, u32 size);
+  int (*read) (u32 id, mihomo_io_t *s, u8 *dst, u32 size, bool eof);
+  int (*write) (u32 id, mihomo_io_t *s, const u8 *src, u32 size);
   void (*release) (u32 id);
 } mihomo_tcp_vft_t;
 
@@ -72,6 +108,8 @@ typedef struct
   void (*close) (u32 id);
   const mihomo_dgram_vft_t *datagram;
   const mihomo_tcp_vft_t *tcp;
+  void (*endpoint) (u32 config, ip4_address_t *ip, u16 *port);
+  bool (*require_dialer) (u32 config);
 } mihomo_stream_vft_t;
 
 /* Main thread under barrier. A null VFT removes the binding. */
@@ -84,6 +122,7 @@ typedef struct
   const mihomo_stream_vft_t *stream;
   u32 config;
   u32 locks;
+  u32 dialer;
 } session_outbound_t;
 
 #define PAIRS_PER_WORKER 128
@@ -122,6 +161,9 @@ typedef struct
 extern mihomo_session_main_t mihomo_session_main;
 extern session_cb_vft_t mihomo_session_callbacks;
 
+#define MIHOMO_DIALER_DEPTH 8
+/* One-based Session DPO indices, in order from the requested proxy out. */
+int mihomo_dialer_resolve (u32 source, bool udp, u32 *path);
 bool pair_uses_outbound (u32 index);
 void pair_init (void);
 u32 pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index);

@@ -52,14 +52,14 @@ def verify(api, path, user):
         assert (str(actual) if key == "server" else actual) == value, key
 
 
-def configure(api, cli, user):
+def configure(api, cli, user, xudp=False):
     cli("ip table add 101")
     cli("sfdp tenant add 101 context 101")
     for direction in ("forward", "reverse"):
         cli(
             f"set sfdp services tenant 101 sfdp-l4-lifecycle mihomo-output-ip4 {direction}"
         )
-    check(api.mihomo_vless_add_del(is_add=True, **node("/lab", user)))
+    check(api.mihomo_vless_add_del(is_add=True, xudp=xudp, **node("/lab", user)))
     check(api.mihomo_session_outbound_add_del(is_add=True, name="local"))
     check(api.mihomo_group_add_del(is_add=True, name="media"))
     check(api.mihomo_group_member_add_del(is_add=True, **MEMBER))
@@ -76,11 +76,12 @@ def remove(api):
     assert not list(api.mihomo_vless_dump())
 
 
-def yaml(path):
+def yaml(path, xudp=False):
+    udp = "    udp: true\n" if xudp else ""
     return f"""proxies:
   - name: local
     type: vless
-    server: 192.0.2.2
+{udp}    server: 192.0.2.2
     port: 443
     uuid: {USER}
     tls: true
@@ -98,15 +99,15 @@ rules:
 
 
 @contextmanager
-def policy(api, cli, root, daemon, log, user):
+def policy(api, cli, root, daemon, log, user, xudp=False):
     if not daemon:
-        configure(api, cli, user)
+        configure(api, cli, user, xudp)
         yield None
         remove(api)
         return
 
     config = root / "config.yaml"
-    config.write_text(yaml("/lab"))
+    config.write_text(yaml("/lab", xudp))
     with log.open("w") as output, subprocess.Popen(
         [daemon.resolve(), "-socket", root / "api.sock", "-config", config],
         cwd=root,
@@ -119,7 +120,7 @@ def policy(api, cli, root, daemon, log, user):
             proc.send_signal(signal.SIGHUP)
 
         def busy():
-            reload(yaml(UPDATED))
+            reload(yaml(UPDATED, xudp))
             wait_for(
                 lambda: re.search(r"vless/local: .*\(-155\).*writes=0", log.read_text())
             )
@@ -144,7 +145,7 @@ def policy(api, cli, root, daemon, log, user):
                 proc.kill()
 
 
-def update(api, busy, active):
+def update(api, busy, active, xudp=False):
     if busy:
         if active:
             busy()
@@ -152,8 +153,12 @@ def update(api, busy, active):
             wait_for(lambda: any(n.path == UPDATED for n in api.mihomo_vless_dump()))
     else:
         if active:
-            check(api.mihomo_vless_add_del(is_add=True, **node("/lab", USER)))
+            check(
+                api.mihomo_vless_add_del(is_add=True, xudp=xudp, **node("/lab", USER))
+            )
             assert api.mihomo_vless_add_del(is_add=False, name="local").retval == -155
-        rv = api.mihomo_vless_add_del(is_add=True, **node(UPDATED, USER)).retval
+        rv = api.mihomo_vless_add_del(
+            is_add=True, xudp=xudp, **node(UPDATED, USER)
+        ).retval
         assert rv == (-155 if active else 0), rv
     verify(api, "/lab" if active else UPDATED, USER)

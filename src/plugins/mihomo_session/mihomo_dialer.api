@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+option version = "1.0.0";
+
+/** Bind an outbound to a named Session outbound, DIRECT, REJECT or group.
+    The source and target must exist. Delete by source name. */
+autoreply define mihomo_dialer_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  string name[128];
+  string dialer[128];
+  bool is_group;
+};
+
+define mihomo_dialer_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_dialer_details
+{
+  u32 context;
+  string name[128];
+  string dialer[128];
+  bool is_group;
+};

@@ -9,6 +9,7 @@ features:
   - Preserve Fake-IP names or apply per-protocol destination overrides
   - Bound per-worker session pairs and resume FIFO transfer on dequeue
   - Propagate TCP half-close and cancel both endpoints on SFDP expiry
+  - Pin up to eight selected dialer hops per pair with bounded Session FIFOs
 description: Post-lookup transport ingress in the default Session FIB
 state: experimental
 properties: [CLI, API, STATS, MULTITHREAD]

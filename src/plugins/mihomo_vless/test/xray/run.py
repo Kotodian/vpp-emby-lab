@@ -36,11 +36,13 @@ BODY = peer.pattern(160003)
 
 
 @contextmanager
-def instance(build, root, workers):
+def instance(build, root, workers, extra_plugins=()):
     plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_vless_plugin.so")).parent
     sock = root / "api.sock"
     names = "acl sfdp_services dpdk http tlsopenssl mihomo mihomo_session mihomo_dns mihomo_vless"
-    enabled = " ".join(f"plugin {n}_plugin.so {{ enable }}" for n in names.split())
+    enabled = " ".join(
+        f"plugin {n}_plugin.so {{ enable }}" for n in [*names.split(), *extra_plugins]
+    )
     config = f"""
 unix {{ nodaemon runtime-dir {root} }}
 api-segment {{ prefix {root.name} }}
@@ -298,7 +300,7 @@ def check_stats(stats, bridge, reject):
     )
 
 
-def drain(bridge, stats):
+def drain(bridge, stats, *, concurrent_dials=1):
     cli = bridge.cli
     deadline = time.monotonic() + 20
     while True:
@@ -310,12 +312,13 @@ def drain(bridge, stats):
                 for s in sessions.splitlines()
                 if s.startswith("[") and "LISTEN" not in s
             ]
-            # HTTP defers one closed half-open until the next dial.
+            # HTTP flushes postponed half-opens at the next dial. Each
+            # simultaneous cold connect can leave one CLOSED entry.
             fifos = re.findall(
                 r"active fifos: (\d+)", cli("show segment-manager segments")
             )
             if (
-                len(rows) <= 1
+                len(rows) <= concurrent_dials
                 and all("[H] half-open" in s and "CLOSED" in s for s in rows)
                 and fifos
                 and not any(map(int, fifos))

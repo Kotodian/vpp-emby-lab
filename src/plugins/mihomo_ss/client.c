@@ -15,7 +15,23 @@
 #include <sodium/utils.h>
 
 ss_main_t ss_main;
-static const mihomo_stream_vft_t vft = { .tcp = &ss_tcp, .datagram = &ss_datagram };
+static void
+endpoint (u32 config, ip4_address_t *ip, u16 *port)
+{
+  const ss_config_t *cfg = ss_config (config);
+  *ip = cfg->server;
+  *port = cfg->port;
+}
+
+static bool
+require_dialer (u32 config)
+{
+  return ss_config (config)->require_dialer;
+}
+
+static const mihomo_stream_vft_t vft = {
+  .endpoint = endpoint, .require_dialer = require_dialer, .tcp = &ss_tcp, .datagram = &ss_datagram
+};
 
 static int
 initialize (u8 cipher)
@@ -67,7 +83,7 @@ prepare_udp_keys (const ss_config_t *cfg, ss_udp_keys_t *keys)
 
 static int
 configure (ss_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4_address_t server,
-	   u16 port, u8 cipher, bool udp, u8 key_count, u8 *keys)
+	   u16 port, u8 cipher, bool udp, u8 key_count, u8 *keys, bool required)
 {
   const char *name = (const char *) key;
   u32 n = strnlen (name, sizeof (next->name));
@@ -101,14 +117,15 @@ configure (ss_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4_ad
   next->port = clib_host_to_net_u16 (port);
   next->cipher = cipher;
   next->udp = udp;
+  next->require_dialer = required;
   next->key_len = cipher == SS_AES128 ? 16 : 32;
   next->key_count = key_count;
   clib_memcpy_fast (next->name, key, n);
   u32 bytes = next->key_len * key_count;
   clib_memcpy_fast (next->keys, keys, bytes);
   bool equal = old && old->server.as_u32 == next->server.as_u32 && old->port == next->port &&
-	       old->cipher == cipher && old->udp == udp && old->key_count == key_count &&
-	       sodium_memcmp (old->keys, keys, bytes) == 0;
+	       old->cipher == cipher && old->udp == udp && old->require_dialer == required &&
+	       old->key_count == key_count && sodium_memcmp (old->keys, keys, bytes) == 0;
   if (matches)
     *matches = equal;
   if (matches || equal)
@@ -148,7 +165,7 @@ vl_api_mihomo_ss_add_del_t_handler (vl_api_mihomo_ss_add_del_t *mp)
   vl_api_mihomo_ss_add_del_reply_t *rmp;
   ss_config_t next = {};
   int rv = configure (&next, mp->is_add, 0, mp->name, mp->server, mp->port, mp->cipher, mp->udp,
-		      mp->key_count, mp->keys);
+		      mp->key_count, mp->keys, mp->require_dialer);
   explicit_bzero (&next, sizeof (next));
   explicit_bzero (mp->keys, sizeof (mp->keys));
   REPLY_MACRO_END (VL_API_MIHOMO_SS_ADD_DEL_REPLY);
@@ -161,7 +178,7 @@ vl_api_mihomo_ss_matches_t_handler (vl_api_mihomo_ss_matches_t *mp)
   ss_config_t next = {};
   bool matches = false;
   int rv = configure (&next, true, &matches, mp->name, mp->server, mp->port, mp->cipher, mp->udp,
-		      mp->key_count, mp->keys);
+		      mp->key_count, mp->keys, mp->require_dialer);
   explicit_bzero (&next, sizeof (next));
   explicit_bzero (mp->keys, sizeof (mp->keys));
   REPLY_MACRO2_END (VL_API_MIHOMO_SS_MATCHES_REPLY, ({ rmp->matches = matches; }));
@@ -184,6 +201,7 @@ vl_api_mihomo_ss_dump_t_handler (vl_api_mihomo_ss_dump_t *mp)
 				  rmp->port = clib_net_to_host_u16 (cfg->port);
 				  rmp->cipher = cfg->cipher;
 				  rmp->udp = cfg->udp;
+				  rmp->require_dialer = cfg->require_dialer;
 				}));
     }
 }
@@ -198,7 +216,7 @@ ss_init (vlib_main_t *vm)
   ss_main.set_stream =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
   ss_main.target_domain =
-    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_target_domain");
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_final_domain");
   return 0;
 }
 

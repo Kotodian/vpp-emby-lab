@@ -7,6 +7,7 @@
 
 #define VLESS_VERSION	     0
 #define VLESS_CMD_TCP	     1
+#define VLESS_CMD_MUX	     3
 #define VLESS_ADDRESS_IP4    1
 #define VLESS_ADDRESS_DOMAIN 2
 
@@ -88,8 +89,7 @@ vless_write_request (vless_flow_t *f, const char *domain)
   const u8 *data = (const u8 *) &f->request;
   /* A domain replaces the four address octets with a length and name.
      Complete both spans on the same event unless XHTTP applies backpressure. */
-  u32 header =
-    named ? STRUCT_OFFSET_OF (vless_ip4_request_t, dst_address) + 1 : sizeof (f->request);
+  u32 header = named ? STRUCT_OFFSET_OF (vless_ip4_request_t, dst_address) + 1 : f->request_size;
   if (f->request_sent < header)
     {
       int written =

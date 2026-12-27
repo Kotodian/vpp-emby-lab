@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-option version = "1.1.0";
+option version = "1.2.0";
 import "vnet/ip/ip_types.api";
 
 /** Bind by Session outbound name. Mode 0 = default, 1 = unshaped.
@@ -17,6 +17,7 @@ dont_trace autoreply define mihomo_snell_add_del
   u8 psk[255];
   u8 userkey_len;
   u8 userkey[255];
+  bool require_dialer;
 };
 
 /** Compare the full configuration without binding or returning credentials.
@@ -33,6 +34,7 @@ dont_trace define mihomo_snell_matches
   u8 psk[255];
   u8 userkey_len;
   u8 userkey[255];
+  bool require_dialer;
 };
 
 define mihomo_snell_matches_reply
@@ -55,4 +57,5 @@ define mihomo_snell_details
   vl_api_ip4_address_t server;
   u16 port;
   u8 mode;
+  bool require_dialer;
 };

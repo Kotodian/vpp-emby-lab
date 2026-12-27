@@ -6,6 +6,7 @@ features:
   - Use BLAKE3 with AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305
   - Support extended identity headers for AES with up to eight keys
   - Compare named outbound configurations without exposing credentials
+  - Chain TCP and UDP through named Shadowsocks or VLESS dialers and groups
 description: Shadowsocks 2022 client using VNET crypto, libblake3 and libsodium
 state: experimental
 properties: [API, STATS, MULTITHREAD]

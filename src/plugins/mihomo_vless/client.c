@@ -5,6 +5,8 @@
 #include <vnet/session/session.h>
 #include <vpp/app/version.h>
 #include <mihomo_vless/vless.h>
+#include <mihomo_session/datagram.h>
+#include <mihomo_vless/xudp.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
 #include <vnet/ip/ip_types_api.h>
@@ -16,6 +18,7 @@ typedef struct
   mihomo_xhttp_endpoint_t endpoint;
   u8 uuid[16];
   u8 name[128];
+  bool xudp;
 } vless_config_t;
 
 enum
@@ -32,6 +35,7 @@ typedef struct
 {
   vless_config_t *configs;
   vless_flow_t *flows;
+  u32 ip4_lookup;
   mihomo_session_stream_fn *set_stream;
   mihomo_session_target_domain_fn *target_domain;
   u16 msg_id_base;
@@ -123,21 +127,107 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 }
 
 static int
-open_stream (u32 index, u32 id, const ip4_address_t *target, u16 port,
-	     mihomo_stream_notify_fn *notify)
+start_flow (u32 index, u32 id, const ip4_address_t *target, u16 port,
+	    mihomo_stream_notify_fn *notify, bool xudp)
 {
   vless_config_t *cfg = pool_elt_at_index (vless_main.configs, index);
   vless_flow_t *f = &vless_main.flows[id];
   f->handle = SESSION_INVALID_HANDLE;
   f->notify = notify;
   vless_init_request (f, cfg->uuid, target, port,
-		      vless_main.target_domain ? vless_main.target_domain (id) : 0);
+		      !xudp && vless_main.target_domain ? vless_main.target_domain (id) : 0);
+  if (xudp)
+    {
+      f->request.command = VLESS_CMD_MUX;
+      f->request_size = STRUCT_OFFSET_OF (vless_ip4_request_t, dst_port);
+    }
   count (OPENED, 1);
   int rv = mihomo_xhttp_open (&cfg->endpoint, id, on_event);
   if (rv)
     finish (id, true, false);
   return rv;
 }
+
+static int
+open_stream (u32 index, u32 id, const ip4_address_t *target, u16 port,
+	     mihomo_stream_notify_fn *notify)
+{
+  return start_flow (index, id, target, port, notify, false);
+}
+
+static bool
+xudp_enabled (u32 config)
+{
+  return pool_elt_at_index (vless_main.configs, config)->xudp;
+}
+
+static int
+open_packet (u32 index, u32 id, const mihomo_tuple_t *client, const ip4_address_t *target, u16 port,
+	     const mihomo_packet_codec_t *codec, u8 *block, mihomo_stream_notify_fn *notify)
+{
+  xudp_flow_t *x = (xudp_flow_t *) block;
+  *x = (xudp_flow_t){ .client = *client, .codec = codec };
+  return start_flow (index, id, target, port, notify, true);
+}
+
+static int
+pump_packet (u32 id, u8 *block, const u8 *data, u32 size, bool *activity)
+{
+  vlib_main_t *vm = vlib_get_main ();
+  vless_flow_t *f = &vless_main.flows[id];
+  xudp_flow_t *x = (xudp_flow_t *) block;
+  vlib_frame_t *batch = 0;
+  int rv = 0;
+  for (u32 i = 0; i < 32; i++)
+    {
+      u8 *payload;
+      rv = xudp_read (f, x, &payload);
+      if (rv <= 0)
+	break;
+      if (payload)
+	{
+	  u32 n = rv;
+	  if (x->codec)
+	    payload = x->codec->decode (id, payload, &n);
+	  if (payload)
+	    {
+	      *activity = true;
+	      count (RX_BYTES, rv);
+	      mihomo_udp_emit (vm, vless_main.ip4_lookup, &batch, x->client.dst, x->client.dport,
+			       x->client.src, x->client.sport, payload, n);
+	    }
+	}
+    }
+  if (batch)
+    vlib_put_frame_to_node (vm, vless_main.ip4_lookup, batch);
+  if (rv > 0)
+    f->notify (id, MIHOMO_STREAM_IO);
+  if (rv < 0)
+    goto fail;
+  if (!data || f->blocked)
+    return 0;
+  int n = x->codec ? x->codec->encode (id, &data, size) : (int) size;
+  if (n < 0)
+    goto fail;
+  if (!n || n > XUDP_MAX_PAYLOAD)
+    return MIHOMO_DGRAM_DROPPED;
+  rv = xudp_write (f, x, data, n);
+  if (rv < 0)
+    goto fail;
+  f->blocked = !rv;
+  if (rv)
+    count (TX_BYTES, n);
+  return rv;
+fail:
+  f->failed = true;
+  return -1;
+}
+
+static const mihomo_dgram_vft_t xudp = {
+  .enabled = xudp_enabled,
+  .open = open_packet,
+  .pump = pump_packet,
+};
 
 static int
 read_stream (u32 id, u8 *dst, u32 size)
@@ -176,6 +266,7 @@ close_stream (u32 id)
 
 static const mihomo_stream_vft_t vft = {
   .open = open_stream,
+  .datagram = &xudp,
   .read = read_stream,
   .write = write_stream,
   .close = close_stream,
@@ -242,6 +333,7 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
   vless_config_t next;
   clib_memset (&next, 0, sizeof (next));
   mihomo_xhttp_endpoint_t *ep = &next.endpoint;
+  next.xudp = mp->xudp;
   ip4_address_decode (mp->server, &ep->ip.ip4);
   if (!mp->port || !ep->ip.ip4.as_u32 || ip4_address_is_multicast (&ep->ip.ip4) ||
       ip4_address_is_global_broadcast (&ep->ip.ip4) ||
@@ -305,6 +397,7 @@ vl_api_mihomo_vless_dump_t_handler (vl_api_mihomo_vless_dump_t *mp)
 				  clib_memcpy_fast (rmp->name, cfg->name, sizeof (cfg->name));
 				  ip4_address_encode (&ep->ip.ip4, rmp->server);
 				  rmp->port = clib_net_to_host_u16 (ep->port);
+				  rmp->xudp = cfg->xudp;
 				  clib_memcpy_fast (rmp->hostname, ep->hostname,
 						    sizeof (ep->hostname));
 				  clib_memcpy_fast (rmp->path, ep->path, sizeof (ep->path));
@@ -318,6 +411,7 @@ vl_api_mihomo_vless_dump_t_handler (vl_api_mihomo_vless_dump_t *mp)
 static clib_error_t *
 vless_init (vlib_main_t *vm)
 {
+  vless_main.ip4_lookup = vlib_get_node_by_name (vm, (u8 *) "ip4-lookup")->index;
   vless_main.target_domain =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_target_domain");
   vless_main.set_stream =
@@ -343,5 +437,5 @@ VLIB_API_INIT_FUNCTION (vless_api_init);
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
-  .description = "Mihomo VLESS TCP over XHTTP",
+  .description = "Mihomo VLESS TCP and XUDP over XHTTP",
 };

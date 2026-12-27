@@ -4,10 +4,12 @@ add_vpp_plugin(mihomo_session
   SOURCES
   session.c
   pair.c
+  dialer.c
   sniff/sniff.c
   sniff/parse.c
 
   API_FILES
+  mihomo_dialer.api
   sniff/mihomo_sniff.api
 )
 

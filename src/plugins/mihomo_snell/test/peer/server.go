@@ -23,10 +23,11 @@ type exchange struct {
 }
 
 type scenario struct {
-	PSK, UserKey []byte
-	Target       netip.AddrPort
-	Packets      []exchange
-	Mode         string
+	PSK, UserKey    []byte
+	Target          netip.AddrPort
+	Packets         []exchange
+	Mode            string
+	CloseAfterReply bool
 }
 
 func check(err error) {
@@ -62,6 +63,9 @@ func (s scenario) serve(conn net.Conn, mode snell.V6Mode) {
 		}
 		_, err = snell.WritePacketResponse(stream, net.UDPAddrFromAddrPort(s.Target), packet.Reply)
 		check(err)
+	}
+	if s.CloseAfterReply {
+		return
 	}
 	// Wait for the client to expire the flow. Extra records fail the test.
 	if n, err := stream.Read(buf); n != 0 || err != io.EOF {

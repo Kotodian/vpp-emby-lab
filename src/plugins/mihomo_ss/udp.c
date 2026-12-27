@@ -1,9 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
 #include <mihomo_ss/ss.h>
-#include <vnet/ip/ip4_inlines.h>
-#include <vnet/udp/udp.h>
-#include <vnet/udp/udp_inlines.h>
+#include <mihomo_session/datagram.h>
 #include <sodium.h>
 #include <time.h>
 
@@ -44,7 +42,7 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u64 client, sequence, rx_key_sid, last_seen;
   ip4_address_t src, dst;
-  u32 config;
+  u32 config, next;
   u16 sport, dport;
   u8 current, sessions;
   bool rx_key_set;
@@ -65,7 +63,7 @@ typedef struct
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  u8 data[MAX_UDP];
+  u8 data[MAX_UDP], nested[MAX_UDP];
 } udp_scratch_t;
 
 static udp_flow_t *flows;
@@ -102,6 +100,12 @@ prepare (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *sr
   randombytes_buf (&f->client, sizeof (f->client));
   ep->ip.ip4 = cfg->server;
   ep->port = cfg->port;
+}
+
+static void
+link_next (u32 id, u32 next)
+{
+  flows[id].next = next;
 }
 
 static bool
@@ -263,39 +267,52 @@ decode (u32 id, const ss_config_t *cfg, u8 *wire, u32 *size)
   return (u8 *) (target + 1);
 }
 
-/* Use the connected Session's tuple for upstream traffic. Each authenticated
-   datagram must remain one packet, including on paths with a smaller MTU. */
-static void
-emit (vlib_main_t *vm, vlib_frame_t **frame, ip4_address_t src, u16 sport, ip4_address_t dst,
-      u16 dport, u8 *data, u32 size)
+static int
+encode_chain (u32 id, const u8 **payload, u32 size)
 {
-  u32 bi;
-  if (!vlib_buffer_alloc (vm, &bi, 1))
-    return;
-  vlib_buffer_t *b = vlib_get_buffer (vm, bi), *last = b;
-  vlib_buffer_chain_init (b);
-  if (size && vlib_buffer_chain_append_data_with_alloc (vm, b, &last, data, size) != size)
+  udp_scratch_t *worker = &scratch[vlib_get_thread_index ()];
+  u8 *wire = worker->data;
+  int len = size;
+  for (u32 slot = id; slot; slot = flows[slot].next)
     {
-      vlib_buffer_free_one (vm, bi);
-      return;
+      len = encode (slot, ss_config (flows[slot].config), wire, *payload, len);
+      if (len <= 0)
+	break;
+      *payload = wire;
+      wire = wire == worker->data ? worker->nested : worker->data;
     }
-  b->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
-  vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
-  vnet_buffer (b)->sw_if_index[VLIB_TX] = 0;
-  vlib_buffer_push_udp (b, sport, dport);
-  vlib_buffer_push_ip4 (vm, b, &src, &dst, IP_PROTOCOL_UDP, 0);
-  if (!*frame)
-    *frame = vlib_get_frame_to_node (vm, ip4_lookup);
-  u32 *buffers = vlib_frame_vector_args (*frame);
-  buffers[(*frame)->n_vectors++] = bi;
+  return len;
 }
+
+static u8 *
+decode_chain (u32 id, u8 *data, u32 *size)
+{
+  u32 layers[MIHOMO_DIALER_DEPTH], count = 0;
+  for (u32 slot = id; slot; slot = flows[slot].next)
+    {
+      if (count == MIHOMO_DIALER_DEPTH)
+	return 0;
+      layers[count++] = slot;
+    }
+  while (count && data)
+    {
+      u32 slot = layers[--count];
+      data = decode (slot, ss_config (flows[slot].config), data, size);
+    }
+  return data;
+}
+
+static const mihomo_packet_codec_t codec = { .encode = encode_chain, .decode = decode_chain };
 
 static int
 service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
 {
   vlib_main_t *vm = vlib_get_main ();
   udp_flow_t *f = &flows[id];
-  const ss_config_t *cfg = ss_config (f->config);
+  u32 tail = id;
+  while (flows[tail].next)
+    tail = flows[tail].next;
+  const ss_config_t *cfg = ss_config (flows[tail].config);
   u8 *wire = scratch[vm->thread_index].data;
   vlib_frame_t *frame = 0;
   svm_fifo_t *rx = s->rx_fifo;
@@ -318,11 +335,12 @@ service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
       if (hdr.is_ip4 && hdr.rmt_ip.ip4.as_u32 == cfg->server.as_u32 && hdr.rmt_port == cfg->port &&
 	  len <= MAX_UDP && svm_fifo_peek (rx, sizeof (hdr), len, wire) == len)
 	{
-	  u8 *plain = decode (id, cfg, wire, &len);
+	  u8 *plain = decode_chain (id, wire, &len);
 	  if (plain)
 	    {
 	      *activity = true;
-	      emit (vm, &frame, f->dst, f->dport, f->src, f->sport, plain, len);
+	      mihomo_udp_emit (vm, ip4_lookup, &frame, f->dst, f->dport, f->src, f->sport, plain,
+			       len);
 	    }
 	}
       svm_fifo_dequeue_drop (rx, sizeof (hdr) + hdr.data_length);
@@ -338,14 +356,18 @@ service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
     wake_pair (s->thread_index, id);
   if (rv > 0 && payload)
     {
-      int len = encode (id, cfg, wire, payload, size);
+      int len = encode_chain (id, &payload, size);
       if (len < 0)
 	rv = -1;
       else if (len)
 	{
 	  udp_connection_t *uc = udp_connection_get (s->connection_index, s->thread_index);
-	  emit (vm, &frame, uc->c_lcl_ip4, uc->c_lcl_port, cfg->server, cfg->port, wire, len);
+	  if (!mihomo_udp_emit (vm, ip4_lookup, &frame, uc->c_lcl_ip4, uc->c_lcl_port, cfg->server,
+				cfg->port, (u8 *) payload, len))
+	    rv = MIHOMO_DGRAM_DROPPED;
 	}
+      else
+	rv = MIHOMO_DGRAM_DROPPED;
     }
   if (frame)
     vlib_put_frame_to_node (vm, ip4_lookup, frame);
@@ -354,6 +376,8 @@ service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
 
 const mihomo_dgram_vft_t ss_datagram = {
   .native_udp = true,
+  .codec = &codec,
+  .link = link_next,
   .enabled = enabled,
   .prepare = prepare,
   .service = service,

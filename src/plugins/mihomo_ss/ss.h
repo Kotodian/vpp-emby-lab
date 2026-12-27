@@ -19,7 +19,7 @@ typedef struct
   ip4_address_t server;
   u16 port;
   u8 cipher, key_len, key_count;
-  bool udp;
+  bool udp, require_dialer;
   u8 keys[256], hashes[7][16];
   u8 name[128];
 } ss_config_t;

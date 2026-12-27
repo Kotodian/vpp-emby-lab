@@ -92,7 +92,7 @@ decrypt (snell_flow_t *f, u8 *aad, u16 aad_len, u8 *dst, u16 len)
 /* Reserve space for the complete record before consuming either nonce.
    A short FIFO leaves the original datagram in the Session pair. */
 static int
-send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 *src, u32 n)
+send_record (mihomo_io_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 *src, u32 n)
 {
   const snell_profile_t *p = &cfg->profile;
   bool hello = f->state == HELLO;
@@ -109,7 +109,8 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
   svm_fifo_t *tx = s->tx_fifo;
   if (svm_fifo_max_enqueue_prod (tx) < total)
     {
-      svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
+      if (s->handle != SESSION_INVALID_HANDLE)
+	svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
       if (svm_fifo_max_enqueue_prod (tx) < total)
 	{
 	  snell_count (SNELL_BLOCKED);
@@ -183,7 +184,8 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
       if (svm_fifo_enqueue_segments (tx, &record, 1, 0) != total)
 	return -1;
     }
-  if (svm_fifo_set_event (tx) && session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX))
+  if (s->handle != SESSION_INVALID_HANDLE && svm_fifo_set_event (tx) &&
+      session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX))
     {
       svm_fifo_unset_event (tx);
       return -1;
@@ -195,7 +197,7 @@ send_record (session_t *s, snell_flow_t *f, const snell_config_t *cfg, const u8 
    Split records drain incrementally, including bodies larger than the FIFO.
    A zero segment length means that the bytes have already been dequeued. */
 static int
-receive (session_t *s, snell_flow_t *f, u32 need, svm_fifo_seg_t *region)
+receive (mihomo_io_t *s, snell_flow_t *f, u32 need, svm_fifo_seg_t *region)
 {
   svm_fifo_t *rx = s->rx_fifo;
   u32 available = svm_fifo_max_dequeue_cons (rx);
@@ -221,7 +223,7 @@ receive (session_t *s, snell_flow_t *f, u32 need, svm_fifo_seg_t *region)
 }
 
 static inline bool
-consume_region (session_t *s, const svm_fifo_seg_t *region)
+consume_region (mihomo_io_t *s, const svm_fifo_seg_t *region)
 {
   return !region->len || svm_fifo_dequeue_drop (s->rx_fifo, region->len) == region->len;
 }
@@ -284,7 +286,7 @@ drop:
 }
 
 static int
-read_record (session_t *s, snell_flow_t *f, const snell_profile_t *p, vlib_frame_t **batch)
+read_record (mihomo_io_t *s, snell_flow_t *f, const snell_profile_t *p, vlib_frame_t **batch)
 {
   svm_fifo_seg_t region;
   u32 seq = record_seq (f->rx_nonce);
@@ -323,7 +325,7 @@ read_record (session_t *s, snell_flow_t *f, const snell_profile_t *p, vlib_frame
 }
 
 static int
-handshake (session_t *s, u32 pair_index, const snell_config_t *cfg)
+handshake (mihomo_io_t *s, u32 pair_index, const snell_config_t *cfg)
 {
   snell_flow_t *f = &snell_main.flows[pair_index];
   int rv;
@@ -365,7 +367,7 @@ handshake (session_t *s, u32 pair_index, const snell_config_t *cfg)
 }
 
 int
-snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
+snell_tunnel (u32 id, mihomo_io_t *s, const u8 *payload, u32 size, bool *activity)
 {
   snell_flow_t *f = &snell_main.flows[id];
   const snell_config_t *cfg = pool_elt_at_index (snell_main.configs, f->config_index);
@@ -395,7 +397,7 @@ snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity
   if (status < 0)
     goto fail;
   u32 consumed = rx->shr->head - head;
-  if (consumed && svm_fifo_needs_deq_ntf (rx, consumed))
+  if (s->handle != SESSION_INVALID_HANDLE && consumed && svm_fifo_needs_deq_ntf (rx, consumed))
     {
       svm_fifo_clear_deq_ntf (rx);
       if (session_program_transport_io_evt (s->handle, SESSION_IO_EVT_RX))
@@ -410,7 +412,7 @@ snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity
   if (size > MAX_REQUEST - sizeof (udp_request_t))
     {
       snell_count (SNELL_DROPPED);
-      return 1;
+      return MIHOMO_DGRAM_DROPPED;
     }
   int rv = send_record (s, f, cfg, payload, size);
   if (rv < 0)

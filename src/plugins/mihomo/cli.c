@@ -25,7 +25,8 @@ show_mihomo_flows (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t 
 {
   mihomo_outbound_t *ob;
   pool_foreach (ob, mihomo_main.outbounds)
-    vlib_cli_output (vm, "outbound %s refs %u", ob->name, ob->flow_refs);
+    vlib_cli_output (vm, "outbound %s refs %llu", ob->name,
+		     vlib_get_simple_counter (&mihomo_main.flow_refs, ob - mihomo_main.outbounds));
   return 0;
 }
 

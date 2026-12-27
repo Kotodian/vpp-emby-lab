@@ -14,14 +14,14 @@ mihomo_group_add_del (bool is_add, const u8 *name)
     {
       if (!mm->group_by_name)
 	mm->group_by_name = hash_create_vec (0, sizeof (u8), sizeof (uword));
-      pool_get_zero (mm->groups, group);
-      group->selected = ~0;
+      pool_get_aligned_zero (mm->groups, group, CLIB_CACHE_LINE_BYTES);
+      group->selected = INDEX_INVALID;
       group->name = vec_dup (name);
       hash_set_mem (mm->group_by_name, group->name, group - mm->groups);
     }
   else if (!is_add && id)
     {
-      group = pool_elt_at_index (mm->groups, *id);
+      group = mihomo_group_get (*id);
       if (group->locks || vec_len (group->members))
 	return VNET_API_ERROR_RSRC_IN_USE;
       vec_free (group->members);
@@ -41,8 +41,8 @@ mihomo_group_member_add_del (bool is_add, const u8 *name, const u8 *outbound)
   if (!gid || !oid)
     return is_add ? VNET_API_ERROR_NO_SUCH_ENTRY : 0;
 
-  mihomo_group_t *group = pool_elt_at_index (mm->groups, *gid);
-  mihomo_outbound_t *ob = pool_elt_at_index (mm->outbounds, *oid);
+  mihomo_group_t *group = mihomo_group_get (*gid);
+  mihomo_outbound_t *ob = mihomo_outbound_get (*oid);
   uword pos = vec_search (group->members, *oid);
   if (is_add && pos == ~0)
     {
@@ -56,9 +56,10 @@ mihomo_group_member_add_del (bool is_add, const u8 *name, const u8 *outbound)
 	  if (group->locks)
 	    return VNET_API_ERROR_RSRC_IN_USE;
 	  dpo_reset (&group->next);
-	  group->selected = ~0;
+	  group->selected = INDEX_INVALID;
 	}
       vec_del1 (group->members, pos);
+      ASSERT (ob->memberships > 0);
       ob->memberships--;
     }
   return 0;
@@ -73,13 +74,13 @@ mihomo_group_select (const u8 *name, const u8 *outbound)
   if (!gid || !oid)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
 
-  mihomo_group_t *group = pool_elt_at_index (mm->groups, *gid);
+  mihomo_group_t *group = mihomo_group_get (*gid);
   if (group->selected == *oid)
     return 0;
   if (vec_search (group->members, *oid) == ~0)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
 
-  mihomo_outbound_t *ob = pool_elt_at_index (mm->outbounds, *oid);
+  mihomo_outbound_t *ob = mihomo_outbound_get (*oid);
   dpo_copy (&group->next, &ob->dpo);
   group->selected = *oid;
   return 0;

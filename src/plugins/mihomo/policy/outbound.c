@@ -9,28 +9,27 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action)
 {
   mihomo_main_t *mm = &mihomo_main;
   uword *id = hash_get_mem (mm->outbound_by_name, name);
-  mihomo_outbound_t *ob = id ? pool_elt_at_index (mm->outbounds, *id) : 0;
+  index_t index = id ? *id : INDEX_INVALID;
+  mihomo_outbound_t *ob = index != INDEX_INVALID ? mihomo_outbound_get (index) : 0;
 
   if (ob && (ob->action == MIHOMO_ACTION_SESSION) != (action == MIHOMO_ACTION_SESSION))
     return VNET_API_ERROR_INVALID_VALUE;
+
+  if (ob && is_add && ob->action == action)
+    return 0;
+  if (ob && (ob->memberships || vlib_get_simple_counter (&mm->flow_refs, index)))
+    return VNET_API_ERROR_RSRC_IN_USE;
 
   if (!is_add)
     {
       if (!ob)
 	return 0;
-      if (ob->memberships || ob->flow_refs)
-	return VNET_API_ERROR_RSRC_IN_USE;
       hash_unset_mem (mm->outbound_by_name, ob->name);
       dpo_reset (&ob->dpo);
       vec_free (ob->name);
       pool_put (mm->outbounds, ob);
       return 0;
     }
-
-  if (ob && ob->action == action)
-    return 0;
-  if (ob && (ob->memberships || ob->flow_refs))
-    return VNET_API_ERROR_RSRC_IN_USE;
 
   /* Stack once from the group node so a pinned outbound stays usable after deselection. */
   dpo_id_t parent = DPO_INVALID;
@@ -49,14 +48,19 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action)
   else
     return VNET_API_ERROR_UNSUPPORTED;
 
-  if (!ob)
+  if (index == INDEX_INVALID)
     {
       if (!mm->outbound_by_name)
 	mm->outbound_by_name = hash_create_string (0, sizeof (uword));
-      pool_get_zero (mm->outbounds, ob);
+      pool_get_aligned_zero (mm->outbounds, ob, CLIB_CACHE_LINE_BYTES);
+      index = ob - mm->outbounds;
+      vlib_validate_simple_counter (&mm->flow_refs, index);
+      ASSERT (vlib_get_simple_counter (&mm->flow_refs, index) == 0);
       ob->name = format (0, "%s%c", name, 0);
-      hash_set_mem (mm->outbound_by_name, ob->name, ob - mm->outbounds);
+      hash_set_mem (mm->outbound_by_name, ob->name, index);
     }
+  else
+    ob = mihomo_outbound_get (index);
 
   ob->action = action;
   dpo_stack (mm->group_type, DPO_PROTO_IP4, &ob->dpo, &parent);

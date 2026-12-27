@@ -296,11 +296,55 @@ def check_flows(api, workers, capacity):
     )
     send("second", 1)
     assert tenants()[707].active_sessions == 1
+    if workers:
+        cli(
+            "packet-generator new { name peer limit 1 worker 1 node ip4-input "
+            "size 64-64 interface pg3 data { UDP: 192.0.2.2 -> 198.51.100.1 "
+            "UDP: 4322 -> 1234 incrementing 100 } }"
+        )
+        send("peer", 1)
+        assert {s.thread_index for s in sessions()} == {1, 2}
+
     check(api.mihomo_group_select(group="media", outbound="deny"))
+    check(api.mihomo_group_member_add_del(is_add=False, group="media", outbound="allow"))
+
+    # Grow all three pools while only SFDP sessions pin the old outbound.
+    for i in range(32):
+        name = f"grow-{i}"
+        check(api.mihomo_group_add_del(is_add=True, name=name))
+        check(api.mihomo_outbound_add_del(is_add=True, name=name, action=2))
+        check(api.mihomo_group_member_add_del(is_add=True, group=name, outbound=name))
+        check(api.mihomo_group_select(group=name, outbound=name))
+        check(
+            api.mihomo_fib_rule_add_del(
+                is_add=True, table_id=707, group=name, prefix=f"10.77.0.{i}/32"
+            )
+        )
+    cli("clear node counters")
+    cli("clear interfaces")
+    assert f"outbound allow refs {2 if workers else 1}" in cli("show mihomo flows")
+    check(api.mihomo_outbound_add_del(is_add=False, name="allow"), -155)
+    check(api.mihomo_outbound_add_del(is_add=True, name="allow", action=2), -155)
     send("old", 0)
     send("second", 1)
+    if workers:
+        peer = next(s for s in sessions() if s.thread_index == 2)
+        check(api.sfdp_kill_session(session_index=peer.session_idx, is_all=False))
+        deadline = time.monotonic() + 2
+        while tenants()[707].active_sessions > 1:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert "outbound allow refs 1" in cli("show mihomo flows")
+        check(api.mihomo_outbound_add_del(is_add=False, name="allow"), -155)
+
     check(api.sfdp_tenant_drain(tenant_id=707, context_id=707))
     wait_empty()
+    old_ids = {o.name: o.outbound_id for o in api.mihomo_outbound_dump()}
+    check(api.mihomo_outbound_add_del(is_add=False, name="allow"))
+    check(api.mihomo_outbound_add_del(is_add=True, name="reuse", action=2))
+    new_ids = {o.name: o.outbound_id for o in api.mihomo_outbound_dump()}
+    assert new_ids["reuse"] == old_ids["allow"]
+    check(api.mihomo_outbound_add_del(is_add=False, name="reuse"))
     check(api.sfdp_tenant_delete(tenant_id=707, context_id=707))
     assert not tenants()
 

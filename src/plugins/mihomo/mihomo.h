@@ -14,20 +14,19 @@
 
 typedef struct
 {
-  u8 *name;
+  dpo_id_t dpo;
   u8 action;
   u32 memberships;
-  u32 flow_refs;
-  dpo_id_t dpo;
+  u8 *name;
 } mihomo_outbound_t;
 
 typedef struct
 {
-  u8 *name;
-  u32 *members;
-  u32 selected;
-  u32 locks;
   dpo_id_t next;
+  index_t selected;
+  u32 locks;
+  u8 *name;
+  index_t *members;
 } mihomo_group_t;
 
 typedef struct
@@ -39,10 +38,16 @@ typedef struct
 
 typedef struct
 {
-  mihomo_rule_key_t key;
-  u32 locks;
   dpo_id_t next;
+  u32 locks;
+  mihomo_rule_key_t key;
 } mihomo_rule_t;
+
+/* Align pool bases, not individual entries. Keep the forwarding DPO first. */
+STATIC_ASSERT_OFFSET_OF (mihomo_rule_t, next, 0);
+STATIC_ASSERT_OFFSET_OF (mihomo_group_t, next, 0);
+STATIC_ASSERT_OFFSET_OF (mihomo_group_t, selected, sizeof (dpo_id_t));
+STATIC_ASSERT_OFFSET_OF (mihomo_outbound_t, dpo, 0);
 
 typedef enum
 {
@@ -63,6 +68,9 @@ typedef struct
   mihomo_fib_config_t *config_by_fib;
   /* Each SFDP session owner writes its own outbound slot. */
   index_t *outbound_by_session;
+  /* Keep lifecycle refs unnamed and private to avoid stats segment resets.
+     SFDP owners update their own row. Read totals under the worker barrier. */
+  vlib_simple_counter_main_t flow_refs;
   mihomo_group_t *groups;
   uword *group_by_name;
   mihomo_outbound_t *outbounds;
@@ -76,6 +84,26 @@ typedef struct
 } mihomo_main_t;
 
 extern mihomo_main_t mihomo_main;
+
+/* DPO locks, memberships and session references pin indices, not addresses.
+   Resolve again after any operation that may grow the corresponding pool. */
+static_always_inline mihomo_group_t *
+mihomo_group_get (index_t index)
+{
+  return pool_elt_at_index (mihomo_main.groups, index);
+}
+
+static_always_inline mihomo_rule_t *
+mihomo_rule_get (index_t index)
+{
+  return pool_elt_at_index (mihomo_main.rules, index);
+}
+
+static_always_inline mihomo_outbound_t *
+mihomo_outbound_get (index_t index)
+{
+  return pool_elt_at_index (mihomo_main.outbounds, index);
+}
 
 int mihomo_group_add_del (bool is_add, const u8 *name);
 int mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action);

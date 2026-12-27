@@ -8,21 +8,23 @@
 static void
 mihomo_group_lock (dpo_id_t *dpo)
 {
-  mihomo_main.groups[dpo->dpoi_index].locks++;
+  mihomo_group_get (dpo->dpoi_index)->locks++;
 }
 
 static void
 mihomo_group_unlock (dpo_id_t *dpo)
 {
-  mihomo_main.groups[dpo->dpoi_index].locks--;
+  mihomo_group_t *group = mihomo_group_get (dpo->dpoi_index);
+  ASSERT (group->locks > 0);
+  group->locks--;
 }
 
 static u8 *
 format_mihomo_group (u8 *s, va_list *args)
 {
-  u32 id = va_arg (*args, u32);
+  index_t id = va_arg (*args, index_t);
   u32 indent = va_arg (*args, u32);
-  mihomo_group_t *group = pool_elt_at_index (mihomo_main.groups, id);
+  mihomo_group_t *group = mihomo_group_get (id);
   return format (s, "mihomo-group[%u] %v %U", id, group->name, format_dpo_id, &group->next, indent);
 }
 
@@ -96,8 +98,8 @@ mihomo_group_next (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
 
 stateless:
   /* Transparent delivery requires an SFDP owner and a pinned selection. */
-  if (group->selected != INDEX_INVALID &&
-      mihomo_main.outbounds[group->selected].action == MIHOMO_ACTION_SESSION)
+  if (group->selected == INDEX_INVALID ||
+      mihomo_outbound_get (group->selected)->action == MIHOMO_ACTION_SESSION)
     {
       b->error = node->errors[MIHOMO_ERROR_SERVICES];
       return MIHOMO_NEXT_DROP;
@@ -120,8 +122,8 @@ VLIB_NODE_FN (mihomo_group_node)
   for (u32 i = 0; i < frame->n_vectors; i++)
     {
       vlib_buffer_t *b = buffers[i];
-      u32 index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-      mihomo_group_t *group = &mihomo_main.groups[index];
+      index_t index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+      mihomo_group_t *group = mihomo_group_get (index);
       mihomo_trace (vm, node, b, index, group->selected);
       nexts[i] = mihomo_group_next (vm, node, b, group);
     }

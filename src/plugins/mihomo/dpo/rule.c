@@ -5,13 +5,14 @@
 static void
 mihomo_rule_lock (dpo_id_t *dpo)
 {
-  mihomo_main.rules[dpo->dpoi_index].locks++;
+  mihomo_rule_get (dpo->dpoi_index)->locks++;
 }
 
 static void
 mihomo_rule_unlock (dpo_id_t *dpo)
 {
-  mihomo_rule_t *rule = pool_elt_at_index (mihomo_main.rules, dpo->dpoi_index);
+  mihomo_rule_t *rule = mihomo_rule_get (dpo->dpoi_index);
+  ASSERT (rule->locks > 0);
   if (--rule->locks == 0)
     {
       dpo_reset (&rule->next);
@@ -22,9 +23,9 @@ mihomo_rule_unlock (dpo_id_t *dpo)
 static u8 *
 format_mihomo_rule (u8 *s, va_list *args)
 {
-  u32 id = va_arg (*args, u32);
+  index_t id = va_arg (*args, index_t);
   u32 indent = va_arg (*args, u32);
-  mihomo_rule_t *rule = pool_elt_at_index (mihomo_main.rules, id);
+  mihomo_rule_t *rule = mihomo_rule_get (id);
   return format (s, "mihomo-rule[%u] %U", id, format_dpo_id, &rule->next, indent);
 }
 
@@ -38,8 +39,8 @@ VLIB_NODE_FN (mihomo_rule_node)
   for (u32 i = 0; i < frame->n_vectors; i++)
     {
       vlib_buffer_t *b = buffers[i];
-      u32 id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-      mihomo_rule_t *rule = &mihomo_main.rules[id];
+      index_t id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+      mihomo_rule_t *rule = mihomo_rule_get (id);
       mihomo_trace (vm, node, b, id, rule->next.dpoi_index);
       vnet_buffer (b)->ip.adj_index[VLIB_TX] = rule->next.dpoi_index;
       nexts[i] = rule->next.dpoi_next_node;

@@ -168,10 +168,10 @@ vl_api_mihomo_group_member_dump_t_handler (vl_api_mihomo_group_member_dump_t *mp
     return;
   pool_foreach (group, mm->groups)
     {
-      u32 *id;
+      index_t *id;
       vec_foreach (id, group->members)
 	{
-	  mihomo_outbound_t *ob = pool_elt_at_index (mm->outbounds, *id);
+	  mihomo_outbound_t *ob = mihomo_outbound_get (*id);
 	  REPLY_MACRO_DETAILS5_END (
 	    VL_API_MIHOMO_GROUP_MEMBER_DETAILS, vec_len (group->name), rp, context, ({
 	      rmp->selected = group->selected == *id;
@@ -207,17 +207,17 @@ vl_api_mihomo_rule_dump_t_handler (vl_api_mihomo_rule_dump_t *mp)
   if (!rp)
     return;
   /* Only report configured rules, even if another DPO still holds a retired rule. */
-  hash_foreach_pair (
-    pair, mm->rule_by_key, ({
-      mihomo_rule_t *rule = pool_elt_at_index (mm->rules, pair->value[0]);
-      mihomo_group_t *group = pool_elt_at_index (mm->groups, rule->next.dpoi_index);
-      REPLY_MACRO_DETAILS5_END (VL_API_MIHOMO_RULE_DETAILS, vec_len (group->name), rp, context, ({
-				  rmp->table_id = rule->key.table_id;
-				  rmp->prefix.len = rule->key.len;
-				  ip4_address_encode (&rule->key.address, rmp->prefix.address);
-				  vl_api_vec_to_api_string (group->name, &rmp->group);
-				}));
-    }));
+  hash_foreach_pair (pair, mm->rule_by_key, ({
+		       mihomo_rule_t *rule = mihomo_rule_get (pair->value[0]);
+		       mihomo_group_t *group = mihomo_group_get (rule->next.dpoi_index);
+		       REPLY_MACRO_DETAILS5_END (
+			 VL_API_MIHOMO_RULE_DETAILS, vec_len (group->name), rp, context, ({
+			   rmp->table_id = rule->key.table_id;
+			   rmp->prefix.len = rule->key.len;
+			   ip4_address_encode (&rule->key.address, rmp->prefix.address);
+			   vl_api_vec_to_api_string (group->name, &rmp->group);
+			 }));
+		     }));
 }
 
 #include <mihomo/mihomo.api.c>

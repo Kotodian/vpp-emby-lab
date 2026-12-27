@@ -79,10 +79,12 @@ mihomo_deleted_sessions (const u32 *indices, u32 count)
     return count;
   for (u32 i = 0; i < count; i++)
     {
-      u32 *slot = &mihomo_main.outbound_by_session[indices[i]];
+      index_t *slot = &mihomo_main.outbound_by_session[indices[i]];
       if (*slot != INDEX_INVALID)
 	{
-	  clib_atomic_fetch_sub_relax (&mihomo_main.outbounds[*slot].flow_refs, 1);
+	  sfdp_session_t *session = sfdp_session_at_index (indices[i]);
+	  vlib_decrement_simple_counter (&mihomo_main.flow_refs, session->owning_thread_index,
+					 *slot, 1);
 	  *slot = INDEX_INVALID;
 	}
     }
@@ -110,7 +112,7 @@ VLIB_NODE_FN (mihomo_output_node)
 	  session->tenant_idx != sfdp_buffer (b)->tenant_index ||
 	  (session->proto != IP_PROTOCOL_TCP && session->proto != IP_PROTOCOL_UDP))
 	goto invalid;
-      u32 *slot = &mihomo_main.outbound_by_session[index];
+      index_t *slot = &mihomo_main.outbound_by_session[index];
       if (PREDICT_FALSE (*slot == INDEX_INVALID))
 	{
 	  /* Never dereference a selection carried across a worker queue.
@@ -119,11 +121,12 @@ VLIB_NODE_FN (mihomo_output_node)
 	      pool_is_free_index (mihomo_main.outbounds, metadata->selected))
 	    goto invalid;
 	  *slot = metadata->selected;
-	  clib_atomic_fetch_add_relax (&mihomo_main.outbounds[*slot].flow_refs, 1);
+	  vlib_increment_simple_counter (&mihomo_main.flow_refs, session->owning_thread_index,
+					 *slot, 1);
 	}
-      u32 outbound = *slot;
+      index_t outbound = *slot;
       mihomo_trace (vm, node, b, index, outbound);
-      const dpo_id_t *next = &mihomo_main.outbounds[outbound].dpo;
+      const dpo_id_t *next = &mihomo_outbound_get (outbound)->dpo;
       /* SFDP and ip share the primary buffer opaque union. */
       vnet_buffer (b)->ip = (typeof (vnet_buffer (b)->ip)){
 	.adj_index = { [VLIB_RX] = INDEX_INVALID, [VLIB_TX] = next->dpoi_index },

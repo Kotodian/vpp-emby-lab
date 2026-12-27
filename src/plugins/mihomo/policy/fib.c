@@ -37,10 +37,10 @@ mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name)
   uword *gid = hash_get_mem (mm->group_by_name, name);
   if (!gid)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
-  mihomo_group_t *group = pool_elt_at_index (mm->groups, *gid);
-  if (group->selected == ~0)
+  mihomo_group_t *group = mihomo_group_get (*gid);
+  if (group->selected == INDEX_INVALID)
     return VNET_API_ERROR_INVALID_VALUE;
-  if (id && mm->rules[*id].next.dpoi_index == *gid)
+  if (id && mihomo_rule_get (*id)->next.dpoi_index == *gid)
     return 0;
 
   mihomo_flow_configure_fib (fib_index, key.table_id);
@@ -49,7 +49,7 @@ mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name)
   mihomo_rule_t *rule;
   dpo_id_t group_dpo = DPO_INVALID;
   dpo_id_t rule_dpo = DPO_INVALID;
-  pool_get_zero (mm->rules, rule);
+  pool_get_aligned_zero (mm->rules, rule, CLIB_CACHE_LINE_BYTES);
   rule->key = key;
   dpo_set (&group_dpo, mm->group_type, DPO_PROTO_IP4, *gid);
   dpo_stack (mm->rule_type, DPO_PROTO_IP4, &rule->next, &group_dpo);

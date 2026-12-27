@@ -234,6 +234,7 @@ ip_address_family_from_fib_proto (fib_protocol_t fp)
       return (AF_IP4);
     case FIB_PROTOCOL_IP6:
       return (AF_IP6);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
       ASSERT (0);
     }

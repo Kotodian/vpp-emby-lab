@@ -66,6 +66,9 @@ adj_fib_proto_2_nd (fib_protocol_t fp)
 	return (VNET_LINK_ARP);
     case FIB_PROTOCOL_IP6:
 	return (VNET_LINK_IP6);
+    case FIB_PROTOCOL_DOMAIN:
+        ASSERT (0);
+        break;
     case FIB_PROTOCOL_MPLS:
 	return (VNET_LINK_MPLS);
     }

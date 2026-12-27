@@ -984,6 +984,8 @@ endif()
 
 list(APPEND VNET_SOURCES
   fib/fib.c
+  fib/domain_fib.c
+  fib/domain_suffix.c
   fib/ip4_fib_hash.c
   fib/ip4_fib.c
   fib/ip4_fib_16.c
@@ -1022,6 +1024,7 @@ list(APPEND VNET_SOURCES
 
 list(APPEND VNET_HEADERS
   fib/fib.h
+  fib/domain_fib.h
   fib/fib_api.h
   fib/fib_entry_track.h
   fib/ip4_fib.h
@@ -1042,6 +1045,8 @@ list(APPEND VNET_HEADERS
   fib/fib_urpf_list.h
   fib/fib_walk.h
 )
+
+list(APPEND VNET_MULTIARCH_SOURCES fib/domain_suffix.c)
 
 list(APPEND VNET_API_FILES
   fib/fib_types.api

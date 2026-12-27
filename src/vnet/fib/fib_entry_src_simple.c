@@ -36,10 +36,12 @@ fib_entry_src_simple_add (fib_entry_src_t *src,
                           dpo_proto_t proto,
                           const dpo_id_t *dpo)
 {
-    src->fes_pl =
-	fib_path_list_create_special(proto,
-                                     fib_entry_src_flags_2_path_list_flags(flags),
-                                     dpo);
+    fib_path_list_flags_t pl_flags = fib_entry_src_flags_2_path_list_flags (flags);
+    /* Immutable domain actions can share their exclusive rule DPO. */
+    if (entry->fe_prefix.fp_proto == FIB_PROTOCOL_DOMAIN &&
+        (flags & FIB_ENTRY_FLAG_EXCLUSIVE))
+        pl_flags |= FIB_PATH_LIST_FLAG_SHARED;
+    src->fes_pl = fib_path_list_create_special (proto, pl_flags, dpo);
 }
 
 static void

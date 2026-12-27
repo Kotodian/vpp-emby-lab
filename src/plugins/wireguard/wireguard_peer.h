@@ -188,6 +188,7 @@ fib_prefix_is_cover_addr_46 (const fib_prefix_t *p1, const ip46_address_t *ip)
     case FIB_PROTOCOL_IP6:
       return (ip6_destination_matches_route (&ip6_main, &p1->fp_addr.ip6,
 					     &ip->ip6, p1->fp_len) != 0);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
       break;
     }

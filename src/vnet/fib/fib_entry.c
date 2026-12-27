@@ -72,6 +72,7 @@ fib_entry_get_default_chain_type (const fib_entry_t *fib_entry)
 {
     switch (fib_entry->fe_prefix.fp_proto)
     {
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_IP4:
 	return (FIB_FORW_CHAIN_TYPE_UNICAST_IP4);
     case FIB_PROTOCOL_IP6:
@@ -1432,6 +1433,7 @@ fib_entry_attached_cross_table (const fib_entry_t *fib_entry,
 
     switch (pfx->fp_proto)
     {
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         /* MPLS routes are never imported/exported */
 	return (0);
@@ -1688,6 +1690,8 @@ fib_entry_cmp (fib_node_index_t fib_entry_index1,
         cmp = fib_ip6_address_compare(&fib_entry1->fe_prefix.fp_addr.ip6,
                                       &fib_entry2->fe_prefix.fp_addr.ip6);
         break;
+    case FIB_PROTOCOL_DOMAIN:
+        return fib_prefix_cmp (&fib_entry1->fe_prefix, &fib_entry2->fe_prefix);
     case FIB_PROTOCOL_MPLS:
 	cmp = (fib_entry1->fe_prefix.fp_label - fib_entry2->fe_prefix.fp_label);
 

@@ -137,6 +137,7 @@ mfib_itf_prefix_to_mac (const mfib_prefix_t *pfx,
     case FIB_PROTOCOL_IP6:
         mfib_itf_prefix6_to_mac(pfx, mac);
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }

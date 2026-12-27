@@ -23,6 +23,7 @@ adj_get_mcast_node (fib_protocol_t proto)
 	return (ip4_rewrite_mcast_node.index);
     case FIB_PROTOCOL_IP6:
 	return (ip6_rewrite_mcast_node.index);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
 	break;
     }

@@ -168,6 +168,7 @@ adj_get_nd_node (fib_protocol_t proto)
 	return (ip4_arp_node.index);
     case FIB_PROTOCOL_IP6:
 	return (ip6_discover_neighbor_node.index);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
 	break;
     }
@@ -733,6 +734,7 @@ adj_nbr_walk_nh (u32 sw_if_index,
     case FIB_PROTOCOL_IP6:
         adj_nbr_walk_nh6(sw_if_index, &nh->ip6, cb, ctx);
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         ASSERT(0);
         break;

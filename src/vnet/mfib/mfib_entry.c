@@ -57,6 +57,7 @@ mfib_entry_get_default_chain_type (const mfib_entry_t *mfib_entry)
         return (FIB_FORW_CHAIN_TYPE_MCAST_IP4);
     case FIB_PROTOCOL_IP6:
         return (FIB_FORW_CHAIN_TYPE_MCAST_IP6);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         ASSERT(0);
         break;
@@ -1319,6 +1320,7 @@ mfib_entry_cmp (fib_node_index_t mfib_entry_index1,
                                           &mfib_entry2->mfe_prefix.fp_src_addr.ip6);
         }
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         ASSERT(0);
         cmp = 0;

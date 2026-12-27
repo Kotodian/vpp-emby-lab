@@ -25,11 +25,13 @@ typedef enum fib_protocol_t_ {
     FIB_PROTOCOL_IP4 = DPO_PROTO_IP4,
     FIB_PROTOCOL_IP6 = DPO_PROTO_IP6,
     FIB_PROTOCOL_MPLS = DPO_PROTO_MPLS,
+    FIB_PROTOCOL_DOMAIN,
 }  __attribute__ ((packed)) fib_protocol_t;
 
 #define FIB_PROTOCOLS {			\
     [FIB_PROTOCOL_IP4] = "ipv4",	\
     [FIB_PROTOCOL_IP6] = "ipv6",        \
+    [FIB_PROTOCOL_DOMAIN] = "domain",  \
     [FIB_PROTOCOL_MPLS] = "MPLS",       \
 }
 
@@ -37,7 +39,7 @@ typedef enum fib_protocol_t_ {
  * Definition outside of enum so it does not need to be included in non-defaulted
  * switch statements
  */
-#define FIB_PROTOCOL_MAX (FIB_PROTOCOL_MPLS + 1)
+#define FIB_PROTOCOL_MAX (FIB_PROTOCOL_DOMAIN + 1)
 
 /**
  * Definition outside of enum so it does not need to be included in non-defaulted
@@ -52,7 +54,7 @@ typedef enum fib_protocol_t_ {
 
 #define FOR_EACH_FIB_PROTOCOL(_item)    \
     for (_item = FIB_PROTOCOL_IP4;      \
-	 _item <= FIB_PROTOCOL_MPLS;    \
+	 _item <= FIB_PROTOCOL_DOMAIN;    \
 	 _item++)
 
 #define FOR_EACH_FIB_IP_PROTOCOL(_item)    \
@@ -212,6 +214,10 @@ typedef struct fib_prefix_t_ {
 	 * to non-zero values. true. but when it's all zero, one cannot decide.
 	 */
 	ip46_address_t fp_addr;
+
+        /* Table-local occurrence of an interned domain key. Equal names
+         * may have different actions at different positions. */
+        u32 fp_domain;
 
 	struct {
 	    mpls_label_t fp_label;

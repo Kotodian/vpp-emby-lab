@@ -670,11 +670,28 @@ fib_path_list_flags_fixup (fib_path_list_flags_t flags)
     return (flags);
 }
 
+static fib_node_index_t
+fib_path_list_publish (fib_path_list_t *path_list, fib_node_index_t path_list_index)
+{
+    if (path_list->fpl_flags & FIB_PATH_LIST_FLAG_SHARED)
+    {
+        fib_node_index_t existing = fib_path_list_db_find (path_list);
+        if (existing != FIB_NODE_INDEX_INVALID)
+        {
+            fib_path_list_destroy (path_list);
+            return existing;
+        }
+        fib_path_list_db_insert (path_list_index);
+    }
+    fib_path_list_resolve (path_list);
+    return path_list_index;
+}
+
 fib_node_index_t
 fib_path_list_create (fib_path_list_flags_t flags,
 		      const fib_route_path_t *rpaths)
 {
-    fib_node_index_t path_list_index, old_path_list_index;
+    fib_node_index_t path_list_index;
     fib_path_list_t *path_list;
     int i;
 
@@ -702,43 +719,7 @@ fib_path_list_create (fib_path_list_flags_t flags,
         }
     }
 
-    /*
-     * If a shared path list is requested, consult the DB for a match
-     */
-    if (flags & FIB_PATH_LIST_FLAG_SHARED)
-    {
-	/*
-	 * check for a matching path-list in the DB.
-	 * If we find one then we can return the existing one and destroy the
-	 * new one just created.
-	 */
-	old_path_list_index = fib_path_list_db_find(path_list);
-	if (FIB_NODE_INDEX_INVALID != old_path_list_index)
-	{
-	    fib_path_list_destroy(path_list);
-
-	    path_list_index = old_path_list_index;
-	}
-	else
-	{
-	    /*
-	     * if there was not a matching path-list, then this
-	     * new one will need inserting into the DB and resolving.
-	     */
-	    fib_path_list_db_insert(path_list_index);
-	    path_list = fib_path_list_resolve(path_list);
-	}
-    }
-    else
-    {
-	/*
-	 * no shared path list requested. resolve and use the one
-	 * just created.
-	 */
-	path_list = fib_path_list_resolve(path_list);
-    }
-
-    return (path_list_index);
+    return fib_path_list_publish (path_list, path_list_index);
 }
 
 static fib_path_cfg_flags_t
@@ -780,12 +761,7 @@ fib_path_list_create_special (dpo_proto_t nh_proto,
 				dpo);
     vec_add1(path_list->fpl_paths, path_index);
 
-    /*
-     * we don't share path-lists. we can do PIC on them so why bother.
-     */
-    path_list = fib_path_list_resolve(path_list);
-
-    return (path_list_index);
+    return fib_path_list_publish (path_list, path_list_index);
 }
 
 /*

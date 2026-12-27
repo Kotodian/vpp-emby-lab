@@ -286,6 +286,7 @@ fib_prefix_get_payload_proto (const fib_prefix_t *pfx)
 {
     switch (pfx->fp_proto)
     {
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_IP4:
         return (DPO_PROTO_IP4);
     case FIB_PROTOCOL_IP6:
@@ -1459,6 +1460,7 @@ fib_route_attached_cross_table (const fib_entry_t *fib_entry,
 
     switch (pfx->fp_proto)
     {
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         /* MPLS routes are never imported/exported */
 	return (0);

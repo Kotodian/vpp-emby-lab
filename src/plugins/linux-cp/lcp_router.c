@@ -1153,6 +1153,8 @@ lcp_router_route_mk_prefix (struct rtnl_route *r, fib_prefix_t *p)
 
   switch (p->fp_proto)
     {
+    case FIB_PROTOCOL_DOMAIN:
+      return false;
     case FIB_PROTOCOL_MPLS:
       entry = ntohl (*baddr);
       p->fp_label = (entry & MPLS_LS_LABEL_MASK) >> MPLS_LS_LABEL_SHIFT;

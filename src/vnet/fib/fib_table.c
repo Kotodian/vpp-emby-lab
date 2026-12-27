@@ -12,6 +12,7 @@
 #include <vnet/fib/ip4_fib.h>
 #include <vnet/fib/ip6_fib.h>
 #include <vnet/fib/mpls_fib.h>
+#include <vnet/fib/domain_fib.h>
 
 const static char * fib_table_flags_strings[] = FIB_TABLE_ATTRIBUTES;
 
@@ -32,6 +33,8 @@ fib_table_get (fib_node_index_t index,
 	return (pool_elt_at_index(ip4_main.fibs, index));
     case FIB_PROTOCOL_IP6:
 	return (pool_elt_at_index(ip6_main.fibs, index));
+    case FIB_PROTOCOL_DOMAIN:
+        return &domain_fib_get (index)->table;
     case FIB_PROTOCOL_MPLS:
 	return (pool_elt_at_index(mpls_main.fibs, index));
     }
@@ -53,6 +56,8 @@ fib_table_lookup_i (fib_table_t *fib_table,
 	return (ip6_fib_table_lookup(fib_table->ft_index,
 				     &prefix->fp_addr.ip6,
 				     prefix->fp_len));
+    case FIB_PROTOCOL_DOMAIN:
+        return domain_fib_entry_lookup (fib_table->ft_index, prefix->fp_domain);
     case FIB_PROTOCOL_MPLS:
 	return (mpls_fib_table_lookup(mpls_fib_get(fib_table->ft_index),
 				      prefix->fp_label,
@@ -82,6 +87,8 @@ fib_table_lookup_exact_match_i (const fib_table_t *fib_table,
 	return (ip6_fib_table_lookup_exact_match(fib_table->ft_index,
 						 &prefix->fp_addr.ip6,
 						 prefix->fp_len));
+    case FIB_PROTOCOL_DOMAIN:
+        return domain_fib_entry_lookup (fib_table->ft_index, prefix->fp_domain);
     case FIB_PROTOCOL_MPLS:
 	return (mpls_fib_table_lookup(mpls_fib_get(fib_table->ft_index),
 				      prefix->fp_label,
@@ -107,7 +114,7 @@ fib_table_get_less_specific_i (fib_table_t *fib_table,
 
     pfx = *prefix;
 
-    if (FIB_PROTOCOL_MPLS == pfx.fp_proto)
+    if (FIB_PROTOCOL_MPLS == pfx.fp_proto || FIB_PROTOCOL_DOMAIN == pfx.fp_proto)
     {
 	return (FIB_NODE_INDEX_INVALID);
     }
@@ -156,6 +163,9 @@ fib_table_entry_remove (fib_table_t *fib_table,
 				   &prefix->fp_addr.ip6,
 				   prefix->fp_len);
 	break;
+    case FIB_PROTOCOL_DOMAIN:
+        domain_fib_get (fib_table->ft_index)->entries[prefix->fp_domain] = FIB_NODE_INDEX_INVALID;
+        break;
     case FIB_PROTOCOL_MPLS:
 	mpls_fib_table_entry_remove(mpls_fib_get(fib_table->ft_index),
 				    prefix->fp_label,
@@ -174,9 +184,9 @@ fib_table_post_insert_actions (fib_table_t *fib_table,
     fib_node_index_t fib_entry_cover_index;
 
     /*
-     * no cover relationships in the MPLS FIB
+     * Label and domain keys have no prefix-cover relationships
      */
-    if (FIB_PROTOCOL_MPLS == prefix->fp_proto)
+    if (FIB_PROTOCOL_MPLS == prefix->fp_proto || FIB_PROTOCOL_DOMAIN == prefix->fp_proto)
 	return;
 
     /*
@@ -235,6 +245,11 @@ fib_table_entry_insert (fib_table_t *fib_table,
 				   prefix->fp_len,
 				   fib_entry_index);
 	break;
+    case FIB_PROTOCOL_DOMAIN:
+        vec_validate_init_empty (domain_fib_get (fib_table->ft_index)->entries,
+                                 prefix->fp_domain, FIB_NODE_INDEX_INVALID);
+        domain_fib_get (fib_table->ft_index)->entries[prefix->fp_domain] = fib_entry_index;
+        break;
     case FIB_PROTOCOL_MPLS:
 	mpls_fib_table_entry_insert(mpls_fib_get(fib_table->ft_index),
 				    prefix->fp_label,
@@ -265,6 +280,9 @@ fib_table_fwding_dpo_update (u32 fib_index,
 						&prefix->fp_addr.ip6,
 						prefix->fp_len,
 						dpo));
+    case FIB_PROTOCOL_DOMAIN:
+        domain_fib_forwarding_update (fib_index, prefix->fp_domain, dpo->dpoi_index);
+        break;
     case FIB_PROTOCOL_MPLS:
 	return (mpls_fib_forwarding_table_update(mpls_fib_get(fib_index),
 						 prefix->fp_label,
@@ -294,6 +312,9 @@ fib_table_fwding_dpo_remove (u32 fib_index,
 						&prefix->fp_addr.ip6,
 						prefix->fp_len,
 						dpo));
+    case FIB_PROTOCOL_DOMAIN:
+        domain_fib_forwarding_update (fib_index, prefix->fp_domain, INDEX_INVALID);
+        break;
     case FIB_PROTOCOL_MPLS:
 	return (mpls_fib_forwarding_table_reset(mpls_fib_get(fib_index),
 						prefix->fp_label,
@@ -1010,6 +1031,8 @@ fib_table_get_index_for_sw_if_index (fib_protocol_t proto,
 	return (ip4_fib_table_get_index_for_sw_if_index(sw_if_index));
     case FIB_PROTOCOL_IP6:
 	return (ip6_fib_table_get_index_for_sw_if_index(sw_if_index));
+    case FIB_PROTOCOL_DOMAIN:
+        return ~0;
     case FIB_PROTOCOL_MPLS:
 	return (mpls_fib_table_get_index_for_sw_if_index(sw_if_index));
     }
@@ -1036,6 +1059,8 @@ fib_table_get_default_flow_hash_config (fib_protocol_t proto)
     case FIB_PROTOCOL_IP6:
 	return (IP_FLOW_HASH_DEFAULT);
 
+    case FIB_PROTOCOL_DOMAIN:
+        return IP_FLOW_HASH_DEFAULT;
     case FIB_PROTOCOL_MPLS:
 	return (MPLS_FLOW_HASH_DEFAULT);
     }
@@ -1090,6 +1115,8 @@ fib_table_get_table_id_for_sw_if_index (fib_protocol_t proto,
 {
     fib_table_t *fib_table;
 
+    if (proto == FIB_PROTOCOL_DOMAIN)
+        return ~0;
     fib_table = fib_table_get(fib_table_get_index_for_sw_if_index(
 				  proto, sw_if_index),
 			      proto);
@@ -1118,6 +1145,8 @@ fib_table_find (fib_protocol_t proto,
 	return (ip4_fib_index_from_table_id(table_id));
     case FIB_PROTOCOL_IP6:
 	return (ip6_fib_index_from_table_id(table_id));
+    case FIB_PROTOCOL_DOMAIN:
+        return domain_fib_find (table_id);
     case FIB_PROTOCOL_MPLS:
 	return (mpls_fib_index_from_table_id(table_id));
     }
@@ -1140,6 +1169,9 @@ fib_table_find_or_create_and_lock_i (fib_protocol_t proto,
         break;
     case FIB_PROTOCOL_IP6:
 	fi = ip6_fib_table_find_or_create_and_lock(table_id, src);
+        break;
+    case FIB_PROTOCOL_DOMAIN:
+        fi = domain_fib_create_and_lock (table_id, src, false);
         break;
     case FIB_PROTOCOL_MPLS:
 	fi = mpls_fib_table_find_or_create_and_lock(table_id, src);
@@ -1213,7 +1245,10 @@ fib_table_create_and_lock (fib_protocol_t proto,
     case FIB_PROTOCOL_IP6:
 	fi = ip6_fib_table_create_and_lock(src, FIB_TABLE_FLAG_NONE, NULL);
         break;
-     case FIB_PROTOCOL_MPLS:
+    case FIB_PROTOCOL_DOMAIN:
+        fi = domain_fib_create_and_lock (~0, src, true);
+        break;
+    case FIB_PROTOCOL_MPLS:
 	fi = mpls_fib_table_create_and_lock(src);
         break;
    default:
@@ -1243,6 +1278,9 @@ fib_table_destroy (fib_table_t *fib_table)
     case FIB_PROTOCOL_IP6:
 	ip6_fib_table_destroy(fib_table->ft_index);
 	break;
+    case FIB_PROTOCOL_DOMAIN:
+        domain_fib_destroy (fib_table->ft_index);
+        break;
     case FIB_PROTOCOL_MPLS:
 	mpls_fib_table_destroy(fib_table->ft_index);
 	break;
@@ -1263,6 +1301,9 @@ fib_table_walk (u32 fib_index,
     case FIB_PROTOCOL_IP6:
 	ip6_fib_table_walk(fib_index, fn, ctx);
 	break;
+    case FIB_PROTOCOL_DOMAIN:
+        domain_fib_walk (fib_index, fn, ctx);
+        break;
     case FIB_PROTOCOL_MPLS:
 	mpls_fib_table_walk(mpls_fib_get(fib_index), fn, ctx);
 	break;
@@ -1320,6 +1361,8 @@ fib_table_sub_tree_walk (u32 fib_index,
     case FIB_PROTOCOL_IP6:
 	ip6_fib_table_sub_tree_walk(fib_index, root, fn, ctx);
 	break;
+    case FIB_PROTOCOL_DOMAIN:
+        break;
     case FIB_PROTOCOL_MPLS:
 	break;
     }
@@ -1598,6 +1641,17 @@ format_fib_table_memory (u8 *s, va_list *args)
     s = format(s, "%U", format_ip4_fib_table_memory);
     s = format(s, "%U", format_ip6_fib_table_memory);
     s = format(s, "%U", format_mpls_fib_table_memory);
+    u64 tables = pool_elts (domain_fibs);
+    u64 bytes = tables * sizeof (domain_fib_t);
+    domain_fib_t *fib;
+    pool_foreach (fib, domain_fibs)
+    {
+        bytes += vec_bytes (fib->entries) + vec_bytes (fib->lbs);
+        if (fib->index)
+            bytes += sizeof (*fib->index) + vec_bytes (fib->index->keys) +
+                     vec_bytes (fib->index->strings);
+    }
+    s = format (s, "%=30s %=6ld %=12ld\n", "Domain", tables, bytes);
 
     return (s);
 }

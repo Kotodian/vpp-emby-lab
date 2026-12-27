@@ -26,6 +26,7 @@ mfib_table_get (fib_node_index_t index,
         return (pool_elt_at_index(ip4_main.mfibs, index));
     case FIB_PROTOCOL_IP6:
         return (pool_elt_at_index(ip6_main.mfibs, index));
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }
@@ -49,6 +50,7 @@ mfib_table_lookup_i (const mfib_table_t *mfib_table,
                                       &prefix->fp_src_addr.ip6,
                                       &prefix->fp_grp_addr.ip6,
                                       prefix->fp_len));
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }
@@ -105,6 +107,7 @@ mfib_table_lookup_exact_match_i (const mfib_table_t *mfib_table,
                                                   &prefix->fp_grp_addr.ip6,
                                                   &prefix->fp_src_addr.ip6,
                                                   prefix->fp_len));
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }
@@ -136,6 +139,7 @@ mfib_table_get_less_specific_i (const mfib_table_t *mfib_table,
                                                  &prefix->fp_src_addr.ip6,
                                                  &prefix->fp_grp_addr.ip6,
                                                  prefix->fp_len));
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }
@@ -174,6 +178,7 @@ mfib_table_entry_remove (mfib_table_t *mfib_table,
                                     &prefix->fp_src_addr.ip6,
                                     prefix->fp_len);
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         ASSERT(0);
         break;
@@ -243,6 +248,7 @@ mfib_table_entry_insert (mfib_table_t *mfib_table,
                                     prefix->fp_len,
                                     mfib_entry_index);
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }
@@ -554,6 +560,7 @@ mfib_table_get_index_for_sw_if_index (fib_protocol_t proto,
         return (ip4_mfib_table_get_index_for_sw_if_index(sw_if_index));
     case FIB_PROTOCOL_IP6:
         return (ip6_mfib_table_get_index_for_sw_if_index(sw_if_index));
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         ASSERT(0);
         break;
@@ -582,6 +589,7 @@ mfib_table_find (fib_protocol_t proto,
         return (ip4_mfib_index_from_table_id(table_id));
     case FIB_PROTOCOL_IP6:
         return (ip6_mfib_index_from_table_id(table_id));
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         ASSERT(0);
         break;
@@ -606,6 +614,7 @@ mfib_table_find_or_create_and_lock_i (fib_protocol_t proto,
     case FIB_PROTOCOL_IP6:
         fi = ip6_mfib_table_find_or_create_and_lock(table_id, src);
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
     default:
         return (~0);
@@ -788,6 +797,7 @@ mfib_table_destroy (mfib_table_t *mfib_table)
     case FIB_PROTOCOL_IP6:
         ip6_mfib_table_destroy(&mfib_table->v6);
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         ASSERT(0);
         break;
@@ -877,6 +887,7 @@ mfib_table_walk (u32 fib_index,
     case FIB_PROTOCOL_IP6:
 	ip6_mfib_table_walk(ip6_mfib_get(fib_index), fn, ctx);
 	break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
 	break;
     }

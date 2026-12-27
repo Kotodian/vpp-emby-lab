@@ -34,6 +34,7 @@ mfib_prefix_is_cover (const mfib_prefix_t *p1,
 					      &p1->fp_grp_addr.ip6,
 					      &p2->fp_grp_addr.ip6,
 					      p1->fp_len));
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
 	break;
     }
@@ -49,6 +50,7 @@ mfib_prefix_is_host (const mfib_prefix_t *pfx)
 	return (64 == pfx->fp_len);
     case FIB_PROTOCOL_IP6:
 	return (256 == pfx->fp_len);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         ASSERT(0);
 	break;
@@ -84,6 +86,7 @@ mfib_forw_chain_type_from_fib_proto (fib_protocol_t proto)
 	return (FIB_FORW_CHAIN_TYPE_MCAST_IP4);
     case FIB_PROTOCOL_IP6:
 	return (FIB_FORW_CHAIN_TYPE_MCAST_IP6);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }
@@ -139,6 +142,7 @@ format_mfib_prefix (u8 * s, va_list * args)
         s = format (s, "/%d)", len);
         break;
     }
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }

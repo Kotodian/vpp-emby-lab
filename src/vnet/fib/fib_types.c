@@ -72,7 +72,7 @@ fib_prefix_from_ip46_addr (fib_protocol_t fproto,
 			   const ip46_address_t *addr,
 			   fib_prefix_t *pfx)
 {
-    ASSERT(FIB_PROTOCOL_MPLS != fproto);
+    ASSERT(fproto == FIB_PROTOCOL_IP4 || fproto == FIB_PROTOCOL_IP6);
 
     pfx->fp_proto = fproto;
     pfx->fp_len = ((FIB_PROTOCOL_IP4 == fproto) ?
@@ -183,6 +183,9 @@ fib_prefix_cmp (const fib_prefix_t *p1,
 		res = ip46_address_cmp(&p1->fp_addr, &p2->fp_addr);
 	    }
 	    break;
+	case FIB_PROTOCOL_DOMAIN:
+            res = (p1->fp_domain > p2->fp_domain) - (p1->fp_domain < p2->fp_domain);
+            break;
 	case FIB_PROTOCOL_MPLS:
 	    res = (p1->fp_label - p2->fp_label);
 
@@ -213,6 +216,7 @@ fib_prefix_is_cover (const fib_prefix_t *p1,
 					      &p1->fp_addr.ip6,
 					      &p2->fp_addr.ip6,
 					      p1->fp_len));
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
 	break;
     }
@@ -228,6 +232,8 @@ fib_prefix_get_host_length (fib_protocol_t proto)
 	return (32);
     case FIB_PROTOCOL_IP6:
 	return (128);
+    case FIB_PROTOCOL_DOMAIN:
+        return 0;
     case FIB_PROTOCOL_MPLS:
 	return (21);
     }
@@ -243,6 +249,7 @@ fib_prefix_is_host (const fib_prefix_t *prefix)
 	return (prefix->fp_len == 32);
     case FIB_PROTOCOL_IP6:
 	return (prefix->fp_len == 128);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
 	return (!0);
     }
@@ -263,6 +270,7 @@ fib_prefix_normalize (const fib_prefix_t *p,
     case FIB_PROTOCOL_IP6:
 	ip6_address_normalize(&out->fp_addr.ip6, out->fp_len);
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
 	break;
     }
@@ -294,6 +302,8 @@ format_fib_prefix (u8 * s, va_list * args)
 	s = format (s, "%U", format_ip4_address, &p4);
 	break;
     }
+    case FIB_PROTOCOL_DOMAIN:
+        return format (s, "domain-key:%u", fp->fp_domain);
     case FIB_PROTOCOL_MPLS:
 	s = format (s, "%U:%U",
 		    format_mpls_unicast_label, fp->fp_label,
@@ -337,6 +347,8 @@ fib_proto_to_dpo (fib_protocol_t fib_proto)
         return (DPO_PROTO_IP6);
     case FIB_PROTOCOL_IP4:
         return (DPO_PROTO_IP4);
+    case FIB_PROTOCOL_DOMAIN:
+        return DPO_PROTO_IP4;
     case FIB_PROTOCOL_MPLS:
         return (DPO_PROTO_MPLS);
     }
@@ -371,6 +383,8 @@ fib_proto_to_link (fib_protocol_t proto)
 	return (VNET_LINK_IP4);
     case FIB_PROTOCOL_IP6:
 	return (VNET_LINK_IP6);
+    case FIB_PROTOCOL_DOMAIN:
+        return VNET_LINK_IP4;
     case FIB_PROTOCOL_MPLS:
 	return (VNET_LINK_MPLS);
     }
@@ -387,6 +401,7 @@ fib_proto_to_ip46 (fib_protocol_t fproto)
 	return (IP46_TYPE_IP4);
     case FIB_PROTOCOL_IP6:
 	return (IP46_TYPE_IP6);
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
 	return (IP46_TYPE_ANY);
     }
@@ -443,6 +458,8 @@ fib_forw_chain_type_from_fib_proto (fib_protocol_t proto)
 	return (FIB_FORW_CHAIN_TYPE_UNICAST_IP4);
     case FIB_PROTOCOL_IP6:
 	return (FIB_FORW_CHAIN_TYPE_UNICAST_IP6);
+    case FIB_PROTOCOL_DOMAIN:
+        return FIB_FORW_CHAIN_TYPE_UNICAST_IP4;
     case FIB_PROTOCOL_MPLS:
 	return (FIB_FORW_CHAIN_TYPE_MPLS_NON_EOS);
     }
@@ -847,6 +864,7 @@ void fib_prefix_increment (fib_prefix_t *pfx)
     case FIB_PROTOCOL_IP6:
         fib_prefix_ip6_addr_increment (pfx);
         break;
+    case FIB_PROTOCOL_DOMAIN:
     case FIB_PROTOCOL_MPLS:
         break;
     }

@@ -265,9 +265,11 @@ def check_dns(build, root, workers, daemon):
 
         # SniffHost chooses DIRECT. With override disabled the original
         # mapped name still drives the asynchronous Session connect.
-        mapped = CONFIG[CONFIG.index("dns:"):] + """sniffer:
+        mapped = CONFIG[CONFIG.index("dns:") :] + """sniffer:
   enable: true
-  force-dns-mapping: true
+  force-dns-mapping: false
+  force-domain: ["*.example"]
+  skip-dst-address: [198.18.0.0/15]
   sniff:
     HTTP: {ports: [8080], override-destination: false}
 rules:

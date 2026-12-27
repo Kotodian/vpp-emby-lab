@@ -44,7 +44,9 @@ def test(api, workers, capacity):
     peer = IP(src="198.51.100.9", dst="198.51.100.2")
     serial = 0
 
-    def configure(override=True, first=440, limit=8192, timeout=1000):
+    def configure(
+        override=True, first=440, limit=8192, timeout=1000, filters=(), tls=None
+    ):
         proto = dict(
             count=1,
             ports=[dict(first=first, last=450)] + [dict(first=0, last=0)] * 15,
@@ -57,12 +59,19 @@ def test(api, workers, capacity):
             timeout_ms=timeout,
             max_bytes=limit,
             http=proto,
-            tls=proto,
+            tls=proto if tls is None else dict(proto, override_destination=tls),
         )
-        check(api.mihomo_sniff_set(config=cfg))
+        check(
+            api.mihomo_sniff_set(config=cfg, count=len(filters), filters=list(filters))
+        )
         assert api.mihomo_sniff_set(config=dict(cfg, max_bytes=16385)).retval
         (reply,) = api.mihomo_sniff_dump()
-        assert reply.config.max_bytes == limit and reply.config.tls.ports[0].first == first
+        assert reply.count == len(filters)
+        assert (
+            reply.config.max_bytes == limit and reply.config.tls.ports[0].first == first
+        )
+
+        return cfg
 
     def send(packet, worker=0, upstream=False):
         nonlocal serial
@@ -85,7 +94,9 @@ def test(api, workers, capacity):
         cli(f"packet-generator capture pg{index} disable")
         return list(rdpcap(str(path))) if path.exists() else []
 
-    def exercise(parts, expected, *, delay=False, cancel=False, reload=False):
+    def exercise(
+        parts, expected, *, delay=False, cancel=False, reload=None, pinned=False
+    ):
         sport = 5000 + serial
         path = capture(1)
         send(source / TCP(sport=sport, dport=443, seq=100, flags="S"), worker=1)
@@ -101,7 +112,7 @@ def test(api, workers, capacity):
                 send(source / tcp / part, worker=1)  # TCP retransmission
                 assert not read(2, path)
                 if reload:
-                    configure(override=False)
+                    reload()
                 path = capture(2)
         if delay:
             assert not read(2, path)
@@ -125,6 +136,33 @@ def test(api, workers, capacity):
             send(peer / synack, upstream=True)
             payload = b"".join(bytes(p[TCP].payload) for p in read(2, path))
             assert payload == b"".join(parts), payload
+            if pinned:
+                # A new skip rule changes the next dial only. The established
+                # stream must continue with the same upstream tuple and seq.
+                configure(filters=[skip])
+                send(
+                    peer
+                    / TCP(
+                        sport=expected,
+                        dport=syn[TCP].sport,
+                        flags="A",
+                        seq=501,
+                        ack=(synack.ack + len(payload)) & 0xFFFFFFFF,
+                    ),
+                    upstream=True,
+                )
+                path = capture(2)
+                send(
+                    source
+                    / TCP(sport=sport, dport=443, seq=seq, ack=ack, flags="PA")
+                    / b"continued",
+                    worker=1,
+                )
+                (continued,) = read(2, path)
+                assert continued[TCP].sport == syn[TCP].sport
+                assert continued[TCP].dport == expected
+                assert continued[TCP].seq == (synack.ack + len(payload)) & 0xFFFFFFFF
+                assert bytes(continued[TCP].payload) == b"continued"
         check(api.sfdp_kill_session(is_all=True))
         deadline = time.monotonic() + 5
         while re.search(r"pairs [1-9]", cli("show mihomo session")) or list(
@@ -136,8 +174,46 @@ def test(api, workers, capacity):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         http = [b"GET / HTTP/1.1\r\nhOs", b"T:\tMedia.EXAMPLE.:443\r\n\r\nbody"]
-        configure()
-        exercise(http, 9002, reload=True)
+        skip = dict(kind=1, pattern="+.EXAMPLE", prefix="0.0.0.0/0")
+        rows = [
+            dict(kind=2, pattern=f"time.*.x{i}", prefix="0.0.0.0/0") for i in range(126)
+        ] + [dict(kind=3, prefix="2001:db8::/32"), skip]
+        cfg = configure(filters=rows)
+        for invalid in (
+            rows + [skip],
+            [dict(skip, kind=4)],
+            [dict(skip, prefix="192.0.2.0/24")],
+            [dict(skip, kind=3)],
+            [dict(skip, pattern="bad*.example")],
+            [dict(kind=3, prefix="198.51.100.1/24")],
+        ):
+            assert api.mihomo_sniff_set(
+                config=cfg, count=len(invalid), filters=invalid
+            ).retval
+        assert api.mihomo_sniff_set(
+            config=dict(cfg, enable=False), count=1, filters=[skip]
+        ).retval
+        (reply,) = api.mihomo_sniff_dump()
+        assert reply.count == 128 and reply.filters[-1].pattern == "+.EXAMPLE"
+        assert str(reply.filters[-2].prefix) == "2001:db8::/32"
+        exercise(http, 9000)
+
+        def replace_filters():
+            for index in range(65):
+                rule = dict(skip, pattern=f"host{index}.example")
+                check(api.mihomo_sniff_set(config=cfg, count=1, filters=[rule]))
+
+        # The final fragment uses the current skip list, while override
+        # remains the one captured when this session started.
+        exercise(http, 9002, reload=replace_filters, pinned=True)
+        exercise(http, 9000)
+        configure(filters=[dict(skip, pattern="*.example")])
+        exercise([hello()], 9000)
+        configure(override=False, tls=True)
+        exercise(http, 9000)
+        exercise([hello()], 9002)
+        configure(filters=[dict(skip, pattern=".media.example")])
+        exercise(http, 9002, reload=lambda: configure(override=False))
         exercise(http, 9000)
         configure()
         tls = hello()
@@ -145,7 +221,7 @@ def test(api, workers, capacity):
         exercise([b"\x01opaque"], 9000)
         exercise([b"GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n"], 9000)
         exercise([b"GET / HTTP/1.1\r\nHost: media.example\r\nHost: x\r\n\r\n"], 9000)
-        configure(timeout=200)
+        configure(timeout=200, filters=[skip])
         exercise([b"GET "], None, cancel=True)
         # Reuse the cancelled slot and cross its old deadline while waiting.
         configure()

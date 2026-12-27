@@ -724,7 +724,7 @@ accept_session (session_t *s)
 	  !sm->flow_domain (sfdp_mk_flow_index (p->flow_index, SFDP_FLOW_FORWARD), mapped))
 	set_domain (id, mapped);
       if (mihomo_sniff_start (&target->sniff, clib_net_to_host_u16 (p->pending.dport),
-			      target->domain_plus_one != 0))
+			      p->pending.dst, mihomo_session_final_domain (id)))
 	{
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
 	  sniff_arm (id);

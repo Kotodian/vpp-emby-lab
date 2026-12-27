@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <svm/svm_fifo.h>
+#include <vnet/ip/ip4_packet.h>
 
 #define MIHOMO_SNIFF_MAX 16384
 
@@ -27,7 +28,7 @@ typedef struct
   bool override_destination;
 } mihomo_sniff_result_t;
 
-bool mihomo_sniff_start (mihomo_sniff_t *state, u16 port, bool mapped);
+bool mihomo_sniff_start (mihomo_sniff_t *state, u16 port, ip4_address_t dst, const char *name);
 bool mihomo_sniff_poll (mihomo_sniff_t *state, svm_fifo_t *fifo, bool fin,
 			mihomo_sniff_result_t *meta);
 

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
 #include <mihomo_session/pair.h>
+#include <mihomo/policy/pattern.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
 #include <mihomo_session/sniff/sniff.h>
@@ -12,6 +13,40 @@
 
 static vl_api_mihomo_sniff_config_t config;
 static u8 *scratch;
+
+enum
+{
+  SKIP_DOMAIN = 1,
+  FORCE_DOMAIN,
+  SKIP_DST,
+  MAX_FILTERS = 128,
+};
+
+typedef vl_api_mihomo_sniff_filter_t filter_t;
+/* Publish one list under the setter's API barrier. Domain indices avoid
+   scanning unrelated filters on the SYN and on the final FIFO peek. */
+static filter_t filters[MAX_FILTERS];
+static u8 filter_count;
+typedef struct
+{
+  u8 count;
+  u8 indices[MAX_FILTERS];
+} domain_filters_t;
+static domain_filters_t force_domains, skip_domains;
+static struct
+{
+  u32 base, mask;
+} excluded[MAX_FILTERS];
+static u8 excluded_count;
+
+static bool
+domain_match (const domain_filters_t *list, const char *name)
+{
+  for (u32 i = 0; i < list->count; i++)
+    if (mihomo_pattern_matches (name, (const char *) filters[list->indices[i]].pattern))
+      return true;
+  return false;
+}
 
 enum
 {
@@ -51,21 +86,33 @@ matches (const vl_api_mihomo_sniff_protocol_t *proto, u16 port)
   return false;
 }
 
-__clib_export bool
-mihomo_sniff_enabled (u16 port, bool mapped)
+static bool
+eligible (ip4_address_t dst, const char *name)
 {
-  return config.enable && (mapped ? config.force_dns_mapping : config.parse_pure_ip) &&
-	 (matches (&config.http, port) || matches (&config.tls, port));
+  /* Restoring a Fake-IP leaves a host and no real destination IP. */
+  if (name)
+    return domain_match (&force_domains, name);
+  for (u32 i = 0; i < excluded_count; i++)
+    if ((dst.as_u32 & excluded[i].mask) == excluded[i].base)
+      return false;
+  return true;
+}
+
+__clib_export bool
+mihomo_sniff_enabled (u16 port, ip4_address_t dst, const char *name)
+{
+  return config.enable && (name || config.parse_pure_ip) &&
+	 (matches (&config.http, port) || matches (&config.tls, port)) && eligible (dst, name);
 }
 
 bool
-mihomo_sniff_start (mihomo_sniff_t *state, u16 port, bool mapped)
+mihomo_sniff_start (mihomo_sniff_t *state, u16 port, ip4_address_t dst, const char *name)
 {
-  if (!config.enable || !(mapped ? config.force_dns_mapping : config.parse_pure_ip))
+  if (!config.enable || (!name && !config.parse_pure_ip))
     return false;
   state->http = matches (&config.http, port);
   state->tls = matches (&config.tls, port);
-  if (!state->http && !state->tls)
+  if ((!state->http && !state->tls) || !eligible (dst, name))
     return false;
   state->override_http = config.http.override_destination;
   state->override_tls = config.tls.override_destination;
@@ -104,6 +151,13 @@ mihomo_sniff_poll (mihomo_sniff_t *state, svm_fifo_t *fifo, bool fin, mihomo_sni
       count (result == SNIFF_MORE && size == state->limit ? LIMIT : MISS);
       return true;
     }
+  if (domain_match (&skip_domains, meta->host))
+    {
+      meta->host[0] = 0;
+      meta->alpn_len = 0;
+      count (MISS);
+      return true;
+    }
   count (result == SNIFF_HTTP ? HTTP_HIT : TLS_HIT);
   if (meta->alpn_len)
     count (ALPN);
@@ -124,6 +178,48 @@ valid (const vl_api_mihomo_sniff_protocol_t *proto)
   return true;
 }
 
+static bool
+valid_filter (const filter_t *row)
+{
+  static const filter_t empty;
+  const vl_api_prefix_t *prefix = &row->prefix;
+  if (row->kind == SKIP_DOMAIN || row->kind == FORCE_DOMAIN)
+    return !memcmp (prefix, &empty.prefix, sizeof (*prefix)) && mihomo_pattern_valid (row->pattern);
+  if (row->kind != SKIP_DST || prefix->address.af > ADDRESS_IP6 ||
+      memcmp (row->pattern, empty.pattern, sizeof (row->pattern)))
+    return false;
+  u32 width = prefix->address.af == ADDRESS_IP4 ? 32 : 128;
+  if (prefix->len > width)
+    return false;
+  const u8 *bytes = (const u8 *) &prefix->address.un;
+  for (u32 bit = prefix->len; bit < width; bit++)
+    if (bytes[bit / 8] & (0x80 >> (bit % 8)))
+      return false;
+  return true;
+}
+
+static void
+replace_filters (const vl_api_mihomo_sniff_set_t *mp)
+{
+  filter_count = mp->count;
+  clib_memcpy_fast (filters, mp->filters, filter_count * sizeof (*filters));
+  force_domains.count = skip_domains.count = excluded_count = 0;
+  for (u32 i = 0; i < filter_count; i++)
+    {
+      const filter_t *row = &filters[i];
+      if (row->kind == FORCE_DOMAIN)
+	force_domains.indices[force_domains.count++] = i;
+      else if (row->kind == SKIP_DOMAIN)
+	skip_domains.indices[skip_domains.count++] = i;
+      else if (row->prefix.address.af == ADDRESS_IP4)
+	{
+	  u8 len = row->prefix.len;
+	  clib_memcpy_fast (&excluded[excluded_count].base, row->prefix.address.un.ip4, 4);
+	  excluded[excluded_count++].mask = len ? clib_host_to_net_u32 (~0u << (32 - len)) : 0;
+	}
+    }
+}
+
 static void
 vl_api_mihomo_sniff_set_t_handler (vl_api_mihomo_sniff_set_t *mp)
 {
@@ -134,13 +230,21 @@ vl_api_mihomo_sniff_set_t_handler (vl_api_mihomo_sniff_set_t *mp)
       next->max_bytes > MIHOMO_SNIFF_MAX ||
       (next->enable && (!next->timeout_ms || !next->max_bytes)))
     rv = VNET_API_ERROR_INVALID_VALUE;
-  else if (next->enable && mihomo_session_main.sniff_prepare)
+  else if (mp->count > MAX_FILTERS)
+    rv = VNET_API_ERROR_LIMIT_EXCEEDED;
+  else if (!next->enable && mp->count)
+    rv = VNET_API_ERROR_INVALID_VALUE;
+  for (u32 i = 0; !rv && i < mp->count; i++)
+    if (!valid_filter (&mp->filters[i]))
+      rv = VNET_API_ERROR_INVALID_VALUE;
+  if (!rv && next->enable && mihomo_session_main.sniff_prepare)
     rv = mihomo_session_main.sniff_prepare ();
   if (!rv)
     {
       if (next->enable && !scratch)
 	vec_validate_aligned (scratch, vlib_get_n_threads () * MIHOMO_SNIFF_MAX - 1,
 			      CLIB_CACHE_LINE_BYTES);
+      replace_filters (mp);
       config = *next;
     }
   REPLY_MACRO_END (VL_API_MIHOMO_SNIFF_SET_REPLY);
@@ -153,8 +257,13 @@ vl_api_mihomo_sniff_dump_t_handler (vl_api_mihomo_sniff_dump_t *mp)
   vl_api_mihomo_sniff_details_t *rmp;
   u32 context = mp->context;
   if (rp)
-    REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_SNIFF_DETAILS, rp, context,
-			      ({ rmp->config = config; }));
+    REPLY_MACRO_DETAILS5_END (
+      VL_API_MIHOMO_SNIFF_DETAILS, filter_count * sizeof (*filters), rp, context, ({
+	rmp->config = config;
+	rmp->count = filter_count;
+	if (rmp->count)
+	  clib_memcpy_fast (rmp->filters, filters, rmp->count * sizeof (*filters));
+      }));
 }
 
 #include <mihomo_session/sniff/mihomo_sniff.api.c>

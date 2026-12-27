@@ -99,9 +99,12 @@ def check_sniff(build, root, workers, daemon, xray):
         lab.network()
         config = initial + f"""sniffer:
   enable: true
+  override-destination: false
+  skip-dst-address: [192.0.2.0/24, '2001:db8::/32']
+  skip-domain: [+.push.apple.com]
   sniff:
     HTTP: {{ports: [{port}]}}
-    TLS: {{ports: [{port}]}}
+    TLS: {{ports: [{port}], override-destination: true}}
 """
         lab.configure(config)
         (item,) = lab.api.mihomo_sniff_dump()
@@ -117,16 +120,33 @@ def check_sniff(build, root, workers, daemon, xray):
             exchange(
                 lab, bridge, echo, 4101, tls, tls.index(DOMAIN.encode()) + 3, "tls"
             )
-            lab.configure(config.replace("MATCH,REJECT", "MATCH,media"))
+            # An HTTP Host selects the proxy but preserves the IP destination.
+            # The same port's TLS override sends the SNI to the proxy.
+            assert lab.count("sniff/override") == 1
+            fallback = config.replace("MATCH,REJECT", "MATCH,media")
+            lab.configure(fallback)
             partial = b"GET / HTTP/1.1\r\nHo"
             exchange(lab, bridge, echo, 4102, partial, len(partial), "timeout")
+            # A skipped SNI must reach MATCH, even with an earlier rejecting rule.
+            skipped = fallback.replace(
+                "DOMAIN-SUFFIX,example,media", "DOMAIN-SUFFIX,example,REJECT"
+            )
+            lab.configure(skipped.replace("+.push.apple.com", "+.example"))
+            exchange(
+                lab, bridge, echo, 4103, tls, tls.index(DOMAIN.encode()) + 3, "miss"
+            )
             assert lab.count("sniff/alpn") == 1
-            assert lab.count("sniff/override") == 2
-            assert lab.count("vless/opened") == lab.count("vless/closed") == 3
+            assert lab.count("sniff/override") == 1
+            assert lab.count("vless/opened") == lab.count("vless/closed") == 4
             drain(bridge, stats)
         finally:
             stats.segment.disconnect()
             bridge.close()
     log = trace.read_text()
     targets = re.findall(rf"accepted tcp:([^: ]+):{port} \[echo\]", log)
-    assert targets == [DOMAIN, DOMAIN, endpoint.TARGET], targets
+    assert targets == [
+        endpoint.TARGET,
+        DOMAIN,
+        endpoint.TARGET,
+        endpoint.TARGET,
+    ], targets

@@ -7,6 +7,7 @@ features:
   - Pass original destination metadata to the registered outbound
   - Peek bounded HTTP Host or TLS ClientHello SNI and first ALPN before TCP dial
   - Preserve Fake-IP names or apply per-protocol destination overrides
+  - Filter TCP inspection by mapped name, sniffed name and IPv4 destination prefix
   - Bound per-worker session pairs and resume FIFO transfer on dequeue
   - Propagate TCP half-close and cancel both endpoints on SFDP expiry
   - Pin up to eight selected dialer hops per pair with bounded Session FIFOs

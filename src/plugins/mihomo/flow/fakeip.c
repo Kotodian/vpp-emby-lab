@@ -672,7 +672,7 @@ mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t 
   domain_policy_t *policy = domain_policy_get (fib);
   if (policy)
     {
-      if (mihomo_should_sniff (policy, index, ip, true))
+      if (mihomo_should_sniff (policy, index, ip, mapping->name))
 	{
 	  mihomo_sniff_wait (index, fib);
 	  return forward (vm, node, b, index);

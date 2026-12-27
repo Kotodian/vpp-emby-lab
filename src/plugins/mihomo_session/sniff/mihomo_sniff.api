@@ -1,5 +1,18 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-option version = "1.0.0";
+option version = "2.0.0";
+import "vnet/ip/ip_types.api";
+
+/** Up to 128 filters per replacement. Kind 1 ignores a sniffed name,
+    2 forces inspection of an original mapped name, 3 excludes a destination
+    prefix before inspection. Only kind 3 uses prefix. Unused fields must
+    be zero and disabled configurations must have no filters. A pending
+    peek checks skip-domain at parse completion against the current list. */
+typedef mihomo_sniff_filter
+{
+  u8 kind;
+  string pattern[256];
+  vl_api_prefix_t prefix;
+};
 
 typedef mihomo_sniff_range
 {
@@ -16,8 +29,10 @@ typedef mihomo_sniff_protocol
 
 /** Inclusive TCP ranges. Zero count disables a protocol. On miss or
     timeout keep the policy-selected outbound and original destination.
-    New sessions snapshot the settings. parse_pure_ip selects raw IPs,
-    force_dns_mapping selects Fake-IP mappings. override_destination
+    New sessions snapshot protocol and timeout settings. parse_pure_ip
+    selects raw IPs subject to skip-dst-address. Fake-IP restores only a
+    name, so only force-domain selects it. force_dns_mapping is reserved
+    for real DNS mappings. override_destination
     replaces only the destination host, preserving the original port.
     When enabled timeout_ms is 1..5000 and max_bytes is 1..16384. */
 typedef mihomo_sniff_config
@@ -36,6 +51,8 @@ autoreply define mihomo_sniff_set
   u32 client_index;
   u32 context;
   vl_api_mihomo_sniff_config_t config;
+  u16 count;
+  vl_api_mihomo_sniff_filter_t filters[count];
 };
 
 define mihomo_sniff_dump
@@ -48,4 +65,6 @@ define mihomo_sniff_details
 {
   u32 context;
   vl_api_mihomo_sniff_config_t config;
+  u16 count;
+  vl_api_mihomo_sniff_filter_t filters[count];
 };

@@ -83,24 +83,48 @@ def check_logic(api, workers, capacity):
 
         # An earlier TCP action must forward the SYN before sniffing.
         ports = dict(count=1, ports=[dict(first=443, last=443)] + [{}] * 15)
-        ok(
-            api.mihomo_sniff_set(
-                config=dict(
-                    enable=True,
-                    parse_pure_ip=True,
-                    timeout_ms=1000,
-                    max_bytes=8192,
-                    tls=ports,
-                    http=ports,
-                )
-            )
+        config = dict(
+            enable=True,
+            parse_pure_ip=True,
+            force_dns_mapping=True,
+            timeout_ms=1000,
+            max_bytes=8192,
+            tls=ports,
+            http=ports,
         )
+        ok(api.mihomo_sniff_set(config=config))
         publish(
             [row(8, "allow", index=6), row(2), row(7, "deny")],
             [row(2, "deny", "example")],
         )
         send(packet(30, 4299, proto=TCP))
         receive(1, lambda p: p.id == 30 and p.dst == server)
+        # A raw IP in the exclusion prefix must retain the forwarded SYN.
+        filters = [
+            dict(kind=3, prefix="203.0.113.0/24"),
+            dict(kind=3, prefix="198.18.0.0/15"),
+            dict(kind=2, pattern="force.*.example", prefix="0.0.0.0/0"),
+        ]
+        ok(api.mihomo_sniff_set(config=config, count=len(filters), filters=filters))
+        publish([row(2), row(7, "allow")], [row(2, "deny", "example")])
+        send(packet(35, 4310, proto=TCP))
+        receive(1, lambda p: p.id == 35 and p.dst == server and p[TCP].flags == "S")
+
+        # Restored Fake-IP names have no DstIP. Only force-domain can take
+        # the SYN, even with force-dns-mapping and a synthetic prefix filter.
+        ordinary = allocate("ordinary.example", 52)
+        forced = allocate("force.media.example", 53)
+        send(
+            [
+                packet(36, 4311, dst=ordinary, proto=TCP),
+                packet(37, 4312, dst=forced, proto=TCP),
+            ]
+        )
+        receive(2, lambda p: TCP in p and p.src == forced and p[TCP].flags == "SA")
+        assert not any(
+            TCP in p and p[IP].src == ordinary and p[TCP].flags == "SA"
+            for p in packets(2)
+        )
         ok(api.mihomo_sniff_set(config=dict(enable=False, http=ports, tls=ports)))
 
         # The greatest start below .9 is .8/32, covered by an earlier /24.

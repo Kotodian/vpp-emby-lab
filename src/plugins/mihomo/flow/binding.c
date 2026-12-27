@@ -190,7 +190,7 @@ VLIB_NODE_FN (mihomo_output_node)
 	  u32 table = session->keys[SFDP_SESSION_KEY_PRIMARY].key4.context_id;
 	  domain_policy_t *policy = domain_policy_get (fib_table_find (FIB_PROTOCOL_IP4, table));
 	  if (policy && dpo_id_is_valid (&mihomo_main.sniff_dpo) &&
-	      mihomo_should_sniff (policy, index, ip, false))
+	      mihomo_should_sniff (policy, index, ip, 0))
 	    {
 	      mihomo_sniff_wait (index, policy->fib);
 	      nexts[i] = mihomo_forward_outbound (vm, node, b, index, INDEX_INVALID);

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_dns/fakeip/fakeip.h>
+#include <mihomo/policy/pattern.h>
 #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
@@ -250,40 +251,11 @@ mihomo_fakeip_lookup (u32 table_id, ip4_address_t address, mihomo_fakeip_result_
 }
 
 static bool
-matches (const char *name, const char *pattern)
-{
-  bool inclusive = pattern[0] == '+';
-  bool suffix = inclusive || pattern[0] == '.';
-  pattern += inclusive ? 2 : suffix;
-  const char *end = name + strlen (name);
-  const char *last = pattern + strlen (pattern);
-  /* Match right to left so each '*' consumes exactly one nonempty label. */
-  while (true)
-    {
-      const char *label = end;
-      const char *part = last;
-      while (label > name && label[-1] != '.')
-	label--;
-      while (part > pattern && part[-1] != '.')
-	part--;
-      if (end == label ||
-	  (*part != '*' && (end - label != last - part || strncasecmp (label, part, last - part))))
-	return false;
-      if (part == pattern)
-	return label == name ? inclusive || !suffix : suffix;
-      if (label == name)
-	return false;
-      end = label - 1;
-      last = part - 1;
-    }
-}
-
-static bool
 bypass (mapping_t *m, const char *name)
 {
   filter_t *filter;
   vec_foreach (filter, m->filters)
-    if (matches (name, (char *) filter->pattern))
+    if (mihomo_pattern_matches (name, (char *) filter->pattern))
       return !m->cfg.whitelist;
   return m->cfg.whitelist;
 }
@@ -501,44 +473,6 @@ mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, 
 }
 
 static bool
-valid_filter (const u8 *pattern)
-{
-  u32 length = strnlen ((const char *) pattern, 256);
-  if (!length || length == 256)
-    return false;
-  for (u32 i = length + 1; i < 256; i++)
-    if (pattern[i])
-      return false;
-  u32 start = 0;
-  if (*pattern == '+')
-    {
-      if (pattern[1] != '.')
-	return false;
-      start++;
-    }
-  if (pattern[start] == '.')
-    start++;
-  if (length - start > 253)
-    return false;
-  for (u32 i = start; i <= length; i++)
-    {
-      u8 c = pattern[i];
-      if (!c || c == '.')
-	{
-	  if (i == start || i - start > 63 || pattern[start] == '-' || pattern[i - 1] == '-')
-	    return false;
-	  start = i + 1;
-	}
-      else if (c == '*' && i == start && (!pattern[i + 1] || pattern[i + 1] == '.'))
-	continue;
-      else if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') &&
-	       c != '-')
-	return false;
-    }
-  return true;
-}
-
-static bool
 overlap (u32 base, u8 len)
 {
   ip_lookup_main_t *lm = &ip4_main.lookup_main;
@@ -602,7 +536,7 @@ configure (vl_api_mihomo_fakeip_config_t *mp)
   if ((base & (size - 1)) || cfg->capacity > size - 5 || overlap (base, cfg->prefix_len))
     return VNET_API_ERROR_INVALID_VALUE;
   for (u32 i = 0; i < mp->count; i++)
-    if (!valid_filter (mp->filters[i].pattern))
+    if (!mihomo_pattern_valid (mp->filters[i].pattern))
       return VNET_API_ERROR_INVALID_VALUE;
   bool resize = m && (m->base != base || m->cfg.prefix_len != cfg->prefix_len ||
 		      m->cfg.capacity != cfg->capacity);

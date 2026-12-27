@@ -112,7 +112,7 @@ typedef struct
   /* Each SFDP session owner writes its own outbound slot. */
   mihomo_flow_binding_t *bindings;
   dpo_id_t sniff_dpo;
-  bool (*sniff_enabled) (u16 port, bool mapped);
+  bool (*sniff_enabled) (u16 port, ip4_address_t dst, const char *name);
   /* Keep lifecycle refs unnamed and private to avoid stats segment resets.
      SFDP owners update their own row. Read totals under the worker barrier. */
   vlib_simple_counter_main_t flow_refs;

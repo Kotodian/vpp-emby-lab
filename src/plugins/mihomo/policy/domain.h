@@ -139,7 +139,7 @@ int ruleset_get (vl_api_mihomo_ruleset_get_t *mp, vl_api_mihomo_ruleset_get_repl
    byte counts are added once per allocation. */
 /* Heap-backed bihash allocates its first chunk even for a single key. */
 #define RULESET_INDEX_BYTES  (128ULL << 10)
-#define RULESET_DOMAIN_BYTES 400ULL
+#define RULESET_DOMAIN_BYTES (400ULL + 2 * sizeof (vlib_counter_t) * vlib_num_workers ())
 #define RULESET_POLICY_BYTES 32ULL
 #define RULESET_ACTION_BYTES 128ULL
 #define RULESET_FIB_BYTES    768ULL

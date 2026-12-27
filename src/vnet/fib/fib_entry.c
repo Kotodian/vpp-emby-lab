@@ -1749,7 +1749,9 @@ fib_entry_module_init (void)
 void
 fib_entry_pool_alloc (uword size)
 {
-  pool_alloc(fib_entry_pool, size);
+  /* Reuse vacant indices when reserving room for a bulk import. */
+  if (size > pool_free_elts (fib_entry_pool))
+    pool_alloc (fib_entry_pool, size + pool_elts (fib_entry_pool) - pool_len (fib_entry_pool));
 }
 
 fib_route_path_t *

@@ -56,6 +56,29 @@ domain_fib_walk (u32 fi, fib_table_walk_fn_t fn, void *ctx)
       break;
 }
 
+/* Dense bulk install under the worker barrier. Grow both per-worker
+   stats vectors once for the new load balances, reusing free LB indices. */
+void
+domain_fib_reserve (u32 fi, u32 count)
+{
+  domain_fib_t *fib = domain_fib_get (fi);
+  u32 used = vec_len (fib->entries);
+  if (count <= used)
+    return;
+  vec_validate_init_empty (fib->entries, count - 1, FIB_NODE_INDEX_INVALID);
+  vec_validate_init_empty_aligned (fib->lbs, count - 1, INDEX_INVALID, CLIB_CACHE_LINE_BYTES);
+  u32 growth = count - used;
+  fib_entry_pool_alloc (growth);
+  u32 last = pool_elts (load_balance_pool) + growth - 1;
+  if (last >= vec_len (load_balance_pool))
+    {
+      if (growth > pool_free_elts (load_balance_pool))
+        load_balance_pool_alloc (last + 1 - pool_len (load_balance_pool));
+      vlib_validate_combined_counter (&load_balance_main.lbm_to_counters, last);
+      vlib_validate_combined_counter (&load_balance_main.lbm_via_counters, last);
+    }
+}
+
 /* Installation contributes a stable LB before the control-plane insert.
    Back-walks update that LB in place, just as for an IPv4 FIB. */
 void

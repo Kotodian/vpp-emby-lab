@@ -285,6 +285,7 @@ publish_table (domain_table_t *t)
       vec_validate_aligned (domain_tables, fi, CLIB_CACHE_LINE_BYTES);
     }
   domain_table_t old = domain_tables[fi];
+  domain_fib_reserve (fi, vec_len (t->groups));
   domain_fib_t *fib = domain_fib_get (fi);
   domain_tables[fi] = *t;
   fib->index = t->index;

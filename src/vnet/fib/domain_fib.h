@@ -113,6 +113,7 @@ typedef struct
   u32 best; /* Initialized to the fallback rank. */
 } domain_fib_query_t;
 
+__clib_export void domain_fib_reserve (u32 fi, u32 count);
 __clib_export void domain_fib_lookup_batch (domain_fib_query_t *queries, u32 count);
 __clib_export domain_fib_index_t *domain_fib_index_alloc (u32 count);
 __clib_export void domain_fib_index_free (domain_fib_index_t *index);

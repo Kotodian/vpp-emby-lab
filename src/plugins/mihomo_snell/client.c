@@ -97,18 +97,19 @@ initialize (void)
 }
 
 static int
-configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
+configure (snell_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4_address_t server,
+	   u16 port, u8 mode, u8 psk_len, u8 *psk, u8 userkey_len, u8 *userkey)
 {
-  const char *name = (const char *) mp->name;
-  u32 n = strnlen (name, sizeof (mp->name));
-  if (!n || n == sizeof (mp->name))
+  const char *name = (const char *) key;
+  u32 n = strnlen (name, sizeof (next->name));
+  if (!n || n == sizeof (next->name))
     return VNET_API_ERROR_INVALID_VALUE;
-  for (u32 i = n + 1; i < sizeof (mp->name); i++)
-    if (mp->name[i])
+  for (u32 i = n + 1; i < sizeof (next->name); i++)
+    if (key[i])
       return VNET_API_ERROR_INVALID_VALUE;
-  uword *index = snell_main.flows ? mhash_get (&snell_main.config_by_name, mp->name) : 0;
+  uword *index = snell_main.flows ? mhash_get (&snell_main.config_by_name, key) : 0;
   snell_config_t *old = index ? pool_elt_at_index (snell_main.configs, *index) : 0;
-  if (!mp->is_add)
+  if (!is_add)
     {
       if (!old)
 	return 0;
@@ -116,27 +117,30 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
       if (!rv)
 	{
 	  explicit_bzero (old, sizeof (*old));
-	  mhash_unset (&snell_main.config_by_name, mp->name, 0);
+	  mhash_unset (&snell_main.config_by_name, key, 0);
 	  pool_put (snell_main.configs, old);
 	}
       return rv;
     }
-  ip4_address_decode (mp->server, &next->server);
+  ip4_address_decode (server, &next->server);
   if (!next->server.as_u32 || ip4_address_is_multicast (&next->server) ||
-      ip4_address_is_global_broadcast (&next->server) || !mp->port || mp->mode > 1 ||
-      mp->psk_len < 12)
+      ip4_address_is_global_broadcast (&next->server) || !port || mode > 1 || psk_len < 12)
     return VNET_API_ERROR_INVALID_VALUE;
-  next->port = clib_host_to_net_u16 (mp->port);
-  next->mode = mp->mode;
-  next->psk_len = mp->psk_len;
-  next->userkey_len = mp->userkey_len;
-  clib_memcpy_fast (next->name, mp->name, n);
-  clib_memcpy_fast (next->psk, mp->psk, next->psk_len);
-  clib_memcpy_fast (next->userkey, mp->userkey, next->userkey_len);
-  if (old && old->server.as_u32 == next->server.as_u32 && old->port == next->port &&
-      old->mode == next->mode && old->psk_len == next->psk_len &&
-      old->userkey_len == next->userkey_len && !memcmp (old->psk, next->psk, next->psk_len) &&
-      !memcmp (old->userkey, next->userkey, next->userkey_len))
+  next->port = clib_host_to_net_u16 (port);
+  next->mode = mode;
+  next->psk_len = psk_len;
+  next->userkey_len = userkey_len;
+  clib_memcpy_fast (next->name, key, n);
+  clib_memcpy_fast (next->psk, psk, next->psk_len);
+  clib_memcpy_fast (next->userkey, userkey, next->userkey_len);
+  bool equal = old && old->server.as_u32 == next->server.as_u32 && old->port == next->port &&
+	       old->mode == next->mode && old->psk_len == next->psk_len &&
+	       old->userkey_len == next->userkey_len &&
+	       !memcmp (old->psk, next->psk, next->psk_len) &&
+	       !memcmp (old->userkey, next->userkey, next->userkey_len);
+  if (matches)
+    *matches = equal;
+  if (matches || equal)
     return 0;
   int rv = initialize ();
   if (rv)
@@ -152,7 +156,7 @@ configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
   else if (!old)
     pool_put (snell_main.configs, cfg);
   if (!rv && !old)
-    mhash_set (&snell_main.config_by_name, mp->name, cfg - snell_main.configs, 0);
+    mhash_set (&snell_main.config_by_name, key, cfg - snell_main.configs, 0);
   return rv;
 }
 
@@ -161,11 +165,26 @@ vl_api_mihomo_snell_add_del_t_handler (vl_api_mihomo_snell_add_del_t *mp)
 {
   vl_api_mihomo_snell_add_del_reply_t *rmp;
   snell_config_t next = {};
-  int rv = configure (mp, &next);
+  int rv = configure (&next, mp->is_add, 0, mp->name, mp->server, mp->port, mp->mode, mp->psk_len,
+		      mp->psk, mp->userkey_len, mp->userkey);
   explicit_bzero (&next, sizeof (next));
   explicit_bzero (mp->psk, sizeof (mp->psk));
   explicit_bzero (mp->userkey, sizeof (mp->userkey));
   REPLY_MACRO_END (VL_API_MIHOMO_SNELL_ADD_DEL_REPLY);
+}
+
+static void
+vl_api_mihomo_snell_matches_t_handler (vl_api_mihomo_snell_matches_t *mp)
+{
+  vl_api_mihomo_snell_matches_reply_t *rmp;
+  snell_config_t next = {};
+  bool matches = false;
+  int rv = configure (&next, true, &matches, mp->name, mp->server, mp->port, mp->mode, mp->psk_len,
+		      mp->psk, mp->userkey_len, mp->userkey);
+  explicit_bzero (&next, sizeof (next));
+  explicit_bzero (mp->psk, sizeof (mp->psk));
+  explicit_bzero (mp->userkey, sizeof (mp->userkey));
+  REPLY_MACRO2_END (VL_API_MIHOMO_SNELL_MATCHES_REPLY, ({ rmp->matches = matches; }));
 }
 
 static void
@@ -208,6 +227,7 @@ snell_api_init (vlib_main_t *vm)
 {
   snell_main.msg_id_base = setup_message_id_table ();
   my_api_main->msg_data[snell_main.msg_id_base + VL_API_MIHOMO_SNELL_ADD_DEL].trace_enable = 0;
+  my_api_main->msg_data[snell_main.msg_id_base + VL_API_MIHOMO_SNELL_MATCHES].trace_enable = 0;
   return 0;
 }
 

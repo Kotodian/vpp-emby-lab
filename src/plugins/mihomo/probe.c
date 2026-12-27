@@ -322,11 +322,8 @@ done:
 }
 
 static void
-dispatch (void *arg)
+dispatch (probe_t *p)
 {
-  probe_t *p = by_tag (pointer_to_uword (arg));
-  if (!p || p->state)
-    return;
   if (p->proxy)
     {
       if (vless->open (&p->endpoint, p->tag, proxy_io))
@@ -369,11 +366,8 @@ dispatch (void *arg)
 }
 
 static void
-close_owner (void *arg)
+close_owner (probe_t *p)
 {
-  probe_t *p = by_tag (pointer_to_uword (arg));
-  if (!p)
-    return;
   if (p->proxy)
     {
       if (p->session != SESSION_INVALID_HANDLE)
@@ -388,6 +382,47 @@ close_owner (void *arg)
   clib_atomic_store_rel_n (&p->closing, 0);
 }
 
+/* One pending bit per slot and command. Dispatch is withdrawn under the
+   barrier before slot reuse. Close pins the slot until the owner acks it. */
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cache0);
+  u32 start, close;
+} probe_commands_t;
+
+STATIC_ASSERT (PROBE_LIMIT <= 32, "probe command bitmap");
+static probe_commands_t *commands;
+static vlib_node_registration_t probe_owner_node;
+
+VLIB_NODE_FN (probe_owner_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  probe_commands_t *cmd = &commands[vm->thread_index];
+  u32 close = clib_atomic_swap_acq_n (&cmd->close, 0);
+  u32 start = clib_atomic_swap_acq_n (&cmd->start, 0);
+  uword slot;
+  foreach_set_bit_index (slot, close)
+    close_owner (&jobs[slot]);
+  foreach_set_bit_index (slot, start)
+    dispatch (&jobs[slot]);
+  return 0;
+}
+
+VLIB_REGISTER_NODE (probe_owner_node, static) = {
+  .name = "mihomo-probe-owner",
+  .type = VLIB_NODE_TYPE_SCHED,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
+
+static void
+schedule_owner (probe_t *p, u32 owner, bool close)
+{
+  probe_commands_t *cmd = &commands[owner];
+  u32 *pending = close ? &cmd->close : &cmd->start;
+  clib_atomic_fetch_or (pending, 1u << (p - jobs));
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (owner), probe_owner_node.index);
+}
+
 /* Called under the barrier. Pending dials may still deliver a tagged
    callback after cancellation. A stale READY releases its own stream. */
 static void
@@ -395,12 +430,12 @@ stop_probe (probe_t *p, u32 state)
 {
   if (p->state)
     return;
+  commands[transport_cl_thread ()].start &= ~(1u << (p - jobs));
   finish (p, state, 0);
   if (p->session != SESSION_INVALID_HANDLE)
     {
       p->closing = 1;
-      session_send_rpc_evt_to_thread_force (session_thread_from_handle (p->session), close_owner,
-					    uword_to_pointer (p->tag, void *));
+      schedule_owner (p, session_thread_from_handle (p->session), true);
     }
   else if (p->half_open != SESSION_INVALID_HANDLE)
     {
@@ -463,8 +498,7 @@ probe_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *frame)
 	  if (!state && !p->consumed && now < p->deadline)
 	    {
 	      if (clib_atomic_swap_acq_n (&p->dispatch, 0))
-		session_send_rpc_evt_to_thread_force (transport_cl_thread (), dispatch,
-						      uword_to_pointer (p->tag, void *));
+		schedule_owner (p, transport_cl_thread (), false);
 	      continue;
 	    }
 	  if (state && p->outbound == INDEX_INVALID && !p->consumed &&
@@ -527,7 +561,10 @@ start_probe (vl_api_mihomo_probe_start_t *mp)
       return VNET_API_ERROR_LIMIT_EXCEEDED;
     }
   if (!jobs)
-    vec_validate_aligned (jobs, PROBE_LIMIT - 1, CLIB_CACHE_LINE_BYTES);
+    {
+      vec_validate_aligned (jobs, PROBE_LIMIT - 1, CLIB_CACHE_LINE_BYTES);
+      vec_validate_aligned (commands, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
+    }
   probe_t *p = jobs;
   while (p->id)
     p++;

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run with the VPP build directory and a local Xray executable."""
 
+from itertools import product
 import select
 import sys
 import tempfile
@@ -17,13 +18,15 @@ from run import Bridges, instance, peer
 
 
 class Direct(peer.Peer):
+    respond = True
+
     def process(self):
         self.buf += self.rx.read()
-        if b"\r\n\r\n" in self.buf:
+        if self.respond and b"\r\n\r\n" in self.buf:
             self.tx.write(b"HTTP/1.1 599 Unavailable\r\nContent-Length: 0\r\n\r\n")
 
 
-def exercise(api, root, workers, echo, upstream, proxy):
+def exercise(api, root, workers, echo, upstream, proxy, cancel_connected=False):
     def cli(command):
         reply = api.cli_inband(cmd=command)
         check(reply)
@@ -43,6 +46,7 @@ def exercise(api, root, workers, echo, upstream, proxy):
     else:
         check(api.mihomo_outbound_add_del(is_add=True, name="local", action=1))
         bridge = Direct(root, "ok", cli, worker)
+        bridge.respond = not cancel_connected
         cli(f"packet-generator capture pg0 pcap {bridge.capture}")
         port = 443
 
@@ -85,12 +89,35 @@ def exercise(api, root, workers, echo, upstream, proxy):
         if connection and select.select([connection], [], [], 0)[0]:
             data = connection.recv(4096)
             request += data
-            if data and b"\r\n\r\n" in request:
+            if not cancel_connected and data and b"\r\n\r\n" in request:
                 connection.sendall(
                     b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
                 )
 
+    stats = VPPStats(str(root / "stats.sock"))
+    stats.connect()
+
+    def counters():
+        stats.refresh()
+        return stats.dump(stats.ls("/mihomo/probe/"))
+
     try:
+        if cancel_connected:
+            # Wait for a live Session so cancellation requires an owner close.
+            def received():
+                pump()
+                return b"\r\n\r\n" in (request if proxy else bridge.buf)
+
+            wait_for(received)
+            check(api.mihomo_probe_cancel(id=1))
+            assert wait(1).state == 4
+            wait_for(lambda: counters()["/mihomo/probe/current"] == 0)
+            assert counters()["/mihomo/probe/cancelled"] == 1
+            check(start(1))
+            check(api.mihomo_probe_cancel(id=1))
+            assert wait(1).state == 4
+            wait_for(lambda: counters()["/mihomo/probe/current"] == 0)
+            return
         reply = wait(1, pump)
         if not proxy:
             request = bridge.buf
@@ -122,14 +149,6 @@ def exercise(api, root, workers, echo, upstream, proxy):
                 time.sleep(0.03)
             finally:
                 client.disconnect()
-            stats = VPPStats(str(root / "stats.sock"))
-            stats.connect()
-            stats.refresh()
-
-            def counters():
-                stats.refresh()
-                return stats.dump(stats.ls("/mihomo/probe/"))
-
             wait_for(lambda: counters()["/mihomo/probe/current"] == 0)
             counts = counters()
             print(counts, flush=True)
@@ -152,12 +171,11 @@ def exercise(api, root, workers, echo, upstream, proxy):
 
 if __name__ == "__main__":
     build, binary = [Path(arg).resolve() for arg in sys.argv[1:]]
-    for workers in (0, 2):
-        for proxy in (False, True):
-            with tempfile.TemporaryDirectory(dir=build) as tmp:
-                root = Path(tmp)
-                with endpoint(root, binary, root / "trace") as (
-                    echo,
-                    upstream,
-                ), instance(build, root, workers) as api:
-                    exercise(api, root, workers, echo, upstream, proxy)
+    for workers, proxy, cancel in product((0, 2), (False, True), (False, True)):
+        with tempfile.TemporaryDirectory(dir=build) as tmp:
+            root = Path(tmp)
+            with endpoint(root, binary, root / "trace") as (
+                echo,
+                upstream,
+            ), instance(build, root, workers) as api:
+                exercise(api, root, workers, echo, upstream, proxy, cancel)

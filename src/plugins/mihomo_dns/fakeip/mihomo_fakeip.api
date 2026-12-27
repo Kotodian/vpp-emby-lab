@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-option version = "0.1.0";
+option version = "0.2.0";
 import "vnet/ip/ip_types.api";
 
 typedef mihomo_fakeip_pool
@@ -47,4 +47,45 @@ define mihomo_fakeip_details
   vl_api_mihomo_fakeip_pool_t pool;
   u8 count;
   vl_api_mihomo_fakeip_filter_t filter;
+};
+
+/** Remaining lifetime includes grace. Names are canonical lower-case
+    DNS names without a trailing dot. */
+typedef mihomo_fakeip_lease
+{
+  vl_api_ip4_address_t address;
+  string name[254];
+  u32 remaining_ms;
+};
+
+/** Start at cursor zero. Read up to 64 active leases, scanning at most
+    1024 slots. Continue even on empty pages until next_cursor is zero.
+    Each page reflects the live pool at the time of the request. */
+dont_trace define mihomo_fakeip_leases_get
+{
+  u32 client_index;
+  u32 context;
+  u32 table_id;
+  u32 cursor;
+};
+
+dont_trace define mihomo_fakeip_leases_get_reply
+{
+  u32 context;
+  i32 retval;
+  u32 next_cursor;
+  u16 count;
+  vl_api_mihomo_fakeip_lease_t leases[count];
+};
+
+/** Restore 1..64 unique leases into a configured pool before enabling
+    interception. Reject the whole page on invalid rows or conflicts.
+    Existing live matches are no-ops and never extend the deadline. */
+dont_trace autoreply define mihomo_fakeip_restore
+{
+  u32 client_index;
+  u32 context;
+  u32 table_id;
+  u16 count;
+  vl_api_mihomo_fakeip_lease_t leases[count];
 };

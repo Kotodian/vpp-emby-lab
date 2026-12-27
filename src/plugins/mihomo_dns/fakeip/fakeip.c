@@ -21,6 +21,7 @@ typedef vl_api_mihomo_fakeip_filter_t filter_t;
 typedef struct
 {
   u32 state;
+  u32 prev_free;
   union
   {
     u64 until_ms;
@@ -57,7 +58,7 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (writer);
   uword *by_name;
   filter_t *filters;
-  u32 next_unused, free_head;
+  u32 high_water, free_head;
   u64 page_bytes;
 } mapping_t;
 STATIC_ASSERT_SIZEOF (mapping_t, 2 * CLIB_CACHE_LINE_BYTES);
@@ -99,7 +100,7 @@ domain_equal (hash_t *h, uword a, uword b)
 }
 
 static uword *by_table;
-static vlib_node_registration_t expiry_node, release_node;
+static vlib_node_registration_t expiry_node, release_node, lease_node;
 static vlib_simple_counter_main_t pins, unpins;
 
 /* A reference surviving expiry replaces the timer with a single last-release
@@ -296,11 +297,16 @@ retire (mapping_t *m, slot_t *s)
       vec_free (page->records);
       vlib_set_simple_counter (&name_bytes, owner (), m - mappings, m->page_bytes);
     }
+  s->prev_free = ~0u;
   s->next_free = m->free_head;
+  if (m->free_head != ~0u)
+    m->slots[m->free_head].prev_free = index;
   m->free_head = index;
   u32 used = __atomic_sub_fetch (&m->used, 1, __ATOMIC_RELEASE);
   vlib_set_simple_counter (&in_use, owner (), m - mappings, used);
   count (m, expired);
+  if (!used)
+    m->high_water = 0;
   if (!used && !m->enabled)
     {
       u32 id = m->cfg.table_id;
@@ -407,6 +413,45 @@ VLIB_REGISTER_NODE (expiry_node, static) = {
   .state = VLIB_NODE_STATE_INTERRUPT,
 };
 
+static hash_pair_t *
+find_name (mapping_t *m, const char *name)
+{
+  clib_memcpy (probe_name, name, strlen (name) + 1);
+  return hash_get_pair (m->by_name, ~0u);
+}
+
+static void
+publish (mapping_t *m, u32 index, const char *name, u64 deadline)
+{
+  slot_t *s = &m->slots[index];
+  if (s->prev_free == ~0u)
+    m->free_head = s->next_free;
+  else
+    m->slots[s->prev_free].next_free = s->next_free;
+  if (s->next_free != ~0u)
+    m->slots[s->next_free].prev_free = s->prev_free;
+  m->high_water = clib_max (m->high_water, index + 1);
+  name_page_t *page = &m->pages[index / PAGE_NAMES];
+  if (!page->live++)
+    {
+      u32 count = clib_min (PAGE_NAMES, m->cfg.capacity - (index / PAGE_NAMES) * PAGE_NAMES);
+      vec_validate_aligned (page->records, count - 1, CLIB_CACHE_LINE_BYTES);
+      m->page_bytes += vec_mem_size (page->records);
+      vlib_set_simple_counter (&name_bytes, owner (), m - mappings, m->page_bytes);
+    }
+  /* The read API exports the entire fixed-width field, including padding. */
+  char *key = record (m, index)->name;
+  clib_memset (key, 0, sizeof (record (m, index)->name));
+  clib_memcpy (key, name, strlen (name));
+  hash_set1 (m->by_name, index);
+  arm (m, index, deadline);
+  __atomic_store_n (&s->until_ms, deadline, __ATOMIC_RELAXED);
+  __atomic_store_n (&s->state, SLOT_LIVE, __ATOMIC_RELEASE);
+  u32 used = __atomic_add_fetch (&m->used, 1, __ATOMIC_RELEASE);
+  vlib_set_simple_counter (&in_use, owner (), m - mappings, used);
+  count (m, allocated);
+}
+
 int
 mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, u32 *ttl)
 {
@@ -422,8 +467,7 @@ mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, 
     }
   u64 now = now_ms ();
   u64 deadline = now + 1000ULL * (m->cfg.ttl + m->cfg.grace);
-  clib_memcpy (probe_name, name, strlen (name) + 1);
-  hash_pair_t *hit = hash_get_pair (m->by_name, ~0u);
+  hash_pair_t *hit = find_name (m, name);
   u32 index;
   if (hit)
     {
@@ -440,32 +484,8 @@ mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, 
 	  count (m, full);
 	  return m->cfg.fallback ? 1 : VNET_API_ERROR_LIMIT_EXCEEDED;
 	}
-      if (m->free_head != ~0u)
-	{
-	  index = m->free_head;
-	  m->free_head = m->slots[index].next_free;
-	}
-      else
-	index = m->next_unused++;
-      slot_t *s = &m->slots[index];
-      name_page_t *page = &m->pages[index / PAGE_NAMES];
-      if (!page->live++)
-	{
-	  u32 count = clib_min (PAGE_NAMES, m->cfg.capacity - (index / PAGE_NAMES) * PAGE_NAMES);
-	  vec_validate_aligned (page->records, count - 1, CLIB_CACHE_LINE_BYTES);
-	  m->page_bytes += vec_mem_size (page->records);
-	  vlib_set_simple_counter (&name_bytes, owner (), m - mappings, m->page_bytes);
-	}
-      char *key = record (m, index)->name;
-      clib_memset (key, 0, 254);
-      clib_memcpy (key, name, strlen (name));
-      hash_set1 (m->by_name, index);
-      arm (m, index, deadline);
-      __atomic_store_n (&s->until_ms, deadline, __ATOMIC_RELAXED);
-      __atomic_store_n (&s->state, SLOT_LIVE, __ATOMIC_RELEASE);
-      u32 used = __atomic_add_fetch (&m->used, 1, __ATOMIC_RELEASE);
-      vlib_set_simple_counter (&in_use, owner (), m - mappings, used);
-      count (m, allocated);
+      index = m->free_head;
+      publish (m, index, name, deadline);
     }
   address->as_u32 = clib_host_to_net_u32 (m->base + 4 + index);
   *ttl = m->cfg.ttl;
@@ -585,7 +605,15 @@ configure (vl_api_mihomo_fakeip_config_t *mp)
       vlib_set_simple_counter (&slot_bytes, owner (), m - mappings,
 			       vec_mem_size (m->slots) + vec_mem_size (m->pages));
       m->base = base;
-      m->free_head = ~0u;
+      /* Keep the ordinary allocation order while allowing a restored
+	 address to be unlinked in constant time, even in a sparse pool. */
+      m->free_head = 0;
+      for (u32 i = 0; i < cfg->capacity; i++)
+	{
+	  m->slots[i].prev_free = i - 1;
+	  m->slots[i].next_free = i + 1;
+	}
+      m->slots[cfg->capacity - 1].next_free = ~0u;
       m->by_name = hash_create2 (0, m - mappings, 0, domain_sum, domain_equal, 0, 0);
       hash_set (by_table, cfg->table_id, m - mappings);
     }
@@ -623,6 +651,222 @@ vl_api_mihomo_fakeip_dump_t_handler (vl_api_mihomo_fakeip_dump_t *mp)
 				  }));
 }
 
+typedef vl_api_mihomo_fakeip_lease_t lease_t;
+
+typedef struct
+{
+  u32 client_index, context, table_id, cursor;
+  int rv;
+  bool restore;
+  u16 count;
+  lease_t leases[64];
+} lease_page_t;
+
+static int
+read_leases (mapping_t *m, lease_page_t *page)
+{
+  u32 i = page->cursor;
+  page->cursor = 0;
+  if (i >= m->cfg.capacity)
+    return VNET_API_ERROR_INVALID_VALUE;
+  if (!m->used)
+    return 0;
+
+  u64 now = now_ms ();
+  u32 end = clib_min (i + 1024, m->high_water);
+  while (i < end && page->count < ARRAY_LEN (page->leases))
+    {
+      if (!m->pages[i / PAGE_NAMES].live)
+	{
+	  i = clib_min (end, (i / PAGE_NAMES + 1) * PAGE_NAMES);
+	  continue;
+	}
+      u32 index = i++;
+      slot_t *s = &m->slots[index];
+      if (!(__atomic_load_n (&s->state, __ATOMIC_RELAXED) & SLOT_LIVE) || s->until_ms <= now)
+	continue;
+      lease_t *row = &page->leases[page->count++];
+      u32 address = clib_host_to_net_u32 (m->base + 4 + index);
+      clib_memcpy (row->address, &address, sizeof (address));
+      clib_memcpy (row->name, record (m, index)->name, sizeof (row->name));
+      row->remaining_ms = s->until_ms - now;
+    }
+  if (i < m->high_water)
+    page->cursor = i;
+  return 0;
+}
+
+static bool
+canonical (const lease_t *row)
+{
+  const char *name = (const char *) row->name;
+  u32 len = strnlen (name, sizeof (row->name));
+  if (!len || len == sizeof (row->name) || name[len - 1] == '.')
+    return false;
+  u8 wire[255];
+  if (!dns_encode_name (name, wire))
+    return false;
+  for (u32 i = 0; i < sizeof (row->name); i++)
+    if ((name[i] >= 'A' && name[i] <= 'Z') || (i > len && name[i]))
+      return false;
+  return true;
+}
+
+/* Sole writer: validate the entire page before publishing any name,
+   timer or reverse mapping. Even expired records may still be pinned. */
+static int
+restore_leases (mapping_t *m, lease_page_t *page)
+{
+  u32 indices[ARRAY_LEN (page->leases)];
+  u64 now = now_ms ();
+  for (u32 i = 0; i < page->count; i++)
+    {
+      lease_t *row = &page->leases[i];
+      const char *name = (const char *) row->name;
+      u32 address;
+      clib_memcpy (&address, row->address, sizeof (address));
+      u32 index = clib_net_to_host_u32 (address) - m->base - 4;
+      if (index >= m->cfg.capacity || !row->remaining_ms ||
+	  row->remaining_ms > (m->cfg.ttl + m->cfg.grace) * 1000 || !canonical (row) ||
+	  bypass (m, name))
+	return VNET_API_ERROR_INVALID_VALUE;
+      for (u32 j = 0; j < i; j++)
+	if (indices[j] == index || !strcmp (name, (char *) page->leases[j].name))
+	  return VNET_API_ERROR_INVALID_VALUE;
+      indices[i] = index;
+      hash_pair_t *hit = find_name (m, name);
+      slot_t *s = &m->slots[index];
+      if (__atomic_load_n (&s->state, __ATOMIC_RELAXED) || hit)
+	{
+	  if (!hit || hit->key != index || s->until_ms <= now)
+	    return VNET_API_ERROR_ENTRY_ALREADY_EXISTS;
+	}
+    }
+  for (u32 i = 0; i < page->count; i++)
+    {
+      lease_t *row = &page->leases[i];
+      if (!__atomic_load_n (&m->slots[indices[i]].state, __ATOMIC_RELAXED))
+	publish (m, indices[i], (char *) row->name, now + row->remaining_ms);
+    }
+  return 0;
+}
+
+/* Main enqueues API requests and sends socket replies. The DNS owner
+   processes one bounded page per interrupt. No pool pointers cross threads. */
+static lease_page_t requests[4];
+static u32 submitted, completed, replied;
+
+static void
+send_page (lease_page_t *mp)
+{
+  int rv = mp->rv;
+  if (mp->restore)
+    {
+      vl_api_mihomo_fakeip_restore_reply_t *rmp;
+      REPLY_MACRO_END (VL_API_MIHOMO_FAKEIP_RESTORE_REPLY);
+    }
+  else
+    {
+      vl_api_mihomo_fakeip_leases_get_reply_t *rmp;
+      u32 bytes = mp->count * sizeof (lease_t);
+      REPLY_MACRO3_END (VL_API_MIHOMO_FAKEIP_LEASES_GET_REPLY, bytes, ({
+			  rmp->next_cursor = rv ? 0 : mp->cursor;
+			  rmp->count = mp->count;
+			  clib_memcpy (rmp->leases, mp->leases, bytes);
+			}));
+    }
+}
+
+VLIB_NODE_FN (lease_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  if (vm->thread_index == owner ())
+    {
+      u32 pos = __atomic_load_n (&completed, __ATOMIC_RELAXED);
+      if (pos != __atomic_load_n (&submitted, __ATOMIC_ACQUIRE))
+	{
+	  lease_page_t *page = &requests[pos % ARRAY_LEN (requests)];
+	  mapping_t *m = find_mapping (page->table_id);
+	  if (!m || !m->enabled)
+	    page->rv = VNET_API_ERROR_NO_SUCH_ENTRY;
+	  else
+	    page->rv = page->restore ? restore_leases (m, page) : read_leases (m, page);
+	  __atomic_store_n (&completed, ++pos, __ATOMIC_RELEASE);
+	  if (vm->thread_index)
+	    vlib_node_set_interrupt_pending (vlib_get_main_by_index (0), node->node_index);
+	  if (pos != __atomic_load_n (&submitted, __ATOMIC_ACQUIRE))
+	    vlib_node_set_interrupt_pending (vm, node->node_index);
+	}
+    }
+  if (!vm->thread_index)
+    while (replied != __atomic_load_n (&completed, __ATOMIC_ACQUIRE))
+      {
+	send_page (&requests[replied % ARRAY_LEN (requests)]);
+	replied++;
+      }
+  return 0;
+}
+
+VLIB_REGISTER_NODE (lease_node, static) = {
+  .name = "mihomo-fakeip-leases",
+  .type = VLIB_NODE_TYPE_SCHED,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
+
+static lease_page_t *
+reserve_page (u32 client_index, u32 context, u32 table_id)
+{
+  u32 pos = __atomic_load_n (&submitted, __ATOMIC_RELAXED);
+  if (pos - replied == ARRAY_LEN (requests))
+    return 0;
+  lease_page_t *page = &requests[pos % ARRAY_LEN (requests)];
+  page->client_index = client_index;
+  page->context = context;
+  page->table_id = table_id;
+  return page;
+}
+
+static void
+submit_page (void)
+{
+  __atomic_add_fetch (&submitted, 1, __ATOMIC_RELEASE);
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (owner ()), lease_node.index);
+}
+
+static void
+vl_api_mihomo_fakeip_leases_get_t_handler (vl_api_mihomo_fakeip_leases_get_t *mp)
+{
+  lease_page_t *page = reserve_page (mp->client_index, mp->context, mp->table_id);
+  if (!page)
+    {
+      vl_api_mihomo_fakeip_leases_get_reply_t *rmp;
+      int rv = VNET_API_ERROR_LIMIT_EXCEEDED;
+      REPLY_MACRO3_ZERO_END (VL_API_MIHOMO_FAKEIP_LEASES_GET_REPLY, 0, ({}));
+      return;
+    }
+  page->restore = false;
+  page->count = 0;
+  page->cursor = mp->cursor;
+  submit_page ();
+}
+
+static void
+vl_api_mihomo_fakeip_restore_t_handler (vl_api_mihomo_fakeip_restore_t *mp)
+{
+  lease_page_t *page = reserve_page (mp->client_index, mp->context, mp->table_id);
+  if (!page || !mp->count || mp->count > ARRAY_LEN (page->leases))
+    {
+      vl_api_mihomo_fakeip_restore_reply_t *rmp;
+      int rv = page ? VNET_API_ERROR_INVALID_VALUE : VNET_API_ERROR_LIMIT_EXCEEDED;
+      REPLY_MACRO_END (VL_API_MIHOMO_FAKEIP_RESTORE_REPLY);
+      return;
+    }
+  page->restore = true;
+  page->count = mp->count;
+  clib_memcpy (page->leases, mp->leases, mp->count * sizeof (lease_t));
+  submit_page ();
+}
+
 #include <mihomo_dns/fakeip/mihomo_fakeip.api.c>
 
 static clib_error_t *
@@ -631,6 +875,10 @@ fakeip_api_init (vlib_main_t *vm)
   mihomo_dns_main.fakeip_msg_id_base = setup_message_id_table ();
   vl_api_set_msg_thread_safe (vlibapi_get_main (),
 			      mihomo_dns_main.fakeip_msg_id_base + VL_API_MIHOMO_FAKEIP_DUMP, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+			      REPLY_MSG_ID_BASE + VL_API_MIHOMO_FAKEIP_LEASES_GET, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (), REPLY_MSG_ID_BASE + VL_API_MIHOMO_FAKEIP_RESTORE,
+			      1);
   return 0;
 }
 

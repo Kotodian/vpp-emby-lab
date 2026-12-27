@@ -3,6 +3,7 @@
 """Run like test_resolver.py with Scapy and the same no-pci PG harness."""
 
 import time
+from ipaddress import IPv4Address
 from scapy.all import DNS, DNSQR, DNSRR, Ether, IP, UDP, rdpcap, wrpcap
 from test_resolver import main, wait_for
 
@@ -40,6 +41,20 @@ def check_intercept(client, root, workers, probe):
         return api.mihomo_dns_intercept(
             enable=enable, sw_if_index=index, table_id=101, fakeip=fakeip
         ).retval
+
+    def leases(cursor=0):
+        page = api.mihomo_fakeip_leases_get(table_id=101, cursor=cursor)
+        assert page.retval == 0 and page.count == len(page.leases) <= 64, page
+        return page
+
+    def restore(*rows):
+        return api.mihomo_fakeip_restore(
+            table_id=101, count=len(rows), leases=list(rows)
+        ).retval
+
+    def lease(slot, name, ms=1000):
+        address = IPv4Address("198.18.0.4") + slot
+        return dict(address=str(address), name=name, remaining_ms=ms)
 
     assert pool(base="192.0.2.0", prefix_len=24) < 0
     assert pool(base="198.18.0.1") < 0
@@ -107,6 +122,9 @@ def check_intercept(client, root, workers, probe):
     time.sleep(1.1)
     assert cli("test mihomo mapping 101 198.18.0.4") == "missing"
     assert cli("test mihomo mapping name") == "node.test"
+    assert not leases().count
+    assert restore(lease(0, "node.test")) == -116
+    assert restore(lease(0, "other.test")) == -116
     request(4, "other.test")
     reply(4, rcode=2)
     cli("test mihomo mapping release")
@@ -115,6 +133,8 @@ def check_intercept(client, root, workers, probe):
     reply(5)
     assert cli("test mihomo mapping 101 198.18.0.4") == "other.test"
     assert pool(enable=False) == 0 and not api.mihomo_fakeip_dump()
+    assert api.mihomo_fakeip_leases_get(table_id=101).retval < 0
+    assert restore(lease(0, "other.test")) < 0
     assert pool() == 0
     request(6)
     reply(6, rcode=2)
@@ -202,6 +222,7 @@ def check_intercept(client, root, workers, probe):
     assert pool(prefix_len=15, capacity=131067, patterns=()) == intercept() == 0
     cold = gauge("slot_bytes")
     assert cold >= 16 * 131067 and gauge("name_bytes") == 0
+    assert leases().next_cursor == 0
     # One timer tick can contain more than a frame of distinct expirations.
     batch = root / "batch.pcap"
     wrpcap(
@@ -219,11 +240,77 @@ def check_intercept(client, root, workers, probe):
     )
     cli("packet-generator enable-stream batch")
     wait_for(lambda: gauge("in_use") == 512)
+    for start in range(0, 512, 64):
+        page = leases(start)
+        assert page.next_cursor == (start + 64) % 512
+        assert [row.name for row in page.leases] == [
+            f"batch{i}.test" for i in range(start, start + 64)
+        ]
     names = gauge("name_bytes")
     assert names >= 512 * 254
     assert cli("test mihomo mapping 101 198.18.0.4") == "batch0.test"
     wait_for(lambda: gauge("in_use") == 0)
     assert gauge("name_bytes") == 0
+    assert intercept(enable=False) == pool(enable=False) == 0
+    assert gauge("slot_bytes") == 0
+    assert pool(capacity=2049, grace=1) == 0
+    last = lease(2048, "restored.test", 1250)
+    assert restore() < 0
+    assert restore(*(lease(i, f"row{i}.test") for i in range(65))) < 0
+    for bad in (
+        lease(-1, "reserved.test"),
+        lease(2049, "outside.test"),
+        lease(0, "expired.test", 0),
+        lease(0, "long.test", 2001),
+        lease(0, "skip.real.test"),
+        lease(0, ""),
+        lease(0, "a" * 253),
+        lease(0, "hidden.test\x00extra"),
+        lease(0, "UPPER.test"),
+        lease(0, "dot.test."),
+        lease(0, "bad..test"),
+        lease(0, "restored.test"),
+        lease(2048, "duplicate.test"),
+    ):
+        assert restore(last, bad) < 0
+        assert not leases().count and not gauge("name_bytes")
+    assert restore(last) == 0
+    for start in (0, 1024):
+        page = leases(start)
+        assert page.next_cursor == start + 1024 and not page.count
+    page = leases(2048)
+    (row,) = page.leases
+    assert not page.next_cursor and str(row.address) == last["address"]
+    assert row.name == last["name"] and 1000 < row.remaining_ms <= 1250
+    assert api.mihomo_fakeip_leases_get(table_id=101, cursor=2049).retval < 0
+    time.sleep(0.05)
+    assert restore(last) == 0
+    assert leases(2048).leases[0].remaining_ms < row.remaining_ms
+    for conflict in (lease(2048, "taken.test"), lease(1, "restored.test")):
+        assert restore(lease(0, "new.test"), conflict) == -116
+        assert not leases().count and gauge("in_use") == 1
+    assert cli(f"test mihomo mapping 101 {last['address']}") == last["name"]
+    # Unlink an interior slot, the free-list head and its new successor.
+    rows = [lease(i, f"row{i}.test") for i in reversed(range(64))]
+    assert restore(*rows) == 0
+    assert leases().count == 64 and leases().next_cursor == 64
+    assert intercept() == 0
+    renewed = gauge("renewed")
+    request(600, "Restored.Test", worker=peer)
+    wait_for(lambda: gauge("renewed") == renewed + 1)
+    assert leases(2048).leases[0].remaining_ms > row.remaining_ms
+    reply(600, last["address"])
+    request(601, "fresh.test")
+    wait_for(lambda: gauge("in_use") == 66)
+    reply(601, "198.18.0.68")
+    wait_for(lambda: gauge("in_use") == 0)
+    assert not leases().next_cursor and not gauge("name_bytes")
+    assert restore(lease(0, "a", 250)) == 0
+    page = leases()
+    assert not page.next_cursor and page.count == 1
+    assert page.leases[0].name == "a" and 0 < page.leases[0].remaining_ms <= 250
+    wait_for(lambda: gauge("in_use") == 0)
+    assert not gauge("name_bytes")
     assert intercept(enable=False) == pool(enable=False) == 0
     assert gauge("slot_bytes") == 0
     print(f"/15 slot + page directory {cold} bytes, 512 names {names} bytes")

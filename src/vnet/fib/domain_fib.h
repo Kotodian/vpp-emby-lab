@@ -19,6 +19,7 @@ typedef struct
 {
   u32 offset, collision, canonical;
   u8 kind, length;
+  u16 reserved;
 } domain_fib_key_t;
 STATIC_ASSERT_SIZEOF (domain_fib_key_t, 16);
 

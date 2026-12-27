@@ -71,7 +71,7 @@ domain_fib_index_alloc (u32 count)
 {
   domain_fib_index_t *index = clib_mem_alloc_aligned (sizeof (*index), CLIB_CACHE_LINE_BYTES);
   clib_memset (index, 0, sizeof (*index));
-  clib_bihash_init_8_8 (&index->names, "domain-fib", count, 0);
+  clib_bihash_init_8_8 (&index->names, "domain-fib", (count + 3) / 4, 0);
   return index;
 }
 

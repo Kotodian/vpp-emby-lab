@@ -104,9 +104,14 @@ VLIB_NODE_FN (mihomo_fakeip_node)
 {
   u32 *from = vlib_frame_vector_args (frame);
   u16 nexts[VLIB_FRAME_SIZE];
+  vlib_buffer_t *buffers[VLIB_FRAME_SIZE + 4];
+  vlib_get_buffers (vm, from, buffers, frame->n_vectors);
+  vlib_buffers_prefetch_pad (buffers, frame->n_vectors, 4);
   for (u32 i = 0; i < frame->n_vectors; i++)
     {
-      vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
+      vlib_prefetch_buffer_header (buffers[i + 4], STORE);
+      vlib_prefetch_buffer_data (buffers[i + 4], LOAD);
+      vlib_buffer_t *b = buffers[i];
       u32 fib = vnet_buffer (b)->ip.adj_index[VLIB_TX];
       if (!mihomo_fakeip_enabled (fib) || !valid_packet (b) ||
 	  mihomo_main.config_by_fib[fib].mode != MIHOMO_STATEFUL)
@@ -129,9 +134,14 @@ VLIB_NODE_FN (mihomo_fakeip_return_node)
 {
   u32 *from = vlib_frame_vector_args (frame);
   u16 nexts[VLIB_FRAME_SIZE];
+  vlib_buffer_t *buffers[VLIB_FRAME_SIZE + 4];
+  vlib_get_buffers (vm, from, buffers, frame->n_vectors);
+  vlib_buffers_prefetch_pad (buffers, frame->n_vectors, 4);
   for (u32 i = 0; i < frame->n_vectors; i++)
     {
-      vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
+      vlib_prefetch_buffer_header (buffers[i + 4], STORE);
+      vlib_prefetch_buffer_data (buffers[i + 4], LOAD);
+      vlib_buffer_t *b = buffers[i];
       u32 fib = vlib_buffer_get_ip4_fib_index (b);
       u32 next;
       vnet_feature_next (&next, b);

@@ -315,23 +315,37 @@ forward (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b, u32 index
   return mihomo_forward_outbound (vm, node, b, index, outbound);
 }
 
+#define NSTAGES 3
+static_always_inline void
+stage0 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  vlib_prefetch_buffer_header (b, STORE);
+}
+
+static_always_inline void
+stage1 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  vlib_prefetch_buffer_data (b, LOAD);
+  clib_prefetch_load (mihomo_group_get (vnet_buffer (b)->ip.adj_index[VLIB_TX]));
+  clib_prefetch_load (&mihomo_fakeip_bindings[sfdp_session_from_flow_index (b->flow_id)]);
+}
+
+static_always_inline u16
+last_stage (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  u32 index = sfdp_session_from_flow_index (b->flow_id);
+  index_t group = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+  index_t outbound = mihomo_group_get (group)->selected;
+  ip4_address_t real = mihomo_fakeip_bindings[index].real;
+  return bind_outbound (index, outbound, real) ? forward (vm, node, b, index) : MIHOMO_NEXT_DROP;
+}
+
+#include <vnet/pipeline.h>
+
 VLIB_NODE_FN (mihomo_fakeip_resume_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  u32 *from = vlib_frame_vector_args (frame);
-  u16 nexts[VLIB_FRAME_SIZE];
-  for (u32 i = 0; i < frame->n_vectors; i++)
-    {
-      vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
-      u32 index = sfdp_session_from_flow_index (b->flow_id);
-      index_t group = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-      index_t outbound = mihomo_group_get (group)->selected;
-      ip4_address_t real = mihomo_fakeip_bindings[index].real;
-      nexts[i] =
-	bind_outbound (index, outbound, real) ? forward (vm, node, b, index) : MIHOMO_NEXT_DROP;
-    }
-  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
-  return frame->n_vectors;
+  return dispatch_pipeline (vm, node, frame);
 }
 
 VLIB_REGISTER_NODE (mihomo_fakeip_resume_node) = {

@@ -286,10 +286,15 @@ VLIB_NODE_FN (query_node)
 {
   u32 *from = vlib_frame_vector_args (frame), n = 0;
   u16 nexts[VLIB_FRAME_SIZE];
+  vlib_buffer_t *buffers[VLIB_FRAME_SIZE + 4];
+  vlib_get_buffers (vm, from, buffers, frame->n_vectors);
+  vlib_buffers_prefetch_pad (buffers, frame->n_vectors, 4);
   for (u32 i = 0; i < frame->n_vectors; i++)
     {
+      vlib_prefetch_buffer_header (buffers[i + 4], STORE);
+      vlib_prefetch_buffer_data (buffers[i + 4], LOAD);
       u32 bi = from[i];
-      vlib_buffer_t *b = vlib_get_buffer (vm, bi);
+      vlib_buffer_t *b = buffers[i];
       dns_intercept_t *cfg = binding (b);
       char name[254];
       dns_key_t key = {};
@@ -334,9 +339,14 @@ VLIB_NODE_FN (mihomo_dns_input_node)
   u32 *from = vlib_frame_vector_args (frame), handoff[VLIB_FRAME_SIZE], n = 0, remote = 0;
   u16 nexts[VLIB_FRAME_SIZE];
   u32 owner = dns_owner_thread (0);
+  vlib_buffer_t *buffers[VLIB_FRAME_SIZE + 4];
+  vlib_get_buffers (vm, from, buffers, frame->n_vectors);
+  vlib_buffers_prefetch_pad (buffers, frame->n_vectors, 4);
   for (u32 i = 0; i < frame->n_vectors; i++)
     {
-      vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
+      vlib_prefetch_buffer_header (buffers[i + 4], STORE);
+      vlib_prefetch_buffer_data (buffers[i + 4], LOAD);
+      vlib_buffer_t *b = buffers[i];
       ip4_header_t *ip = vlib_buffer_get_current (b);
       u32 next;
       vnet_feature_next (&next, b);

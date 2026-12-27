@@ -270,21 +270,34 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
   return NEXT_LISTEN;
 }
 
+#define NSTAGES 3
+static_always_inline void
+stage0 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  vlib_prefetch_buffer_header (b, STORE);
+}
+
+static_always_inline void
+stage1 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  vlib_prefetch_buffer_data (b, LOAD);
+}
+
+static_always_inline u16
+last_stage (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  u16 next = ingress_next (vm, b);
+  if (next == NEXT_DROP)
+    b->error = node->errors[0];
+  return next;
+}
+
+#include <vnet/pipeline.h>
+
 VLIB_NODE_FN (mihomo_session_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  u32 *from = vlib_frame_vector_args (frame);
-  u16 nexts[VLIB_FRAME_SIZE];
-  vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
-  vlib_get_buffers (vm, from, buffers, frame->n_vectors);
-  for (u32 i = 0; i < frame->n_vectors; i++)
-    {
-      nexts[i] = ingress_next (vm, buffers[i]);
-      if (nexts[i] == NEXT_DROP)
-	buffers[i]->error = node->errors[0];
-    }
-  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
-  return frame->n_vectors;
+  return dispatch_pipeline (vm, node, frame);
 }
 
 static char *errors[] = { "Invalid transport packet or unavailable session" };

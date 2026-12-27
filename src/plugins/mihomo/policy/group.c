@@ -17,6 +17,7 @@ mihomo_group_add_del (bool is_add, const u8 *name)
       if (!mm->group_by_name)
 	mm->group_by_name = hash_create_vec (0, sizeof (u8), sizeof (uword));
       pool_get_aligned_zero (mm->groups, group, CLIB_CACHE_LINE_BYTES);
+      vec_validate_aligned (group->cursors, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
       group->selected = INDEX_INVALID;
       group->next = (dpo_id_t) DPO_INVALID;
       group->name = vec_dup (name);
@@ -28,6 +29,7 @@ mihomo_group_add_del (bool is_add, const u8 *name)
       if (group->locks || vec_len (group->members) || group->mode)
 	return VNET_API_ERROR_RSRC_IN_USE;
       vec_free (group->members);
+      vec_free (group->cursors);
       hash_unset_mem (mm->group_by_name, group->name);
       vec_free (group->name);
       pool_put (mm->groups, group);
@@ -181,8 +183,6 @@ prepare_buckets (mihomo_group_t *g)
       vec_add1 (g->eligible, i);
   if (!g->eligible)
     vec_add1 (g->eligible, 0);
-  if (g->mode == MIHOMO_ROUND_ROBIN)
-    vec_validate_aligned (g->cursors, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   if (g->mode == MIHOMO_CONSISTENT_HASH && vec_len (g->eligible) > 1)
     consistent_buckets (g);
 }
@@ -257,9 +257,9 @@ mihomo_dialer_group_unlock (u32 index)
 }
 
 __clib_export int
-mihomo_dialer_group_pick (u32 index, ip4_address_t dst)
+mihomo_dialer_group_pick (u32 index, ip4_address_t dst, bool traffic)
 {
-  index_t leaf = mihomo_group_pick (index, dst, true, false);
+  index_t leaf = mihomo_group_pick (index, dst, traffic, false);
   if (leaf == INDEX_INVALID)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   const mihomo_outbound_t *ob = mihomo_outbound_get (leaf);
@@ -343,7 +343,6 @@ mihomo_group_update (vl_api_mihomo_group_lb_update_t *mp)
   vlib_worker_thread_barrier_sync (vm);
   mihomo_child_t *old = g->children;
   index_t *eligible = g->eligible;
-  mihomo_cursor_t *cursors = g->cursors;
   child_refs (children, 1);
   child_refs (old, -1);
   dpo_reset (&g->next);
@@ -351,13 +350,15 @@ mihomo_group_update (vl_api_mihomo_group_lb_update_t *mp)
   g->mode = next.mode;
   g->selected = next.selected;
   g->eligible = next.eligible;
-  g->cursors = next.cursors;
+  /* A replacement restarts rotation, but the group owns its usage history. */
+  if (g->mode == MIHOMO_ROUND_ROBIN)
+    for (u32 i = 0; i < vec_len (g->cursors); i++)
+      g->cursors[i].position = g->cursors[i].stateless_position = 0;
   if (mp->count)
     stack_children (g);
   vlib_worker_thread_barrier_release (vm);
   vec_free (old);
   vec_free (eligible);
-  vec_free (cursors);
   return 0;
 missing:
   vec_free (children);

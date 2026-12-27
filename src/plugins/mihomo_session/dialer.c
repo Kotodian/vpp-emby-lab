@@ -20,7 +20,7 @@ static dialer_t *bindings;
 static int (*group_lock) (const char *, u32 *);
 static const u8 *(*group_name) (u32);
 static void (*group_unlock) (u32);
-static int (*group_pick) (u32, ip4_address_t);
+static int (*group_pick) (u32, ip4_address_t, bool);
 static u16 msg_id_base;
 #define REPLY_MSG_ID_BASE msg_id_base
 #include <vlibapi/api_helper_macros.h>
@@ -58,7 +58,7 @@ binding_name (const dialer_t *d, u8 *dst)
 /* A group can change selection after configuration. Validate every selected
    edge before handing the immutable path to the transport owner. */
 int
-mihomo_dialer_resolve (u32 source, bool udp, u32 *path)
+mihomo_dialer_resolve (u32 source, bool udp, bool traffic, u32 *path)
 {
   u32 count = 0;
   while (source)
@@ -100,7 +100,7 @@ mihomo_dialer_resolve (u32 source, bool udp, u32 *path)
 	  ip4_address_t server;
 	  u16 port;
 	  stream->endpoint (ob->config, &server, &port);
-	  target = group_pick (binding->target, server);
+	  target = group_pick (binding->target, server, traffic);
 	}
       if (target < 0)
 	return -1;

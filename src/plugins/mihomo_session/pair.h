@@ -10,6 +10,13 @@
 /* Independent pair events per interrupt dispatch. */
 #define MIHOMO_PAIR_BATCH 16
 
+/* Options for TRANSPORT_ENDPT_EXT_CFG_STREAM on the Mihomo transport. */
+enum
+{
+  MIHOMO_STREAM_USE_HOSTNAME = 1,
+  MIHOMO_STREAM_PROBE = 2,
+};
+
 /* The callback runs on the connect thread. Target and port are metadata
    in network order. The outbound supplies the peer and calls vnet_connect. */
 typedef int mihomo_session_connect_fn (vnet_connect_args_t *args, const ip4_address_t *target,
@@ -163,7 +170,7 @@ extern session_cb_vft_t mihomo_session_callbacks;
 
 #define MIHOMO_DIALER_DEPTH 8
 /* One-based Session DPO indices, in order from the requested proxy out. */
-int mihomo_dialer_resolve (u32 source, bool udp, u32 *path);
+int mihomo_dialer_resolve (u32 source, bool udp, bool traffic, u32 *path);
 bool pair_uses_outbound (u32 index);
 void pair_init (void);
 u32 pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index);

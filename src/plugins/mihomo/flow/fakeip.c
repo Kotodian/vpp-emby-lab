@@ -140,6 +140,7 @@ unlink_waiter (worker_t *w, pending_t *p)
 __clib_export void
 mihomo_fakeip_slot_done (u32 thread, u32 slot, ip4_address_t address)
 {
+  mihomo_probe_dns_done (thread, slot, address);
   if (!workers)
     return;
   worker_t *w = &workers[thread];
@@ -188,6 +189,8 @@ mihomo_policy_invalidate (u32 fib)
 __clib_export void
 mihomo_fakeip_slots_flush (u8 changed)
 {
+  if (changed & 1)
+    mihomo_probe_dns_done (INDEX_INVALID, INDEX_INVALID, (ip4_address_t){});
   worker_t *w;
   vec_foreach (w, workers)
     {

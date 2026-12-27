@@ -514,6 +514,7 @@ typedef struct
 {
   u32 protocol;
   u32 context; /**< Private connect parameter for this transport */
+  u32 flags;   /**< Transport-specific options, zero by default */
 } transport_endpt_stream_cfg_t;
 
 typedef struct transport_endpt_ext_cfg_

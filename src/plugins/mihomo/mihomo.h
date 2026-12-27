@@ -46,6 +46,7 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
   u32 position, stateless_position;
+  u64 last_used_ms; /* Worker-owned, zero until first use. */
 } mihomo_cursor_t;
 STATIC_ASSERT_SIZEOF (mihomo_cursor_t, CLIB_CACHE_LINE_BYTES);
 
@@ -173,6 +174,7 @@ mihomo_rule_next (index_t id)
   return &mihomo_rule_get (id)->next;
 }
 
+void mihomo_probe_dns_done (u32 thread, u32 slot, ip4_address_t address);
 void mihomo_group_dpo_init (void);
 void mihomo_rule_dpo_init (void);
 void mihomo_flow_configure_fib (u32 fib_index, u32 table_id);

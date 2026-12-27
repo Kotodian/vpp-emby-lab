@@ -18,6 +18,11 @@ def check_groups(api, workers, capacity, client, pid, runtime):
     def cli(command):
         return check(api.cli_inband(cmd=command)).reply
 
+    def usage():
+        return {r.name: r.idle_ms for r in api.mihomo_group_usage_dump()}
+
+    unused = (1 << 64) - 1
+
     def update(group, mode, names, selected=0, inactive=()):
         members = [
             dict(name=n, active=n not in inactive, is_group=n.isupper()) for n in names
@@ -79,7 +84,19 @@ def check_groups(api, workers, capacity, client, pid, runtime):
         assert all(abs(n * len(names) / 4096 - 1) < 0.2 for n in counts)
         return mapping
 
+    # Reading or configuring a group must not wake lazy health checks.
+    check(update("G", 1, "ABC"))
+    assert list(api.mihomo_group_lb_dump())
+    assert usage() == dict.fromkeys("ABCG", unused)
+    assert len(packets("batch", "selected")) == 4096
+    used = usage()
+    assert used["G"] < unused and used["A"] < unused
+    assert used["B"] == used["C"] == unused
+    check(update("G", 5, "ABC"))
+    after_update = usage()
+    assert all(used[n] <= after_update[n] < unused for n in "AG")
     before = distribution("ABC")
+    assert all(usage_ms < unused for usage_ms in usage().values())
     check(update("G", 5, "AC"))
     after = distribution("AC")
     assert all(after[key] == value for key, value in before.items() if value != "B")
@@ -116,7 +133,11 @@ def check_groups(api, workers, capacity, client, pid, runtime):
     check(update("G", 4, "AC", inactive="AC"))
     assert not packets("f4", "fallback")
     check(update("G", 3, ["deny"]))
+    time.sleep(0.2)
+    idle = usage()
     assert len(packets("f1", "pinned")) == 3
+    # A pinned packet never selects the newly configured path.
+    assert usage()["G"] > idle["G"]
 
     def connections():
         return check(api.mihomo_connections_get(table_id=101, cursor=0))
@@ -148,6 +169,12 @@ def check_groups(api, workers, capacity, client, pid, runtime):
         check(update(name, 0, ""))
         check(api.mihomo_group_add_del(is_add=False, name=name))
     assert not list(api.mihomo_group_lb_dump())
+    assert not usage()
+    check(api.mihomo_group_add_del(is_add=True, name="G"))
+    check(update("G", 1, ["allow"]))
+    assert usage() == {"G": unused}
+    check(update("G", 0, ""))
+    check(api.mihomo_group_add_del(is_add=False, name="G"))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ features:
   - Select a named DIRECT or REJECT outbound from explicit group members
   - Replace IPv4 policy prefixes in nonzero FIB tables and forward DIRECT via table 0
   - Pin IPv4 TCP and UDP outbounds for the lifetime of an SFDP session
+  - Probe HTTP and HTTPS targets through DIRECT and VLESS XHTTP outbounds
+  - Report idle time for each group selected along a nested forwarding path
 description: IPv4 prefix policies and named groups for Mihomo
 state: experimental
 properties: [API, CLI]

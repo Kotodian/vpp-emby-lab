@@ -74,9 +74,14 @@ mihomo_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b, u32 
 static_always_inline index_t
 mihomo_group_pick (index_t id, ip4_address_t dst, bool advance, bool stateless)
 {
+  u32 thread = vlib_get_thread_index ();
+  u64 now = advance ? 1 + (u64) (vlib_time_now (vlib_get_main ()) * 1000) : 0;
   for (u32 level = 0; level < MIHOMO_GROUP_DEPTH; level++)
     {
       mihomo_group_t *g = mihomo_group_get (id);
+      mihomo_cursor_t *cursor = g->cursors + thread;
+      if (advance)
+	clib_atomic_store_relax_n (&cursor->last_used_ms, now);
       if (g->mode < MIHOMO_ROUND_ROBIN)
 	{
 	  index_t selected = clib_atomic_load_acq_n (&g->selected);
@@ -97,7 +102,6 @@ mihomo_group_pick (index_t id, ip4_address_t dst, bool advance, bool stateless)
 	}
       else
 	{
-	  mihomo_cursor_t *cursor = g->cursors + vlib_get_thread_index ();
 	  u32 *position = stateless ? &cursor->stateless_position : &cursor->position;
 	  bucket = *position;
 	  if (advance)

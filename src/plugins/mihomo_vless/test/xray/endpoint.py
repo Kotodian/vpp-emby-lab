@@ -79,7 +79,7 @@ def config(root, port, target_port, network="tcp"):
 
 
 @contextmanager
-def endpoint(root, binary, trace, target_port=None, *, udp=False):
+def endpoint(root, binary, trace, target_port=None, *, udp=False, probe=False):
     subprocess.run(
         [
             "openssl",
@@ -97,7 +97,8 @@ def endpoint(root, binary, trace, target_port=None, *, udp=False):
             "-subj",
             "/CN=test.example",
             "-addext",
-            "subjectAltName=DNS:test.example",
+            "subjectAltName=DNS:test.example"
+            + (f",DNS:health.example,IP:192.0.2.2,IP:{TARGET}" if probe else ""),
         ],
         cwd=root,
         stderr=subprocess.DEVNULL,
@@ -116,6 +117,15 @@ def endpoint(root, binary, trace, target_port=None, *, udp=False):
         settings = config(
             root, port, target_port or echo.getsockname()[1], "udp" if udp else "tcp"
         )
+        if probe:
+            settings["routing"]["rules"].append(
+                dict(
+                    domain=["full:health.example"],
+                    port=str(echo.getsockname()[1]),
+                    network="tcp",
+                    outboundTag="echo",
+                )
+            )
         (root / "server.json").write_text(json.dumps(settings))
         with subprocess.Popen(
             [binary, "run", "-c", "server.json"],

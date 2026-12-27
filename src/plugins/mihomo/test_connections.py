@@ -86,6 +86,7 @@ def check_connections(api, workers, capacity):
         "mihomo_group_select",
         "mihomo_group_lb_update",
         "mihomo_group_dump",
+        "mihomo_group_usage_dump",
         "mihomo_rule_dump",
     ):
         row = next(line for line in table.splitlines() if name in line.split())

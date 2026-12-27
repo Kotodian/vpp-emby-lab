@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <mihomo/mihomo.h>
+#include <arpa/inet.h>
 #include <mihomo_vless/vless.h>
 #include <mihomo_vless/xhttp/cancel.h>
 #include <http/http.h>
@@ -27,7 +28,7 @@ enum
    before CL records the half-open returned by vnet_connect. */
 enum
 {
-  DISPATCH_READY,
+  DISPATCH_DNS,
   DISPATCH_QUEUED,
   DISPATCH_DONE,
 };
@@ -41,12 +42,12 @@ typedef struct
   f64 started, deadline;
   u32 delay_ms, dispatch;
   u16 status, port;
-  bool proxy, consumed, dns_started;
+  bool proxy, consumed, tls;
   u32 closing, dial;
   CLIB_CACHE_LINE_ALIGN_MARK (io);
   session_handle_t session, half_open;
   ip4_address_t address;
-  u32 sent, received;
+  u32 sent, received, stream_outbound;
   char host[256], path[1024];
   u8 *authority, *request;
   vless_flow_t flow;
@@ -66,7 +67,11 @@ static u32 app_index = APP_INVALID_INDEX, occupied, peak;
 static u32 current_stat, peak_stat, full_stat, completed_stat[PROBE_N_STATES];
 static u64 full, completed[PROBE_N_STATES];
 static const vless_probe_vft_t *vless;
-static typeof (mihomo_dns_resolve) *resolve;
+static vlib_node_registration_t probe_owner_node, probe_process_node;
+/* CL owns the slot numbers independently of reusable job storage. Main
+   can claim a waiter's bit on cancellation without stopping workers. */
+static u32 dns_slots[PROBE_LIMIT], dns_waiters;
+static u32 (*stream_proto) (void);
 
 static_always_inline probe_t *
 by_index (u64 index)
@@ -84,6 +89,20 @@ by_id (u32 client, u64 id)
   return 0;
 }
 
+/* Coalesce completions on main without RPCs or periodic scans. */
+static void
+notify_main (void)
+{
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (0), probe_owner_node.index);
+}
+
+static void
+ack_close (probe_t *p)
+{
+  if (clib_atomic_fetch_sub_rel (&p->closing, 1) == 1)
+    notify_main ();
+}
+
 static void
 finish (probe_t *p, u32 state, u16 status)
 {
@@ -93,9 +112,10 @@ finish (probe_t *p, u32 state, u16 status)
   p->delay_ms = clib_max (1, (u32) ((clib_min (now, p->deadline) - p->started) * 1000 + 0.5));
   p->status = state == PROBE_HTTP ? status : 0;
   clib_atomic_store_rel_n (&p->state, state);
+  notify_main ();
 }
 
-/* DIRECT connects via VPP HTTP in the default IPv4 table. */
+/* DIRECT and HTTPS share the VPP HTTP client. */
 static void
 disconnect (session_t *s)
 {
@@ -186,7 +206,7 @@ connected (u32 app, u32 index, session_t *s, session_error_t error)
   p->session = s->handle;
   http_msg_t msg = { .type = HTTP_MSG_REQUEST, .method_type = HTTP_REQ_HEAD };
   msg.data.type = HTTP_MSG_DATA_INLINE;
-  msg.data.scheme = HTTP_URL_SCHEME_HTTP;
+  msg.data.scheme = p->tls ? HTTP_URL_SCHEME_HTTPS : HTTP_URL_SCHEME_HTTP;
   msg.data.target_path_len = strlen (p->path);
   msg.data.target_authority_offset = msg.data.target_path_len;
   msg.data.target_authority_len = vec_len (p->authority);
@@ -295,7 +315,7 @@ proxy_io (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
       if (terminal)
 	{
 	  p->session = SESSION_INVALID_HANDLE;
-	  clib_atomic_fetch_sub_rel (&p->closing, 1);
+	  ack_close (p);
 	}
       return;
     }
@@ -363,11 +383,13 @@ dispatch (probe_t *p)
 	finish (p, PROBE_LOCAL_ERROR, 0);
       return DISPATCH_DONE;
     }
-  if (!p->address.as_u32)
+  if (!p->address.as_u32 && !p->stream_outbound)
     {
       mihomo_dns_result_t result;
-      int rv = resolve ? resolve (vlib_get_main (), p->host, p->dns_started, &result) :
-			 VNET_API_ERROR_FEATURE_DISABLED;
+      int rv = mihomo_main.dns_resolve_slot ?
+		 mihomo_main.dns_resolve_slot (vlib_get_main (), 0, p->host, &result,
+					       &dns_slots[p - jobs]) :
+		 VNET_API_ERROR_FEATURE_DISABLED;
       if (rv || result.state == MIHOMO_DNS_STATE_MISSING)
 	{
 	  finish (
@@ -377,8 +399,8 @@ dispatch (probe_t *p)
 	}
       if (result.state == MIHOMO_DNS_STATE_PENDING)
 	{
-	  p->dns_started = true;
-	  return DISPATCH_READY;
+	  clib_atomic_fetch_or (&dns_waiters, 1u << (p - jobs));
+	  return DISPATCH_DNS;
 	}
       p->address = result.address;
     }
@@ -386,12 +408,37 @@ dispatch (probe_t *p)
 			    .api_context = p - jobs,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
-  a.sep.ip.ip4 = p->address;
+  /* Session needs a concrete peer even for a remotely resolved target.
+     The stream copies the name before the endpoint extensions expire. */
+  a.sep.ip.ip4 = p->address.as_u32 ? p->address : p->endpoint.ip.ip4;
   a.sep.port = clib_host_to_net_u16 (p->port);
   a.sep.transport_proto = TRANSPORT_PROTO_HTTP;
   a.sep.transport_flags |= TRANSPORT_CFG_F_BOUNDED_CONNECT;
-  transport_endpt_ext_cfg_t *ext = session_endpoint_add_ext_cfg (
-    &a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE, sizeof (u32));
+  transport_endpt_ext_cfg_t *ext;
+  if (p->tls)
+    {
+      a.sep_ext.flags = SESSION_ENDPT_CFG_F_SECURE;
+      ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
+					  sizeof (transport_endpt_crypto_cfg_t));
+      transport_endpt_crypto_cfg_t *c = &ext->crypto;
+      c->crypto_engine = CRYPTO_ENGINE_OPENSSL;
+      c->tls_profile_index = ~0;
+      c->verify_cfg = TLS_VERIFY_F_PEER | TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT;
+      c->alpn_protos[0] = TLS_ALPN_PROTO_HTTP_1_1;
+      clib_memcpy_fast (c->hostname, p->host, sizeof (p->host));
+      if (p->stream_outbound)
+	{
+	  ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_STREAM,
+					      sizeof (transport_endpt_stream_cfg_t));
+	  ext->stream.protocol = stream_proto ();
+	  ext->stream.context = p->stream_outbound;
+	  ext->stream.flags = MIHOMO_STREAM_PROBE;
+	  if (!p->address.as_u32)
+	    ext->stream.flags |= MIHOMO_STREAM_USE_HOSTNAME;
+	}
+    }
+  ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE,
+				      sizeof (u32));
   ext->opaque = (u32) (u64) (p->deadline * 1000);
   int rv = vnet_connect (&a);
   session_endpoint_free_ext_cfgs (&a.sep_ext);
@@ -416,7 +463,7 @@ close_owner (probe_t *p)
 	    disconnect (s);
 	}
     }
-  clib_atomic_fetch_sub_rel (&p->closing, 1);
+  ack_close (p);
 }
 
 /* One pending bit per slot and command. Close pins the slot until the
@@ -429,7 +476,6 @@ typedef struct
 
 STATIC_ASSERT (PROBE_LIMIT <= 32, "probe command bitmap");
 static probe_commands_t *commands;
-static vlib_node_registration_t probe_owner_node;
 
 VLIB_NODE_FN (probe_owner_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
@@ -445,6 +491,12 @@ VLIB_NODE_FN (probe_owner_node)
       u32 next = dispatch (&jobs[slot]);
       clib_atomic_store_rel_n (&jobs[slot].dispatch, next);
     }
+  /* A terminal result can be consumed before CL releases dispatch.
+     Wake main once per batch without reading any released jobs. */
+  if (start && vm->thread_index)
+    notify_main ();
+  if (!vm->thread_index)
+    vlib_process_signal_event (vm, probe_process_node.index, 1, 0);
   return 0;
 }
 
@@ -463,11 +515,40 @@ schedule_owner (probe_t *p, u32 owner, bool close)
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (owner), probe_owner_node.index);
 }
 
+/* DNS slot completion runs on the initiating worker. Configuration flush
+   runs on main under the existing publication barrier. */
+void
+mihomo_probe_dns_done (u32 thread, u32 slot, ip4_address_t address)
+{
+  if (slot != INDEX_INVALID && thread != transport_cl_thread ())
+    return;
+  uword i;
+  u32 pending = clib_atomic_load_acq_n (&dns_waiters);
+  foreach_set_bit_index (i, pending)
+    {
+      if (slot != INDEX_INVALID && slot != dns_slots[i])
+	continue;
+      u32 bit = 1u << i;
+      if (!(clib_atomic_fetch_and (&dns_waiters, ~bit) & bit))
+	continue;
+      probe_t *p = jobs + i;
+      if (!address.as_u32)
+	{
+	  clib_atomic_store_rel_n (&p->dispatch, DISPATCH_DONE);
+	  finish (p, slot == INDEX_INVALID ? PROBE_LOCAL_ERROR : PROBE_FAILED, 0);
+	  continue;
+	}
+      p->address = address;
+      clib_atomic_store_rel_n (&p->dispatch, DISPATCH_QUEUED);
+      schedule_owner (p, thread, false);
+    }
+}
+
 static void
 direct_drained (session_t *arg)
 {
   u32 index = pointer_to_uword (arg);
-  clib_atomic_fetch_sub_rel (&jobs[index].closing, 1);
+  ack_close (&jobs[index]);
 }
 
 /* Claim an unstarted command by clearing its bit before CL takes it.
@@ -481,7 +562,7 @@ stop_probe (probe_t *p, u32 state, bool *barrier)
   u32 index = p - jobs;
   u32 phase = clib_atomic_load_acq_n (&p->dispatch);
   u32 bit = 1u << index;
-  if (phase == DISPATCH_READY ||
+  if ((phase == DISPATCH_DNS && (clib_atomic_fetch_and (&dns_waiters, ~bit) & bit)) ||
       (phase == DISPATCH_QUEUED &&
        (clib_atomic_fetch_and (&commands[transport_cl_thread ()].start, ~bit) & bit)))
     {
@@ -496,6 +577,10 @@ stop_probe (probe_t *p, u32 state, bool *barrier)
     }
   if (p->state)
     return;
+  /* A DNS callback may have requeued this job while main acquired the barrier. */
+  clib_atomic_fetch_and (&dns_waiters, ~bit);
+  clib_atomic_fetch_and (&commands[transport_cl_thread ()].start, ~bit);
+  clib_atomic_store_rel_n (&p->dispatch, DISPATCH_DONE);
   finish (p, state, 0);
   if (p->session != SESSION_INVALID_HANDLE)
     {
@@ -538,6 +623,8 @@ probe_reap (u32 client)
   vec_foreach (p, jobs)
     if (p->id && p->client == client)
       p->consumed = true;
+  if (occupied)
+    notify_main ();
   return 0;
 }
 
@@ -548,44 +635,41 @@ probe_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *frame)
 {
   while (1)
     {
-      if (occupied)
-	vlib_process_wait_for_event_or_clock (vm, 0.01);
-      else
-	vlib_process_wait_for_event (vm);
-      vlib_process_get_events (vm, 0);
-      probe_t *p;
-      f64 now = vlib_time_now (vm);
+      f64 now = vlib_time_now (vm), next = CLIB_F64_MAX;
       bool barrier = false;
+      probe_t *p;
       vec_foreach (p, jobs)
 	{
 	  if (!p->id)
 	    continue;
-	  u32 state = clib_atomic_load_acq_n (&p->state);
-	  if (!state && !p->consumed && now < p->deadline)
+	  if (!clib_atomic_load_acq_n (&p->state))
 	    {
-	      if (clib_atomic_load_acq_n (&p->dispatch) == DISPATCH_READY)
+	      if (!p->consumed && now < p->deadline)
 		{
-		  clib_atomic_store_rel_n (&p->dispatch, DISPATCH_QUEUED);
-		  schedule_owner (p, transport_cl_thread (), false);
+		  next = clib_min (next, p->deadline);
+		  continue;
 		}
-	      continue;
+	      stop_probe (p, p->consumed ? PROBE_CANCELLED : PROBE_TIMEOUT, &barrier);
 	    }
-	  if (state && p->outbound == INDEX_INVALID && !p->consumed &&
-	      now < p->started + p->delay_ms * 0.001 + 60)
-	    continue;
-	  if (!state)
-	    stop_probe (p, p->consumed ? PROBE_CANCELLED : PROBE_TIMEOUT, &barrier);
-	  if (now >= p->started + p->delay_ms * 0.001 + 60)
+	  f64 expiry = p->started + p->delay_ms * 0.001 + 60;
+	  if (now >= expiry)
 	    p->consumed = true;
+	  if (!p->consumed)
+	    next = clib_min (next, expiry);
 	  retire (p);
 	}
       if (barrier)
 	vlib_worker_thread_barrier_release (vm);
+      if (next == CLIB_F64_MAX)
+	vlib_process_wait_for_event (vm);
+      else
+	vlib_process_wait_for_event_or_clock (vm, clib_max (0.001, next - now));
+      vlib_process_get_events (vm, 0);
     }
   return 0;
 }
 
-VLIB_REGISTER_NODE (probe_process_node) = {
+VLIB_REGISTER_NODE (probe_process_node, static) = {
   .function = probe_process,
   .type = VLIB_NODE_TYPE_PROCESS,
   .name = "mihomo-probe",
@@ -636,16 +720,25 @@ start_probe (vl_api_mihomo_probe_start_t *mp)
   clib_memset (p, 0, sizeof (*p));
   p->session = p->half_open = SESSION_INVALID_HANDLE;
   p->dial = INDEX_INVALID;
-  p->proxy = ob->action == MIHOMO_ACTION_SESSION;
+  p->tls = mp->tls;
+  p->proxy = ob->action == MIHOMO_ACTION_SESSION && !p->tls;
   p->port = mp->port;
   clib_memcpy_fast (&p->address, mp->address, sizeof (p->address));
   clib_memcpy_fast (p->host, mp->host, sizeof (p->host));
   clib_memcpy_fast (p->path, mp->path, sizeof (p->path));
+  if (!p->address.as_u32)
+    inet_pton (AF_INET, p->host, &p->address);
+  if (p->tls && ob->action == MIHOMO_ACTION_SESSION)
+    {
+      if (!stream_proto || !ob->dpo.dpoi_index)
+	return VNET_API_ERROR_UNSUPPORTED;
+      p->stream_outbound = ob->dpo.dpoi_index;
+    }
   int rv = 0;
-  if (p->proxy)
+  if (ob->action == MIHOMO_ACTION_SESSION)
     rv = vless->prepare (mp->outbound, &p->flow, &p->endpoint, &p->address,
 			 clib_host_to_net_u16 (p->port), p->address.as_u32 ? 0 : p->host);
-  else if (app_index == APP_INVALID_INDEX)
+  if (!rv && !p->proxy && app_index == APP_INVALID_INDEX)
     {
       /* transport_reserve_client can grow every worker's Session pool. */
       vlib_main_t *vm = vlib_get_main ();
@@ -656,7 +749,7 @@ start_probe (vl_api_mihomo_probe_start_t *mp)
   if (rv)
     return rv;
   p->authority = format (0, "%s", p->host);
-  if (p->port != 80)
+  if (p->port != (p->tls ? 443 : 80))
     p->authority = format (p->authority, ":%u", p->port);
   if (p->proxy)
     p->request = format (0, "HEAD %s HTTP/1.1\r\nHost: %v\r\nConnection: close\r\n\r\n", p->path,
@@ -667,10 +760,11 @@ start_probe (vl_api_mihomo_probe_start_t *mp)
   ob->memberships++;
   p->started = vlib_time_now (vlib_get_main ());
   p->deadline = p->started + mp->timeout_ms * 0.001;
-  p->dispatch = DISPATCH_READY;
+  p->dispatch = DISPATCH_QUEUED;
   peak = clib_max (peak, occupied + 1);
   vlib_stats_set_gauge (current_stat, ++occupied);
   vlib_stats_set_gauge (peak_stat, peak);
+  schedule_owner (p, transport_cl_thread (), false);
   vlib_process_signal_event (vlib_get_main (), probe_process_node.index, 1, 0);
   return 0;
 }
@@ -723,13 +817,40 @@ vl_api_mihomo_probe_get_t_handler (vl_api_mihomo_probe_get_t *mp)
 		    }));
 }
 
+static void
+vl_api_mihomo_group_usage_dump_t_handler (vl_api_mihomo_group_usage_dump_t *mp)
+{
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  vl_api_mihomo_group_usage_details_t *rmp;
+  if (!rp)
+    return;
+  u64 now = 1 + (u64) (vlib_time_now (vlib_get_main ()) * 1000);
+  u32 context = mp->context;
+  mihomo_group_t *group;
+  pool_foreach (group, mihomo_main.groups)
+    {
+      u64 last = 0;
+      mihomo_cursor_t *cursor;
+      vec_foreach (cursor, group->cursors)
+	{
+	  u64 used = clib_atomic_load_relax_n (&cursor->last_used_ms);
+	  last = clib_max (last, used);
+	}
+      REPLY_MACRO_DETAILS5_END (VL_API_MIHOMO_GROUP_USAGE_DETAILS, vec_len (group->name), rp,
+				context, ({
+				  rmp->idle_ms = last ? now - clib_min (last, now) : ~0ULL;
+				  vl_api_vec_to_api_string (group->name, &rmp->name);
+				}));
+    }
+}
+
 #include <mihomo/mihomo_probe.api.c>
 
 static clib_error_t *
 probe_init (vlib_main_t *vm)
 {
+  stream_proto = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_stream_proto");
   vless = vlib_get_plugin_symbol ("mihomo_vless_plugin.so", "mihomo_vless_probe");
-  resolve = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_dns_resolve");
   current_stat = vlib_stats_add_gauge ("/mihomo/probe/current");
   peak_stat = vlib_stats_add_gauge ("/mihomo/probe/peak");
   full_stat = vlib_stats_add_gauge ("/mihomo/probe/allocation-failures");
@@ -745,6 +866,7 @@ static clib_error_t *
 probe_api_init (vlib_main_t *vm)
 {
   probe_base = setup_message_id_table ();
+  vl_api_set_msg_thread_safe (vlibapi_get_main (), probe_base + VL_API_MIHOMO_GROUP_USAGE_DUMP, 1);
   vl_api_set_msg_thread_safe (vlibapi_get_main (), probe_base + VL_API_MIHOMO_PROBE_START, 1);
   vl_api_set_msg_thread_safe (vlibapi_get_main (), probe_base + VL_API_MIHOMO_PROBE_CANCEL, 1);
   vl_api_set_msg_thread_safe (vlibapi_get_main (), probe_base + VL_API_MIHOMO_PROBE_GET, 1);

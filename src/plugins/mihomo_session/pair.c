@@ -118,6 +118,7 @@ typedef struct
   u32 extra[MIHOMO_DIALER_DEPTH - 1];
   u8 count;
   bool packet;
+  bool probe;
   bool activity; /* Authenticated datagram awaiting the SFDP owner, independent of FIN. */
 } dial_path_t;
 
@@ -508,7 +509,7 @@ reserve_path (u32 id)
 {
   session_pair_t *p = &pairs[id];
   dial_path_t *path = &paths[id];
-  int count = mihomo_dialer_resolve (p->outbound_index, p->udp, path->outbound);
+  int count = mihomo_dialer_resolve (p->outbound_index, p->udp, !path->probe, path->outbound);
   if (count <= 1)
     return count == 1;
   u32 owner = mihomo_pair_owner (id);
@@ -1505,6 +1506,18 @@ stream_connect (transport_endpoint_cfg_t *tep)
   if (!sep->is_ip4 || !ext || ext->len != sizeof (ext->stream) ||
       ext->stream.protocol != stream_proto || !sm->workers)
     return SESSION_E_INVALID;
+  const char *domain = 0;
+  if (ext->stream.flags & MIHOMO_STREAM_USE_HOSTNAME)
+    {
+      transport_endpt_ext_cfg_t *crypto =
+	session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_CRYPTO);
+      if (!crypto || crypto->len != sizeof (crypto->crypto))
+	return SESSION_E_INVALID;
+      domain = (const char *) crypto->crypto.hostname;
+      if (!*domain || strnlen (domain, sizeof (crypto->crypto.hostname)) >=
+			sizeof (((pair_domain_t *) 0)->name))
+	return SESSION_E_INVALID;
+    }
   u32 index = ext->stream.context;
   if (!index || pool_is_free_index (sm->outbounds, index - 1))
     return SESSION_E_INVALID;
@@ -1519,6 +1532,9 @@ stream_connect (transport_endpoint_cfg_t *tep)
   session_pair_t *p = pairs + id;
   p->flow_index = ~0;
   p->state = PAIR_DIALING;
+  paths[id].probe = (ext->stream.flags & MIHOMO_STREAM_PROBE) != 0;
+  if (domain)
+    set_domain (id, domain);
   p->outbound_index = index;
   w->outbound_refs[index - 1]++;
   p->client = SESSION_INVALID_HANDLE;
@@ -1795,6 +1811,7 @@ service_owner (u32 id)
       *target = (pair_target_t){ 0 };
     }
   paths[id].activity = false;
+  paths[id].probe = false;
   clib_atomic_store_rel_n (&p->upstream, UP_IDLE);
   clib_atomic_store_rel_n (&p->cancelled, false);
   release_outbound (id);

@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+option version = "0.1.0";
+import "vnet/ip/ip_types.api";
+
+typedef mihomo_fakeip_pool
+{
+  u32 table_id;
+  vl_api_ip4_address_t base;
+  u8 prefix_len;
+  u32 capacity;
+  u32 ttl;
+  u32 grace;
+  u8 resolver_id;
+  bool fallback;
+  bool whitelist;
+};
+
+typedef mihomo_fakeip_filter
+{
+  string pattern[256];
+};
+
+/** Replace one pool. Delete by table_id. Use network base /15..29,
+    1..(address count - 5) slots, TTL 1..86400 seconds, grace 0..86400.
+    Up to 64 exact, +.suffix, .suffix or *.suffix patterns. */
+autoreply define mihomo_fakeip_config
+{
+  u32 client_index;
+  u32 context;
+  bool enable;
+  vl_api_mihomo_fakeip_pool_t pool;
+  u8 count;
+  vl_api_mihomo_fakeip_filter_t filters[count];
+};
+
+define mihomo_fakeip_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** One detail per filter in order, one empty pattern if count is zero. */
+define mihomo_fakeip_details
+{
+  u32 context;
+  vl_api_mihomo_fakeip_pool_t pool;
+  u8 count;
+  vl_api_mihomo_fakeip_filter_t filter;
+};

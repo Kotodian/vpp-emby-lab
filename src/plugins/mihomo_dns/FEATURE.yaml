@@ -2,6 +2,9 @@
 name: Mihomo DNS resolver
 maintainer: QianKaiLin <417350372@qq.com>
 features:
+  - Intercept IPv4 UDP/53 per ingress interface and answer A queries via the shared resolver
+  - Allocate Fake-IP leases per policy table with bounded slots and on-demand name pages
+  - Pin generation-checked mappings across workers and quarantine revoked leases until expiry
   - Resolve IPv4 A records via VPP Session in table 0 (enable Session first)
   - UDP with TCP retry on truncation, or persistent TCP
   - DoT and DoH over HTTP/2 or HTTP/1.1 with tlsopenssl, DoQ and DoH3 with quic and quic_quicly
@@ -24,6 +27,20 @@ description: |
   accumulate across reloads. in_use and pending track live entries and
   outstanding lookups. peak tracks each owner's maximum occupancy since
   the last capacity change. Disable resets all three gauges.
+  Intercept counters include intercepted, replies, servfail, malformed,
+  handoff_drops and waiting. The first packet worker owns incoming queries.
+  Configure one pool per policy table and select its table ID on ingress.
+  The mihomo plugin owns the aggregate route when loaded. The DNS plugin
+  never installs a route per lease. Exact, +.suffix, .suffix and *.suffix
+  filters select real answers in blacklist mode and synthetic answers in
+  whitelist mode. A full pool returns SERVFAIL unless fallback is enabled.
+  The pool resolver ID selects real destinations for forwarding. The
+  interface resolver ID selects ordinary and bypassed DNS responses.
+  /mihomo/fakeip/ counters use the pool slot as index. slot_bytes measures
+  allocated slots and page directory, name_bytes measures live name pages.
+  Both exclude the name hash and shared timer wheel. The global limit is
+  64 pools with 262144 slots in total. Active references block deletion.
+  Test ingress and lease lifetime with test_intercept.py and Scapy.
   Build mihomo_dns_test_plugin explicitly for test_resolver.py and
   test_stream.py. The test module is excluded from the default build and install.
 state: experimental

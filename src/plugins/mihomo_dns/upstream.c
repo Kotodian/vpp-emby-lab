@@ -187,7 +187,7 @@ dns_receive (vlib_main_t *vm, dns_worker_t *worker, ip4_address_t local, const u
 	ttl = 0;
     }
   u16 rcode = flags & DNS_RCODE_MASK;
-  dns_complete (vm, worker, entry, address, ttl > age ? ttl - age : 0,
+  dns_complete (vm, worker, entry, address, ttl > age ? ttl - age : 0, rcode,
 		(flags & DNS_TC) || (rcode && rcode != DNS_RCODE_NAME_ERROR));
   return;
 

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_dns/stream.h>
+#include <dns/dns_packet.h>
 #include <vppinfra/interrupt.h>
 
 /* One exchange per DNS owner and upstream. Only the owner touches its pending list and
@@ -593,7 +594,7 @@ run_owner (exchange_t *x, vlib_main_t *vm)
 	  else if (vec_len (x->reply))
 	    dns_receive (vm, w, entry->source, x->reply, vec_len (x->reply), entry, 0, x->age);
 	  if (x->head == head)
-	    dns_complete (vm, w, entry, (ip4_address_t){}, 0, true);
+	    dns_complete (vm, w, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE, true);
 	}
       vec_free (x->reply);
       clib_atomic_store_rel_n (&x->state, IDLE);

@@ -108,3 +108,31 @@ define mihomo_dns_resolver_details
   u32 capacity;
   vl_api_mihomo_dns_resolver_endpoint_t item;
 };
+
+/** Intercept ingress IPv4 UDP/53. resolver_id selects the upstream for
+    ordinary and bypassed queries. Delete by sw_if_index. */
+autoreply define mihomo_dns_intercept
+{
+  u32 client_index;
+  u32 context;
+  bool enable;
+  u32 sw_if_index;
+  u32 table_id;
+  u8 resolver_id;
+  bool fakeip;
+};
+
+define mihomo_dns_intercept_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_dns_intercept_details
+{
+  u32 context;
+  u32 sw_if_index;
+  u32 table_id;
+  u8 resolver_id;
+  bool fakeip;
+};

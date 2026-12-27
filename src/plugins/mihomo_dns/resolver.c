@@ -43,7 +43,8 @@ reset_worker (u32 thread, u32 capacity, bool datagrams)
   dns_set (worker, pending, 0);
   if (capacity)
     {
-      pool_init_fixed (worker->entries, capacity);
+      _pool_init_fixed ((void **) &worker->entries, sizeof (*worker->entries), capacity,
+			CLIB_CACHE_LINE_BYTES);
       vec_validate_aligned (worker->keys, capacity - 1, CLIB_CACHE_LINE_BYTES);
       worker->by_name = hash_create_mem (capacity, sizeof (dns_key_t), sizeof (uword));
       if (datagrams)
@@ -112,7 +113,7 @@ dns_configure (dns_resolver_t *resolvers, u32 capacity)
   dns_main_t *dm = &mihomo_dns_main;
   bool datagrams = false;
   u8 changed = 0;
-  if (capacity > 4096 || !!capacity != !!resolvers[0].endpoints)
+  if (capacity > DNS_MAX_CAPACITY || !!capacity != !!resolvers[0].endpoints)
     return VNET_API_ERROR_INVALID_VALUE;
   for (u32 i = 0; i < DNS_MAX_RESOLVERS; i++)
     {
@@ -133,6 +134,7 @@ dns_configure (dns_resolver_t *resolvers, u32 capacity)
   int rv = dns_channels_configure (owners, resolvers, datagrams, changed);
   if (rv)
     return rv;
+  dns_intercept_flush (changed);
   for (u32 i = 0; i < clib_max (dm->owners, owners); i++)
     {
       u32 thread = dns_owner_thread (i);
@@ -164,5 +166,5 @@ dns_configure (dns_resolver_t *resolvers, u32 capacity)
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
-  .description = "Mihomo IPv4 DNS resolver",
+  .description = "Mihomo IPv4 DNS resolver, intercept and Fake-IP",
 };

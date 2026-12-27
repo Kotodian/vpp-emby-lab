@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Run like test_resolver.py with Scapy and the same no-pci PG harness."""
+
+import time
+from scapy.all import DNS, DNSQR, DNSRR, Ether, IP, UDP, rdpcap, wrpcap
+from test_resolver import main, wait_for
+
+
+def check_intercept(client, root, workers, probe):
+    api = client.api
+
+    def cli(command):
+        reply = api.cli_inband(cmd=command)
+        assert reply.retval == 0, (command, reply)
+        return reply.reply.strip()
+
+    cli("session enable")
+    cli("create packet-generator interface pg0")
+    cli("set int ip address pg0 192.0.2.1/24")
+    cli("set int state pg0 up")
+    for host in (2, 53):
+        cli(f"set ip neighbor pg0 192.0.2.{host} 02:00:00:00:00:{host:02x} static")
+    capture = root / "tx.pcap"
+    cli(f"packet-generator capture pg0 pcap {capture}")
+    index = api.sw_interface_dump(name_filter_valid=True, name_filter="pg0")[
+        0
+    ].sw_if_index
+    config = dict(table_id=101, base="198.18.0.0", prefix_len=16, capacity=1, ttl=1)
+
+    def pool(enable=True, patterns=("+.real.test",), **changes):
+        return api.mihomo_fakeip_config(
+            enable=enable,
+            pool=dict(config, **changes),
+            count=len(patterns),
+            filters=[dict(pattern=p) for p in patterns],
+        ).retval
+
+    def intercept(enable=True, fakeip=True):
+        return api.mihomo_dns_intercept(
+            enable=enable, sw_if_index=index, table_id=101, fakeip=fakeip
+        ).retval
+
+    assert pool(base="192.0.2.0", prefix_len=24) < 0
+    assert pool(base="198.18.0.1") < 0
+    assert pool(patterns=["bad..test"]) < 0
+    assert pool(base="198.19.0.0") == pool() == 0
+    assert api.mihomo_fakeip_dump()[0].filter.pattern == "+.real.test"
+    assert intercept() == 0
+    assert api.mihomo_dns_intercept_dump()[0].sw_if_index == index
+
+    def send(packet, worker=0, start=True):
+        name = f"rx{packet[DNS].id}_{worker}"
+        path = root / f"{name}.pcap"
+        wrpcap(str(path), [packet])
+        cli(
+            f"packet-generator new {{ name {name} limit 1 worker {worker} "
+            f"node ip4-input interface pg0 pcap {path} }}"
+        )
+        if start:
+            cli(f"packet-generator enable-stream {name}")
+
+    def request(seq, label="Node.Test", **kwargs):
+        send(
+            IP(src="192.0.2.2", dst="203.0.113.53")
+            / UDP(sport=20000 + seq, dport=53)
+            / DNS(id=seq, rd=1, qd=DNSQR(qname=label)),
+            **kwargs,
+        )
+
+    def packets():
+        if not capture.exists() or capture.stat().st_size < 24:
+            return []
+        return [p for p in rdpcap(str(capture)) if DNS in p]
+
+    def reply(seq, address="198.18.0.4", rcode=0):
+        def answers():
+            return [p for p in packets() if p[DNS].qr and p[DNS].id == seq]
+
+        wait_for(answers)
+        (packet,) = answers()
+        assert packet[IP].src == "203.0.113.53" and packet[IP].dst == "192.0.2.2"
+        assert packet[UDP].sport == 53 and packet[UDP].dport == 20000 + seq
+        assert packet[DNS].rcode == rcode, packet.show(dump=True)
+        if rcode:
+            assert packet[DNS].ancount == 0
+        else:
+            assert packet[DNS].an.rdata == address
+        original = bytes(packet)
+        del packet[IP].chksum, packet[UDP].chksum
+        assert bytes(Ether(bytes(packet))) == original
+
+    peer = int(bool(workers))
+    request(1, start=False)
+    request(2, "node.test", worker=peer, start=False)
+    cli("packet-generator enable")
+    reply(1)
+    reply(2)
+    assert cli("test mihomo mapping 102 198.18.0.4") == "missing"
+    assert cli("test mihomo mapping hold 101 198.18.0.4") == "node.test"
+    assert pool() == 0
+    assert pool(capacity=2) < 0
+    assert pool(enable=False) < 0
+    request(3, "other.test")
+    reply(3, rcode=2)
+    time.sleep(1.1)
+    assert cli("test mihomo mapping 101 198.18.0.4") == "missing"
+    assert cli("test mihomo mapping name") == "node.test"
+    request(4, "other.test")
+    reply(4, rcode=2)
+    cli("test mihomo mapping release")
+    time.sleep(0.15)
+    request(5, "other.test")
+    reply(5)
+    assert cli("test mihomo mapping 101 198.18.0.4") == "other.test"
+    assert pool(enable=False) == 0 and not api.mihomo_fakeip_dump()
+    assert pool() == 0
+    request(6)
+    reply(6, rcode=2)
+
+    def resolver(timeout):
+        assert (
+            api.mihomo_dns_config(
+                enable=True, server="192.0.2.53", capacity=16, timeout_ms=timeout
+            ).retval
+            == 0
+        )
+
+    resolver(1500)
+    request(7, "one.real.test")
+    request(8, "ONE.real.test", worker=peer)
+    wait_for(lambda: probe.stats().joined == 1)
+    (upstream,) = [p for p in packets() if not p[DNS].qr]
+    send(
+        IP(src=upstream[IP].dst, dst=upstream[IP].src)
+        / UDP(sport=53, dport=upstream[UDP].sport)
+        / DNS(
+            id=upstream[DNS].id,
+            qr=1,
+            qd=upstream[DNS].qd,
+            an=DNSRR(rrname="one.real.test", ttl=60, rdata="203.0.113.7"),
+        ),
+        worker=peer,
+    )
+    reply(7, "203.0.113.7")
+    reply(8, "203.0.113.7")
+    assert intercept(fakeip=False) == 0
+    request(9, "one.real.test")
+    reply(9, "203.0.113.7")
+    assert probe.stats().queries == probe.stats().hits == 1
+    request(10)
+    wait_for(lambda: probe.stats().pending == 1)
+    resolver(120)
+    reply(10, rcode=2)
+    request(11)
+    reply(11, rcode=2)
+    resolver(1500)
+    request(12, "cancel.test")
+    wait_for(lambda: sum(probe.values("waiting")) == 1)
+    assert intercept(enable=False) == 0
+    wait_for(lambda: sum(probe.values("waiting")) == 0)
+    assert pool(enable=False) == 0
+    assert not api.mihomo_dns_intercept_dump() and not api.mihomo_fakeip_dump()
+    assert sum(probe.values("intercepted")) == 12
+    assert sum(probe.values("replies")) == 11
+
+    def gauge(field):
+        return sum(
+            sum(row) for row in probe.segment.get_counter(f"/mihomo/fakeip/{field}")
+        )
+
+    wait_for(lambda: gauge("slot_bytes") == 0)
+    assert gauge("name_bytes") == 0
+    assert pool(whitelist=True, patterns=("*.test",), fallback=True, grace=1) == 0
+    assert intercept() == 0
+    request(13, "allowed.test")
+    reply(13)
+    request(14, "full.test")
+    request(15, "sub.allowed.test")
+    wait_for(lambda: sum(probe.values("waiting")) == 2)
+    resolver(900)
+    reply(14, rcode=2)
+    reply(15, rcode=2)
+    assert gauge("full") == 4 and gauge("filtered") == 3
+    time.sleep(1.1)
+    assert cli("test mihomo mapping 101 198.18.0.4") == "allowed.test"
+    wait_for(lambda: gauge("in_use") == 0)
+    assert pool(prefix_len=15, capacity=131067, patterns=()) == intercept() == 0
+    cold = gauge("slot_bytes")
+    assert cold >= 16 * 131067 and gauge("name_bytes") == 0
+    # One timer tick can contain more than a frame of distinct expirations.
+    batch = root / "batch.pcap"
+    wrpcap(
+        str(batch),
+        [
+            IP(src="192.0.2.2", dst="203.0.113.53")
+            / UDP(sport=20000 + seq, dport=53)
+            / DNS(id=seq, rd=1, qd=DNSQR(qname=f"batch{seq}.test"))
+            for seq in range(512)
+        ],
+    )
+    cli(
+        f"packet-generator new {{ name batch limit 512 worker 0 "
+        f"node ip4-input interface pg0 pcap {batch} }}"
+    )
+    cli("packet-generator enable-stream batch")
+    wait_for(lambda: gauge("in_use") == 512)
+    names = gauge("name_bytes")
+    assert names >= 512 * 254
+    assert cli("test mihomo mapping 101 198.18.0.4") == "batch0.test"
+    wait_for(lambda: gauge("in_use") == 0)
+    assert gauge("name_bytes") == 0
+    assert intercept(enable=False) == pool(enable=False) == 0
+    assert gauge("slot_bytes") == 0
+    print(f"/15 slot + page directory {cold} bytes, 512 names {names} bytes")
+    print(
+        f"{workers} workers: leases, references, reload, bypass, cache and timeout passed"
+    )
+
+
+if __name__ == "__main__":
+    main(check_intercept)

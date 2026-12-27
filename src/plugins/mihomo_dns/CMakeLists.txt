@@ -2,6 +2,8 @@
 add_vpp_plugin(mihomo_dns
   SOURCES
   api.c
+  intercept.c
+  fakeip/fakeip.c
   resolver.c
   upstream.c
   session.c
@@ -12,9 +14,11 @@ add_vpp_plugin(mihomo_dns
   INSTALL_HEADERS
   mihomo_dns.h
   resolve.h
+  fakeip/fakeip.h
 
   API_FILES
   mihomo_dns.api
+  fakeip/mihomo_fakeip.api
 )
 
 # Explicitly built by the PG tests only. Keep the probe out of the plugin path.

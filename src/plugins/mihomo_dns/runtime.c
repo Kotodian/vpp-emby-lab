@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_dns/resolver.h>
+#include <dns/dns_packet.h>
 
 #include <sys/random.h>
 
@@ -171,6 +172,7 @@ dns_expire_entry (dns_worker_t *worker, dns_entry_t *entry)
     {
       if (!finish_request (worker, entry, true))
 	return;
+      dns_intercept_finish (worker, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE);
       dns_count (worker, timeouts);
     }
   else
@@ -223,10 +225,11 @@ expire_due (dns_worker_t *worker, f64 now, bool reclaim)
 
 void
 dns_complete (vlib_main_t *vm, dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address,
-	      u32 ttl, bool retry)
+	      u32 ttl, u8 rcode, bool retry)
 {
   if (!finish_request (worker, entry, retry))
     return;
+  dns_intercept_finish (worker, entry, address, ttl, retry ? DNS_RCODE_SERVER_FAILURE : rcode);
   if (!ttl || ttl > 0x7fffffff)
     {
       dns_count (worker, failed);
@@ -242,9 +245,15 @@ dns_complete (vlib_main_t *vm, dns_worker_t *worker, dns_entry_t *entry, ip4_add
     }
 }
 
-static int
-dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_result_t *result)
+int
+dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_result_t *result,
+	    u32 *slot)
 {
+  if (!mihomo_dns_main.capacity)
+    return VNET_API_ERROR_FEATURE_DISABLED;
+  if (key->resolver_id >= DNS_MAX_RESOLVERS ||
+      !mihomo_dns_main.resolvers[key->resolver_id].endpoints)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
   dns_worker_t *worker = &mihomo_dns_main.workers[vm->thread_index];
   if (!worker->capacity)
     {
@@ -308,6 +317,8 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
 	  dns_set (worker, peak, worker->peak);
 	}
     }
+  if (slot)
+    *slot = entry - worker->entries;
   result->state = entry->state;
   if (entry->state == MIHOMO_DNS_STATE_READY)
     result->address = entry->address;
@@ -323,13 +334,9 @@ mihomo_dns_resolve_in (vlib_main_t *vm, u8 resolver_id, const char *name, bool l
   if (!result)
     return VNET_API_ERROR_INVALID_VALUE;
   *result = (mihomo_dns_result_t){};
-  if (!mihomo_dns_main.capacity)
-    return VNET_API_ERROR_FEATURE_DISABLED;
-  if (resolver_id >= DNS_MAX_RESOLVERS || !mihomo_dns_main.resolvers[resolver_id].endpoints)
-    return VNET_API_ERROR_NO_SUCH_ENTRY;
   if (!vm || vm != vlib_get_main () || !name || !dns_encode_name (name, key.name))
     return VNET_API_ERROR_INVALID_VALUE;
-  return dns_lookup (vm, &key, lookup_only, result);
+  return dns_lookup (vm, &key, lookup_only, result, 0);
 }
 
 int

@@ -467,7 +467,7 @@ def check_dns(client, runtime, workers, probe):
     print(stats())
 
 
-def main():
+def main(check=check_dns):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--workers", type=int, choices=(0, 2), default=0)
@@ -507,7 +507,7 @@ dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {tag} }}
                 client.connect("mihomo-dns-test")
                 try:
                     with Probe(client.api, Path(runtime), args.workers) as probe:
-                        check_dns(client, Path(runtime), args.workers, probe)
+                        check(client, Path(runtime), args.workers, probe)
                 finally:
                     client.disconnect()
             finally:

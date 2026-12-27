@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <mihomo_dns/resolve.h>
+#include <mihomo_dns/fakeip/fakeip.h>
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 
@@ -67,6 +68,55 @@ probe_command (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd
 VLIB_CLI_COMMAND (dns_probe_command, static) = {
   .path = "test mihomo dns",
   .function = probe_command,
+};
+
+/* A test-only reference survives a scheduler turn and configuration calls. */
+static clib_error_t *
+mapping_command (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  static u64 held;
+  u32 table;
+  ip4_address_t addr;
+  mihomo_fakeip_result_t result;
+  if (held && unformat (input, "name"))
+    {
+      __typeof__ (mihomo_fakeip_held_name) *held_name =
+	vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_held_name");
+      char name[254];
+      if (!held_name || held_name (held, name))
+	return clib_error_return (0, "missing held name");
+      vlib_cli_output (vm, "%s", name);
+      return 0;
+    }
+  if (held && unformat (input, "release"))
+    {
+      __typeof__ (mihomo_fakeip_release) *release =
+	vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_release");
+      if (!release)
+	return clib_error_return (0, "missing release symbol");
+      release (held);
+      held = 0;
+      return 0;
+    }
+  bool hold = unformat (input, "hold");
+  if ((hold && held) || !unformat (input, "%u %U", &table, unformat_ip4_address, &addr))
+    return clib_error_return (0, "expected [hold] table address or release");
+  __typeof__ (mihomo_fakeip_lookup) *lookup = vlib_get_plugin_symbol (
+    "mihomo_dns_plugin.so", hold ? "mihomo_fakeip_hold" : "mihomo_fakeip_lookup");
+  if (!lookup || lookup (table, addr, &result))
+    vlib_cli_output (vm, "missing");
+  else
+    {
+      if (hold)
+	held = result.handle;
+      vlib_cli_output (vm, "%s", result.name);
+    }
+  return 0;
+}
+
+VLIB_CLI_COMMAND (mapping_probe_command, static) = {
+  .path = "test mihomo mapping",
+  .function = mapping_command,
 };
 
 static clib_error_t *

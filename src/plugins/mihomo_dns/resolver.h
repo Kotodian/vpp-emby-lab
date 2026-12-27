@@ -4,6 +4,7 @@
 #include <vnet/vnet.h>
 #include <mihomo_dns/resolve.h>
 
+#define DNS_MAX_CAPACITY  4096
 #define DNS_MAX_UPSTREAMS 8
 #define DNS_MAX_RESOLVERS 8
 #define DNS_MAX_PEERS	  (DNS_MAX_UPSTREAMS * DNS_MAX_RESOLVERS)
@@ -77,6 +78,8 @@ typedef struct
   u8 cursor, next_upstream[DNS_MAX_RESOLVERS];
   u16 random_ids[128];
 } dns_worker_t;
+STATIC_ASSERT_OFFSET_OF (dns_worker_t, entries, 0);
+STATIC_ASSERT (sizeof (dns_worker_t) % CLIB_CACHE_LINE_BYTES == 0, "worker stride");
 
 #define foreach_dns_counter(_)                                                                     \
   _ (queries)                                                                                      \
@@ -92,6 +95,12 @@ typedef struct
   _ (send_errors)                                                                                  \
   _ (in_use)                                                                                       \
   _ (pending)                                                                                      \
+  _ (waiting)                                                                                      \
+  _ (handoff_drops)                                                                                \
+  _ (intercepted)                                                                                  \
+  _ (replies)                                                                                      \
+  _ (servfail)                                                                                     \
+  _ (malformed)                                                                                    \
   _ (peak)
 
 typedef struct
@@ -110,6 +119,18 @@ typedef struct
   u32 capacity, owners;
 } dns_main_t;
 
+typedef struct
+{
+  u32 table_id, generation;
+  u8 resolver_id;
+  bool fakeip;
+} dns_intercept_t;
+
+extern dns_intercept_t *dns_interfaces;
+int dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, bool fakeip);
+void dns_intercept_finish (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address, u32 ttl,
+			   u8 rcode);
+void dns_intercept_flush (u8 changed);
 extern dns_main_t mihomo_dns_main;
 extern vlib_node_registration_t mihomo_dns_sched_node;
 
@@ -150,7 +171,9 @@ u32 dns_query (const dns_worker_t *worker, const dns_entry_t *entry, u8 *msg);
 void dns_receive (vlib_main_t *vm, dns_worker_t *worker, ip4_address_t local, const u8 *msg,
 		  u32 size, dns_entry_t *stream, u64 peers, u32 age);
 void dns_complete (vlib_main_t *vm, dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address,
-		   u32 ttl, bool retry);
+		   u32 ttl, u8 rcode, bool retry);
+int dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only,
+		mihomo_dns_result_t *result, u32 *slot);
 int dns_configure (dns_resolver_t *resolvers, u32 capacity);
 void dns_flush (dns_worker_t *worker, u8 changed);
 u32 dns_owner_thread (u32 index);

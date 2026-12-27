@@ -16,6 +16,8 @@ typedef struct
   bool retry;
   f64 retry_at;
 } dns_channel_t;
+STATIC_ASSERT_OFFSET_OF (dns_channel_t, listener, 0);
+STATIC_ASSERT_SIZEOF (dns_channel_t, CLIB_CACHE_LINE_BYTES);
 
 static dns_channel_t *channels;
 static uword *udp_peers;

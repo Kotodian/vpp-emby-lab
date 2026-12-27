@@ -147,6 +147,34 @@ vl_api_mihomo_dns_upstreams_t_handler (vl_api_mihomo_dns_upstreams_t *mp)
   REPLY_MACRO_END (VL_API_MIHOMO_DNS_UPSTREAMS_REPLY);
 }
 
+static void
+vl_api_mihomo_dns_intercept_t_handler (vl_api_mihomo_dns_intercept_t *mp)
+{
+  vl_api_mihomo_dns_intercept_reply_t *rmp;
+  int rv =
+    dns_intercept_set (mp->sw_if_index, mp->enable, mp->table_id, mp->resolver_id, mp->fakeip);
+  REPLY_MACRO_END (VL_API_MIHOMO_DNS_INTERCEPT_REPLY);
+}
+
+static void
+vl_api_mihomo_dns_intercept_dump_t_handler (vl_api_mihomo_dns_intercept_dump_t *mp)
+{
+  vl_api_mihomo_dns_intercept_details_t *rmp;
+  u32 context = mp->context;
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  if (!rp)
+    return;
+  dns_intercept_t *cfg;
+  vec_foreach (cfg, dns_interfaces)
+    if (cfg->generation)
+      REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_DNS_INTERCEPT_DETAILS, rp, context, ({
+				  rmp->sw_if_index = cfg - dns_interfaces;
+				  rmp->table_id = cfg->table_id;
+				  rmp->resolver_id = cfg->resolver_id;
+				  rmp->fakeip = cfg->fakeip;
+				}));
+}
+
 #include <mihomo_dns/mihomo_dns.api.c>
 
 static clib_error_t *

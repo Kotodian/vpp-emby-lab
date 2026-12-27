@@ -39,11 +39,14 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
   u8 *buffer;
   u32 received;
-  u32 job_index;
+  clib_thread_index_t thread_index;
+  u16 kdf_state;
   u8 salt[16];
+  u8 key[32];
 } snell_flow_t;
 
 STATIC_ASSERT_OFFSET_OF (snell_flow_t, cacheline1, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_OFFSET_OF (snell_flow_t, key, CLIB_CACHE_LINE_BYTES + 32);
 STATIC_ASSERT_SIZEOF (snell_flow_t, 2 * CLIB_CACHE_LINE_BYTES);
 
 typedef struct
@@ -80,7 +83,6 @@ snell_count (u32 index)
 }
 
 void snell_kdf_init (void);
-int snell_submit (u32 pair_index, const u8 *salt);
-int snell_collect (u32 pair_index);
-void snell_cancel (u32 pair_index);
+int snell_derive_key (u32 pair_index);
+bool snell_cancel (u32 pair_index);
 int snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity);

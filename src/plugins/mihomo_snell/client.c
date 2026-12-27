@@ -46,21 +46,23 @@ prepare (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *sr
   snell_count (SNELL_OPENED);
 }
 
-static void
+static bool
 release (u32 id)
 {
   snell_flow_t *f = &snell_flows[id];
   if (f->config_index == ~0u)
-    return;
-  snell_cancel (id);
+    return true;
+  if (!snell_cancel (id))
+    return false;
   vec_free (f->buffer);
   vnet_crypto_ctx_t *tx = f->tx_ctx, *rx = f->rx_ctx;
   if (tx->cipher_key_sz)
     vnet_crypto_ctx_set_cipher_key (tx, 0, 0);
   if (rx->cipher_key_sz)
     vnet_crypto_ctx_set_cipher_key (rx, 0, 0);
-  *f = (snell_flow_t){ .tx_ctx = tx, .rx_ctx = rx, .config_index = ~0u, .job_index = ~0u };
+  *f = (snell_flow_t){ .tx_ctx = tx, .rx_ctx = rx, .config_index = ~0u };
   snell_count (SNELL_CLOSED);
+  return true;
 }
 
 static const mihomo_dgram_vft_t datagram = {
@@ -83,14 +85,13 @@ initialize (void)
   vnet_crypto_ctx_destroy (vlib_get_main (), probe);
   if (!supported)
     return VNET_API_ERROR_INIT_FAILED;
-  snell_kdf_init ();
   u32 workers = vlib_get_n_threads ();
   vec_validate_aligned (snell_flows, workers * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  snell_kdf_init ();
   /* Reserve crypto contexts under the configuration barrier, outside IO. */
   for (u32 i = 1; i < vec_len (snell_flows); i++)
     {
       snell_flows[i].config_index = ~0u;
-      snell_flows[i].job_index = ~0u;
       snell_flows[i].tx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
       snell_flows[i].rx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
     }

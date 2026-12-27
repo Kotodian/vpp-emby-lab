@@ -38,7 +38,9 @@ typedef struct
   void (*prepare) (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src,
 		   u16 sport, const ip4_address_t *dst, u16 dport);
   int (*service) (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity);
-  void (*release) (u32 id);
+  /* Return false to retain the pair and its outbound until the adapter
+     wakes the pair owner to retry release. */
+  bool (*release) (u32 id);
 } mihomo_dgram_vft_t;
 
 typedef struct
@@ -64,6 +66,12 @@ typedef struct
 } session_outbound_t;
 
 #define PAIRS_PER_WORKER 128
+
+static inline u32
+mihomo_pair_owner (u32 id)
+{
+  return (id - 1) / PAIRS_PER_WORKER;
+}
 
 typedef struct
 {

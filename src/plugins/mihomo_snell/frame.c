@@ -321,9 +321,7 @@ handshake (session_t *s, u32 pair_index, const snell_config_t *cfg)
   int rv;
   if (f->state == TX_KEY)
     {
-      if (f->job_index == ~0u)
-	return snell_submit (pair_index, 0);
-      rv = snell_collect (pair_index);
+      rv = snell_derive_key (pair_index);
       if (rv <= 0)
 	return rv;
       f->state = HELLO;
@@ -342,17 +340,15 @@ handshake (session_t *s, u32 pair_index, const snell_config_t *cfg)
       rv = receive (s, f, p->salt_len, &region);
       if (rv <= 0)
 	return rv;
-      u8 salt[16];
       for (u32 i = 0; i < 16; i++)
-	salt[i] = p->mask[i] ^ region.data[p->pos[i]];
+	f->salt[i] = p->mask[i] ^ region.data[p->pos[i]];
       if (!consume_region (s, &region))
 	return -1;
       f->state = RX_KEY;
-      return snell_submit (pair_index, salt);
     }
   if (f->state == RX_KEY)
     {
-      rv = snell_collect (pair_index);
+      rv = snell_derive_key (pair_index);
       if (rv <= 0)
 	return rv;
       f->state = REPLY;

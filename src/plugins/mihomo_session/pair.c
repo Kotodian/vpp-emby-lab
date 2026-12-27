@@ -97,12 +97,6 @@ pair_uses_outbound (u32 index)
   return false;
 }
 
-static inline u32
-owner (u32 id)
-{
-  return (id - 1) / PAIRS_PER_WORKER;
-}
-
 /* A bit coalesces repeated FIFO notifications. Dispatch always reads
    the current route, never an endpoint pointer saved by another worker. */
 static void
@@ -216,11 +210,12 @@ void
 pair_unreserve (u32 index)
 {
   u32 id = pair_by_flow[index];
-  ASSERT (id && owner (id) == vlib_get_thread_index () && pairs[id].state == PAIR_RESERVED);
+  ASSERT (id && mihomo_pair_owner (id) == vlib_get_thread_index () &&
+	  pairs[id].state == PAIR_RESERVED);
   pairs[id].outbound_index = 0;
   pairs[id].state = PAIR_FREE;
   pair_by_flow[index] = 0;
-  vec_add1 (workers[owner (id)].free_slots, id);
+  vec_add1 (workers[mihomo_pair_owner (id)].free_slots, id);
 }
 
 bool
@@ -249,7 +244,7 @@ cancel_pair (u32 id)
 {
   clib_atomic_store_rel_n (&pairs[id].cancelled, true);
   wake_upstream (id);
-  wake (owner (id), id);
+  wake (mihomo_pair_owner (id), id);
 }
 
 static u32
@@ -262,7 +257,7 @@ flows_deleted (const u32 *indices, u32 count)
       u32 id = pair_by_flow[indices[i]];
       if (!id)
 	continue;
-      ASSERT (owner (id) == vlib_get_thread_index ());
+      ASSERT (mihomo_pair_owner (id) == vlib_get_thread_index ());
       session_pair_t *p = &pairs[id];
       pair_by_flow[indices[i]] = 0;
       p->flow_index = ~0;
@@ -281,10 +276,10 @@ flows_deleted (const u32 *indices, u32 count)
 	  u8 result = SESSION_LOOKUP_RESULT_NONE;
 	  transport_connection_t *tc = session_lookup_connection_wt4 (
 	    0, &p->pending.dst, &p->pending.src, p->pending.dport, p->pending.sport,
-	    TRANSPORT_PROTO_TCP, owner (id), &result);
+	    TRANSPORT_PROTO_TCP, mihomo_pair_owner (id), &result);
 	  if (tc && tcp_get_connection_from_transport (tc)->state == TCP_STATE_SYN_RCVD)
 	    {
-	      session_t *s = session_get (tc->s_index, owner (id));
+	      session_t *s = session_get (tc->s_index, mihomo_pair_owner (id));
 	      if (s->listener_handle == listener && (!s->opaque || s->opaque == id))
 		{
 		  /* Reset posts a deferred transport cleanup. Hold this slot
@@ -307,7 +302,7 @@ static int
 accept_session (session_t *s)
 {
   u32 id = s->opaque;
-  if (!id || id >= vec_len (pairs) || owner (id) != s->thread_index)
+  if (!id || id >= vec_len (pairs) || mihomo_pair_owner (id) != s->thread_index)
     return -1;
   session_pair_t *p = &pairs[id];
   if (p->state == PAIR_FREE || p->client != s->handle)
@@ -365,7 +360,7 @@ static void
 upstream_done (u32 id)
 {
   clib_atomic_store_rel_n (&pairs[id].upstream, UP_DONE);
-  wake (owner (id), id);
+  wake (mihomo_pair_owner (id), id);
 }
 
 static void
@@ -378,7 +373,7 @@ stream_notify (u32 id, mihomo_stream_event_t event)
     case MIHOMO_STREAM_READY:
       /* Only the thread field is meaningful for a byte stream. */
       clib_atomic_store_rel_n (&p->upstream, session_make_handle (SESSION_INVALID_INDEX, thread));
-      wake (owner (id), id);
+      wake (mihomo_pair_owner (id), id);
       break;
     case MIHOMO_STREAM_ERROR:
       clib_atomic_store_rel_n (&p->cancelled, true);
@@ -447,7 +442,7 @@ connected (u32 wrk, u32 id, session_t *s, session_error_t error)
     }
   s->opaque = id;
   clib_atomic_store_rel_n (&pairs[id].upstream, s->handle);
-  wake (owner (id), id);
+  wake (mihomo_pair_owner (id), id);
   wake (s->thread_index, id);
   return 0;
 }
@@ -460,7 +455,7 @@ half_cleanup (session_t *s)
   if (s->flags & SESSION_F_APP_CLOSED)
     upstream_done (id);
   clib_atomic_store_rel_n (&pairs[id].half_open, SESSION_INVALID_HANDLE);
-  wake (owner (id), id);
+  wake (mihomo_pair_owner (id), id);
 }
 
 static void
@@ -533,7 +528,7 @@ cleanup (session_t *s, session_cleanup_ntf_t ntf)
 	}
       else
 	p->state = PAIR_RESERVED;
-      wake (owner (id), id);
+      wake (mihomo_pair_owner (id), id);
     }
   else
     upstream_done (id);
@@ -563,7 +558,7 @@ static void
 wake_peer (u32 id, bool active)
 {
   if (active)
-    wake (owner (id), id);
+    wake (mihomo_pair_owner (id), id);
   else
     wake_upstream (id);
 }
@@ -735,7 +730,7 @@ service_stream (u32 id)
 	{
 	  b->offset = 0;
 	  clib_atomic_store_rel_n (&p->length[0], 0);
-	  wake (owner (id), id);
+	  wake (mihomo_pair_owner (id), id);
 	}
       else
 	w->blocked++;
@@ -749,7 +744,7 @@ service_stream (u32 id)
       if (n)
 	{
 	  clib_atomic_store_rel_n (&p->length[1], n);
-	  wake (owner (id), id);
+	  wake (mihomo_pair_owner (id), id);
 	}
     }
   return;
@@ -807,7 +802,7 @@ service_side (u32 id, session_handle_t sh, bool active)
       if (activity)
 	{
 	  clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_DATAGRAM);
-	  wake (owner (id), id);
+	  wake (mihomo_pair_owner (id), id);
 	}
       if (rv < 0)
 	cancel_pair (id);
@@ -815,7 +810,7 @@ service_side (u32 id, session_handle_t sh, bool active)
 	{
 	  workers[s->thread_index].forwarded += length - header;
 	  clib_atomic_store_rel_n (&p->length[0], 0);
-	  wake (owner (id), id);
+	  wake (mihomo_pair_owner (id), id);
 	}
       else if (length)
 	workers[s->thread_index].blocked++;
@@ -867,8 +862,8 @@ service_owner (u32 id)
   /* UP_IDLE never left the tuple phase. Even a cancelled request clears
      both block pointers before publishing UP_DONE. */
   const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
-  if (up == UP_DONE && adapter)
-    adapter->release (id);
+  if (up == UP_DONE && adapter && !adapter->release (id))
+    return;
   if (up == UP_DONE)
     for (int i = 0; i < 2; i++)
       if (p->blocks[i])
@@ -878,7 +873,7 @@ service_owner (u32 id)
   clib_memset (&p->client, 0,
 	       STRUCT_OFFSET_OF (session_pair_t, cancelled) -
 		 STRUCT_OFFSET_OF (session_pair_t, client));
-  vec_add1 (workers[owner (id)].free_slots, id);
+  vec_add1 (workers[mihomo_pair_owner (id)].free_slots, id);
 }
 
 VLIB_NODE_FN (pair_node)
@@ -892,7 +887,7 @@ VLIB_NODE_FN (pair_node)
       session_pair_t *p = &pairs[id];
       session_handle_t sh = clib_atomic_load_acq_n (&p->upstream);
       if ((sh == UP_REQUEST && vm->thread_index == transport_cl_thread ()) ||
-	  (sh == UP_STREAM_REQUEST && vm->thread_index == owner (id)))
+	  (sh == UP_STREAM_REQUEST && vm->thread_index == mihomo_pair_owner (id)))
 	connect_upstream (id);
       else if (sh == UP_CONNECTING && vm->thread_index == transport_cl_thread () &&
 	       clib_atomic_load_acq_n (&p->cancelled))
@@ -912,7 +907,7 @@ VLIB_NODE_FN (pair_node)
 	  else
 	    service_side (id, sh, true);
 	}
-      if (owner (id) == vm->thread_index)
+      if (mihomo_pair_owner (id) == vm->thread_index)
 	service_owner (id);
       processed++;
     }

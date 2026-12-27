@@ -9,30 +9,13 @@ extern int argon2id_hash_raw (u32, u32, u32, const void *, size_t, const void *,
 
 enum
 {
-  FREE,
-  PENDING,
-  DONE,
-  CANCELLED
+  KDF_IDLE,
+  KDF_PENDING,
+  KDF_DONE,
+  KDF_FAILED,
+  KDF_CANCELLED
 };
-typedef struct
-{
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  u32 state;
-  clib_thread_index_t thread_index;
-  u8 psk_len;
-  u8 is_tx : 1, failed : 1;
-  u32 pair_index;
-  u8 salt[16] __clib_aligned (16);
-  u8 key[32];
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
-  u8 psk[255];
-} kdf_job_t;
 
-STATIC_ASSERT_OFFSET_OF (kdf_job_t, psk, CLIB_CACHE_LINE_BYTES);
-
-/* Two slots per pair permit reuse during cancellation. The process owns
-   a pending slot until it publishes DONE or observes cancellation. */
-static kdf_job_t *jobs;
 static void *pending;
 static vlib_node_registration_t dispatch_node;
 static vlib_node_registration_t kdf_process;
@@ -40,45 +23,45 @@ static vlib_node_registration_t kdf_process;
 void
 snell_kdf_init (void)
 {
-  vec_validate_aligned (jobs, 2 * vlib_get_n_threads () * PAIRS_PER_WORKER - 1,
-			CLIB_CACHE_LINE_BYTES);
-  clib_interrupt_init (&pending, vec_len (jobs));
+  clib_interrupt_init (&pending, vec_len (snell_flows));
 }
 
 static void
-clear_job (kdf_job_t *job)
+derive (u32 pair_index)
 {
-  explicit_bzero (job->psk, sizeof (job->psk));
-  explicit_bzero (job->salt, sizeof (job->salt));
-  explicit_bzero (job->key, sizeof (job->key));
-  clib_atomic_store_rel_n (&job->state, FREE);
-}
-
-static void
-derive (u32 index)
-{
-  kdf_job_t *job = &jobs[index];
-  if (clib_atomic_load_acq_n (&job->state) == CANCELLED)
+  snell_flow_t *f = &snell_flows[pair_index];
+  if (clib_atomic_load_acq_n (&f->kdf_state) == KDF_PENDING)
     {
-      clear_job (job);
-      return;
+      /* The pair pins the outbound through release. Resolve the pool index
+	 on main and finish using the configuration before yielding. */
+      const snell_config_t *cfg = pool_elt_at_index (snell_configs, f->config_index);
+      clib_thread_index_t thread_index = f->thread_index;
+      bool failed = f->state == TX_KEY &&
+		    getrandom (f->salt, sizeof (f->salt), GRND_NONBLOCK) != sizeof (f->salt);
+      if (!failed)
+	failed = argon2id_hash_raw (3, 8, 1, cfg->psk, cfg->psk_len, f->salt, sizeof (f->salt),
+				    f->key, sizeof (f->key)) != 0;
+      if (PREDICT_FALSE (failed))
+	explicit_bzero (f->key, sizeof (f->key));
+      u16 result = failed ? KDF_FAILED : KDF_DONE;
+      /* The TCP owner can consume or release the flow immediately after publication. */
+      if (clib_atomic_bool_cmp_and_swap (&f->kdf_state, KDF_PENDING, result))
+	{
+	  snell_wake_pair (thread_index, pair_index);
+	  return;
+	}
     }
-  /* Publishing DONE lets the owner recycle the slot immediately. */
-  clib_thread_index_t thread_index = job->thread_index;
-  u32 pair_index = job->pair_index;
-  job->failed = job->is_tx && getrandom (job->salt, 16, GRND_NONBLOCK) != 16;
-  if (!job->failed)
-    job->failed =
-      argon2id_hash_raw (3, 8, 1, job->psk, job->psk_len, job->salt, 16, job->key, 32) != 0;
-  explicit_bzero (job->psk, sizeof (job->psk));
-  if (clib_atomic_cmp_and_swap (&job->state, PENDING, DONE) == PENDING)
-    snell_wake_pair (thread_index, pair_index);
-  else
-    clear_job (job);
+
+  /* Cancellation may precede dispatch or race Argon2. Return ownership
+     to the client worker, which can differ from the TCP owner. */
+  ASSERT (clib_atomic_load_acq_n (&f->kdf_state) == KDF_CANCELLED);
+  explicit_bzero (f->key, sizeof (f->key));
+  clib_atomic_store_rel_n (&f->kdf_state, KDF_IDLE);
+  snell_wake_pair (mihomo_pair_owner (pair_index), pair_index);
 }
 
 /* Marshal indices on main without the worker barrier taken by the
-   cross-thread process RPC. At most one event can exist per job. */
+   cross-thread process RPC. At most one event can exist per flow. */
 VLIB_NODE_FN (dispatch_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
@@ -125,64 +108,42 @@ VLIB_REGISTER_NODE (kdf_process, static) = {
 };
 
 int
-snell_submit (u32 pair_index, const u8 *salt)
+snell_derive_key (u32 pair_index)
 {
-  ASSERT (pair_index && pair_index < vec_len (snell_flows));
   snell_flow_t *f = &snell_flows[pair_index];
-  const snell_config_t *cfg = pool_elt_at_index (snell_configs, f->config_index);
-  u32 index = 2 * (pair_index - 1);
-  if (clib_atomic_load_acq_n (&jobs[index].state) != FREE)
-    index++;
-  kdf_job_t *job = &jobs[index];
-  if (clib_atomic_load_acq_n (&job->state) != FREE)
+  u16 state = clib_atomic_load_acq_n (&f->kdf_state);
+  if (state == KDF_IDLE)
+    {
+      f->thread_index = vlib_get_thread_index ();
+      clib_atomic_store_rel_n (&f->kdf_state, KDF_PENDING);
+      /* Both interrupt bitmaps use relaxed RMWs. Publish the flow before
+	 its bit, then the bit before the scheduler interrupt. */
+      clib_atomic_fence_rel ();
+      clib_interrupt_set_atomic (pending, pair_index);
+      clib_atomic_fence_rel ();
+      vlib_node_set_interrupt_pending (vlib_get_main_by_index (0), dispatch_node.index);
+      return 0;
+    }
+  if (state == KDF_PENDING)
+    return 0;
+  if (PREDICT_FALSE (state != KDF_DONE || f->thread_index != vlib_get_thread_index ()))
     return -1;
-  job->thread_index = vlib_get_thread_index ();
-  job->pair_index = pair_index;
-  job->is_tx = !salt;
-  job->psk_len = cfg->psk_len;
-  clib_memcpy_fast (job->psk, cfg->psk, cfg->psk_len);
-  if (salt)
-    clib_memcpy_fast (job->salt, salt, 16);
-  f->job_index = index;
-  clib_atomic_store_rel_n (&job->state, PENDING);
-  /* The interrupt bit is a relaxed RMW. Publish PENDING before the
-     dispatch node takes that bit with clib_interrupt_get_next_and_clear. */
-  clib_atomic_fence_rel ();
-  clib_interrupt_set_atomic (pending, index);
-  /* The scheduler must observe the job bit before the node interrupt. */
-  clib_atomic_fence_rel ();
-  vlib_node_set_interrupt_pending (vlib_get_main_by_index (0), dispatch_node.index);
-  return 0;
+  vnet_crypto_ctx_t *ctx = f->state == TX_KEY ? f->tx_ctx : f->rx_ctx;
+  int rv = vnet_crypto_ctx_set_cipher_key (ctx, f->key, 16) ? 1 : -1;
+  explicit_bzero (f->key, sizeof (f->key));
+  clib_atomic_store_rel_n (&f->kdf_state, KDF_IDLE);
+  return rv;
 }
 
-void
+bool
 snell_cancel (u32 pair_index)
 {
   snell_flow_t *f = &snell_flows[pair_index];
-  if (f->job_index == ~0u)
-    return;
-  kdf_job_t *job = &jobs[f->job_index];
-  if (clib_atomic_cmp_and_swap (&job->state, PENDING, CANCELLED) == DONE)
-    clear_job (job);
-  f->job_index = ~0u;
-}
-
-int
-snell_collect (u32 pair_index)
-{
-  snell_flow_t *f = &snell_flows[pair_index];
-  ASSERT (f->job_index < vec_len (jobs));
-  kdf_job_t *job = &jobs[f->job_index];
-  if (clib_atomic_load_acq_n (&job->state) != DONE)
-    return 0;
-  if (PREDICT_FALSE (job->pair_index != pair_index ||
-		     job->thread_index != vlib_get_thread_index ()))
-    return -1;
-  vnet_crypto_ctx_t *ctx = job->is_tx ? f->tx_ctx : f->rx_ctx;
-  int rv = !job->failed && vnet_crypto_ctx_set_cipher_key (ctx, job->key, 16) ? 1 : -1;
-  if (job->is_tx)
-    clib_memcpy_fast (f->salt, job->salt, 16);
-  clear_job (job);
-  f->job_index = ~0u;
-  return rv;
+  if (clib_atomic_load_acq_n (&f->kdf_state) == KDF_IDLE)
+    return true;
+  u16 state = clib_atomic_cmp_and_swap (&f->kdf_state, KDF_PENDING, KDF_CANCELLED);
+  if (state == KDF_PENDING || state == KDF_CANCELLED)
+    return false;
+  explicit_bzero (f->key, sizeof (f->key));
+  return true;
 }

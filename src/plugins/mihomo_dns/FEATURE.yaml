@@ -24,7 +24,7 @@ description: |
   accumulate across reloads. in_use and pending track live entries and
   outstanding lookups. peak tracks each owner's maximum occupancy since
   the last capacity change. Disable resets all three gauges.
-  Build mihomo_dns_test_plugin explicitly for test_bootstrap.py and
+  Build mihomo_dns_test_plugin explicitly for test_resolver.py and
   test_stream.py. The test module is excluded from the default build and install.
 state: experimental
 properties: [API]

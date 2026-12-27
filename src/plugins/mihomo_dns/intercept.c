@@ -2,10 +2,12 @@
 #include <mihomo_dns/resolver.h>
 #include <mihomo_dns/fakeip/fakeip.h>
 #include <dns/dns_packet.h>
+#include <vlib/unix/plugin.h>
 #include <vnet/udp/udp_packet.h>
 
 dns_intercept_t *dns_interfaces;
-static u32 forwarding_node = ~0;
+static mihomo_dns_slot_done_fn *slot_done;
+static mihomo_dns_slots_flush_fn *slots_flush;
 static u32 next_generation, queue_index = ~0;
 static vlib_node_registration_t query_node, reply_node;
 
@@ -53,9 +55,8 @@ finish_list (u32 slot, ip4_address_t address, u32 ttl, u8 rcode)
 static clib_error_t *
 dns_notification_init (vlib_main_t *vm)
 {
-  vlib_node_t *n = vlib_get_node_by_name (vm, (u8 *) "mihomo-fakeip-sched");
-  if (n)
-    forwarding_node = n->index;
+  slot_done = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_slot_done");
+  slots_flush = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_slots_flush");
   return 0;
 }
 
@@ -65,9 +66,9 @@ void
 dns_intercept_finish (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address, u32 ttl,
 		      u8 rcode)
 {
-  if (forwarding_node != ~0)
-    vlib_node_set_interrupt_pending (vlib_get_main_by_index (worker - mihomo_dns_main.workers),
-				     forwarding_node);
+  if (slot_done)
+    slot_done (worker - mihomo_dns_main.workers, entry - worker->entries,
+	       ttl && ttl <= 0x7fffffff && !rcode ? address : (ip4_address_t){});
   if (worker == &mihomo_dns_main.workers[dns_owner_thread (0)])
     finish_list (entry - worker->entries, address, ttl, rcode);
 }
@@ -75,10 +76,8 @@ dns_intercept_finish (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t ad
 void
 dns_intercept_flush (u8 changed)
 {
-  if (forwarding_node != ~0)
-    for (u32 i = 0; i < mihomo_dns_main.owners; i++)
-      vlib_node_set_interrupt_pending (vlib_get_main_by_index (dns_owner_thread (i)),
-				       forwarding_node);
+  if (slots_flush)
+    slots_flush (changed);
   if (!pool_elts (waiters))
     return;
   for (u32 i = 0; i < ARRAY_LEN (heads); i++)

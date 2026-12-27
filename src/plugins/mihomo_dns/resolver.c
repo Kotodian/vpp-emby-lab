@@ -70,12 +70,6 @@ reset_worker (u32 thread, u32 capacity, bool datagrams)
     }
 }
 
-u32
-dns_owner_thread (u32 index)
-{
-  return vlib_num_workers () ? vlib_get_worker_thread_index (index) : 0;
-}
-
 static bool
 validate_endpoint (dns_endpoint_t *ep)
 {

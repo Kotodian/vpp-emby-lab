@@ -24,7 +24,26 @@ bool mihomo_fakeip_conflict (u32 fib, ip4_address_t address, u8 len);
 void mihomo_fakeip_prepare (void);
 void mihomo_fakeip_cleanup (u32 index, clib_thread_index_t owner);
 bool mihomo_fakeip_reverse (vlib_buffer_t *b, u32 context);
-bool mihomo_fakeip_bound (u32 index);
+/* Only the SFDP owner accesses a binding. The return feature on another
+   worker reads just the published version, then hands off via SFDP. */
+typedef struct
+{
+  u64 handle;
+  ip4_address_t fake, real;
+  u16 original_port, translated_port;
+  u32 fib;
+  u32 published;
+  u32 pending;
+} mihomo_fakeip_binding_t;
+
+extern mihomo_fakeip_binding_t *mihomo_fakeip_bindings;
+
+static_always_inline bool
+mihomo_fakeip_bound (u32 index)
+{
+  return mihomo_fakeip_bindings && mihomo_fakeip_bindings[index].handle;
+}
+
 u16 mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
 			  sfdp_session_t *session, u32 index);
 

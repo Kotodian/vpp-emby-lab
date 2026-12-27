@@ -3,6 +3,8 @@
 
 #include <vnet/ip/ip.h>
 
+#define DNS_MAX_CAPACITY 4096
+
 enum
 {
   MIHOMO_DNS_STATE_MISSING = 0,
@@ -25,3 +27,10 @@ __clib_export int mihomo_dns_resolve_in (vlib_main_t *vm, u8 resolver_id, const 
 					 bool lookup_only, mihomo_dns_result_t *result);
 __clib_export int mihomo_dns_resolve (vlib_main_t *vm, const char *name, bool lookup_only,
 				      mihomo_dns_result_t *result);
+
+/* Slot belongs to the calling worker until completion or configuration flush.
+   The forwarding plugin detaches waiters synchronously before slot reuse. */
+__clib_export int mihomo_dns_resolve_slot (vlib_main_t *vm, u8 resolver_id, const char *name,
+					   mihomo_dns_result_t *result, u32 *slot);
+typedef void mihomo_dns_slot_done_fn (u32 thread, u32 slot, ip4_address_t address);
+typedef void mihomo_dns_slots_flush_fn (u8 changed);

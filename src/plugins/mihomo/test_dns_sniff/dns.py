@@ -85,7 +85,9 @@ class Wire:
         return udp, query
 
     def answer(self, name):
-        udp, query = self.upstream(name)
+        self.respond(*self.upstream(name))
+
+    def respond(self, udp, query):
         reply = DNS(
             id=query.id,
             qr=1,
@@ -125,12 +127,25 @@ class Wire:
         return reply.an.rdata
 
 
-def datagram(wire, fake, name):
-    wire.send(IP(src=CLIENT, dst=fake) / UDP(sport=4000, dport=9000) / name.encode())
-    wire.answer(name)
-    udp = wire.receive(0, CLIENT, REAL, UDP, 9000)
-    assert bytes(udp.payload) == name.encode()
-    return udp.sport
+def concurrent_datagrams(wire, first, second):
+    # Two sessions join the first lookup. Completing the other slot first
+    # must release only its own packet, even though all targets resolve alike.
+    def send(fake, port, payload):
+        wire.send(IP(src=CLIENT, dst=fake) / UDP(sport=port, dport=9000) / payload)
+
+    send(first, 4000, b"one")
+    pending = wire.upstream("one.example")
+    send(first, 4002, b"joined")
+    send(second, 4000, b"two")
+    wire.answer("two.example")
+    packet = wire.receive(0, CLIENT, REAL, UDP, 9000)
+    assert bytes(packet.payload) == b"two"
+    wire.quiet()
+    wire.respond(*pending)
+    replies = [wire.receive(0, CLIENT, REAL, UDP, 9000) for _ in range(2)]
+    ports = {bytes(reply.payload): reply.sport for reply in replies}
+    assert set(ports) == {b"one", b"joined"}
+    return [ports[b"one"], packet.sport]
 
 
 def tcp(wire, fake):
@@ -196,10 +211,7 @@ def check_dns(build, root, workers, daemon):
             IP(src=CLIENT, dst="198.18.0.6") / UDP(sport=4200, dport=9000) / b"unknown"
         )
         wire.quiet()
-        ports = [
-            datagram(wire, first, "one.example"),
-            datagram(wire, second, "two.example"),
-        ]
+        ports = concurrent_datagrams(wire, first, second)
         assert ports[0] != ports[1]
         for fake, port in zip((first, second), ports):
             wire.send(

@@ -327,9 +327,9 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
   return 0;
 }
 
-int
-mihomo_dns_resolve_in (vlib_main_t *vm, u8 resolver_id, const char *name, bool lookup_only,
-		       mihomo_dns_result_t *result)
+static_always_inline int
+resolve_name (vlib_main_t *vm, u8 resolver_id, const char *name, bool lookup_only,
+	      mihomo_dns_result_t *result, u32 *slot)
 {
   dns_key_t key = { .resolver_id = resolver_id };
   if (!result)
@@ -337,7 +337,21 @@ mihomo_dns_resolve_in (vlib_main_t *vm, u8 resolver_id, const char *name, bool l
   *result = (mihomo_dns_result_t){};
   if (!vm || vm != vlib_get_main () || !name || !dns_encode_name (name, key.name))
     return VNET_API_ERROR_INVALID_VALUE;
-  return dns_lookup (vm, &key, lookup_only, result, 0);
+  return dns_lookup (vm, &key, lookup_only, result, slot);
+}
+
+int
+mihomo_dns_resolve_slot (vlib_main_t *vm, u8 resolver_id, const char *name,
+			 mihomo_dns_result_t *result, u32 *slot)
+{
+  return resolve_name (vm, resolver_id, name, false, result, slot);
+}
+
+int
+mihomo_dns_resolve_in (vlib_main_t *vm, u8 resolver_id, const char *name, bool lookup_only,
+		       mihomo_dns_result_t *result)
+{
+  return resolve_name (vm, resolver_id, name, lookup_only, result, 0);
 }
 
 int

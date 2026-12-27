@@ -4,7 +4,6 @@
 #include <vnet/vnet.h>
 #include <mihomo_dns/resolve.h>
 
-#define DNS_MAX_CAPACITY  4096
 #define DNS_MAX_UPSTREAMS 8
 #define DNS_MAX_RESOLVERS 8
 #define DNS_MAX_PEERS	  (DNS_MAX_UPSTREAMS * DNS_MAX_RESOLVERS)
@@ -176,4 +175,8 @@ int dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only,
 		mihomo_dns_result_t *result, u32 *slot);
 int dns_configure (dns_resolver_t *resolvers, u32 capacity);
 void dns_flush (dns_worker_t *worker, u8 changed);
-u32 dns_owner_thread (u32 index);
+static_always_inline u32
+dns_owner_thread (u32 index)
+{
+  return vlib_num_workers () ? vlib_get_worker_thread_index (index) : 0;
+}

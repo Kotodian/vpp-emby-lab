@@ -8,25 +8,14 @@
 #include <vnet/fib/ip4_fib.h>
 #include <vnet/sfdp/sfdp_funcs.h>
 
-/* Only the SFDP owner accesses a binding. The return feature on another
-   worker reads just the published version, then hands off via SFDP. */
-typedef struct
-{
-  u64 handle;
-  ip4_address_t fake, real;
-  u16 original_port, translated_port;
-  u32 fib;
-  u32 published;
-  u32 pending;
-} binding_t;
-
 typedef struct
 {
   f64 deadline;
   u32 buffer;
   u32 session;
-  u32 fib;
+  ip4_address_t address;
   session_version_t version;
+  u16 prev, next, slot;
   u8 resolver;
 } pending_t;
 
@@ -34,53 +23,127 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
   pending_t *requests;
+  u16 *heads;
+  u16 ready;
 } worker_t;
 
 /* Session-indexed bindings are compact. Pending slots and their allocator
    are private to one worker, so no two workers share a writable pool. */
-STATIC_ASSERT_SIZEOF (binding_t, 32);
-STATIC_ASSERT_OFFSET_OF (binding_t, published, 24);
-STATIC_ASSERT_SIZEOF (pending_t, 24);
+STATIC_ASSERT_SIZEOF (mihomo_fakeip_binding_t, 32);
+STATIC_ASSERT_OFFSET_OF (mihomo_fakeip_binding_t, published, 24);
+STATIC_ASSERT_SIZEOF (pending_t, 32);
 STATIC_ASSERT_OFFSET_OF (pending_t, session, 12);
 STATIC_ASSERT_SIZEOF (worker_t, CLIB_CACHE_LINE_BYTES);
 STATIC_ASSERT_OFFSET_OF (worker_t, requests, 0);
 
-static binding_t *bindings;
+mihomo_fakeip_binding_t *mihomo_fakeip_bindings;
 static worker_t *workers;
 static typeof (mihomo_fakeip_hold) *hold;
 static typeof (mihomo_fakeip_release) *release;
 static typeof (mihomo_fakeip_held_name) *held_name;
-static typeof (mihomo_dns_resolve_in) *resolve;
+static typeof (mihomo_dns_resolve_slot) *resolve;
 
 void
 mihomo_fakeip_prepare (void)
 {
-  if (bindings)
+  if (mihomo_fakeip_bindings)
     return;
   hold = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_hold");
   release = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_release");
   held_name = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_held_name");
-  resolve = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_dns_resolve_in");
-  vec_validate_aligned (bindings, sfdp_num_sessions () - 1, CLIB_CACHE_LINE_BYTES);
+  resolve = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_dns_resolve_slot");
+  vec_validate_aligned (mihomo_fakeip_bindings, sfdp_num_sessions () - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (workers, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   worker_t *worker;
   vec_foreach (worker, workers)
-    pool_init_fixed (worker->requests, VLIB_FRAME_SIZE);
-}
-
-bool
-mihomo_fakeip_bound (u32 index)
-{
-  return bindings && bindings[index].handle;
+    {
+      _pool_init_fixed ((void **) &worker->requests, sizeof (pending_t), VLIB_FRAME_SIZE,
+			CLIB_CACHE_LINE_BYTES);
+      vec_validate_aligned (worker->heads, DNS_MAX_CAPACITY - 1, CLIB_CACHE_LINE_BYTES);
+    }
 }
 
 __clib_export int
 mihomo_fakeip_flow_domain (u32 flow_index, char *name)
 {
   u32 index = sfdp_session_from_flow_index (flow_index);
-  if (!name || !held_name || index >= vec_len (bindings) || !bindings[index].handle)
+  if (!name || !held_name || index >= vec_len (mihomo_fakeip_bindings) ||
+      !mihomo_fakeip_bindings[index].handle)
     return -1;
-  return held_name (bindings[index].handle, name);
+  return held_name (mihomo_fakeip_bindings[index].handle, name);
+}
+
+/* One-based links allow cancellation from either list in constant time.
+   The owner detaches the entire result before DNS can reuse its slot. */
+#define READY_SLOT ((u16) ~0)
+extern vlib_node_registration_t mihomo_fakeip_sched_node;
+
+static_always_inline void
+link_waiter (worker_t *w, pending_t *p, u16 slot)
+{
+  u16 *head = slot == READY_SLOT ? &w->ready : &w->heads[slot];
+  u16 link = 1 + (p - w->requests);
+  p->slot = slot;
+  p->prev = 0;
+  p->next = *head;
+  if (*head)
+    w->requests[*head - 1].prev = link;
+  *head = link;
+}
+
+static_always_inline void
+unlink_waiter (worker_t *w, pending_t *p)
+{
+  if (p->prev)
+    w->requests[p->prev - 1].next = p->next;
+  else if (p->slot == READY_SLOT)
+    w->ready = p->next;
+  else
+    w->heads[p->slot] = p->next;
+  if (p->next)
+    w->requests[p->next - 1].prev = p->prev;
+}
+
+__clib_export void
+mihomo_fakeip_slot_done (u32 thread, u32 slot, ip4_address_t address)
+{
+  if (!workers)
+    return;
+  worker_t *w = &workers[thread];
+  if (!w->heads[slot])
+    return;
+  while (w->heads[slot])
+    {
+      pending_t *p = pool_elt_at_index (w->requests, w->heads[slot] - 1);
+      unlink_waiter (w, p);
+      p->address = address;
+      link_waiter (w, p, READY_SLOT);
+    }
+  vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread), mihomo_fakeip_sched_node.index);
+}
+
+/* A configuration barrier can invalidate already queued results too. */
+__clib_export void
+mihomo_fakeip_slots_flush (u8 changed)
+{
+  worker_t *w;
+  vec_foreach (w, workers)
+    {
+      pending_t *p;
+      pool_foreach (p, w->requests)
+	if (changed & (1 << p->resolver))
+	  {
+	    p->address.as_u32 = 0;
+	    if (p->slot != READY_SLOT)
+	      {
+		unlink_waiter (w, p);
+		link_waiter (w, p, READY_SLOT);
+	      }
+	  }
+      if (w->ready)
+	vlib_node_set_interrupt_pending (vlib_get_main_by_index (w - workers),
+					 mihomo_fakeip_sched_node.index);
+    }
 }
 
 void
@@ -88,12 +151,13 @@ mihomo_fakeip_cleanup (u32 index, clib_thread_index_t owner)
 {
   if (!mihomo_fakeip_bound (index))
     return;
-  binding_t *binding = &bindings[index];
+  mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
   __atomic_store_n (&binding->published, 0, __ATOMIC_RELEASE);
   if (binding->pending)
     {
       worker_t *worker = &workers[owner];
       pending_t *p = pool_elt_at_index (worker->requests, binding->pending - 1);
+      unlink_waiter (worker, p);
       vlib_buffer_free_one (vlib_get_main (), p->buffer);
       pool_put (worker->requests, p);
       binding->pending = 0;
@@ -107,7 +171,7 @@ mihomo_fakeip_cleanup (u32 index, clib_thread_index_t owner)
 bool
 mihomo_fakeip_reverse (vlib_buffer_t *b, u32 context)
 {
-  if (!bindings)
+  if (!mihomo_fakeip_bindings)
     return false;
   ip4_header_t *ip = vlib_buffer_get_current (b);
   udp_header_t *ports = ip4_next_header (ip);
@@ -127,13 +191,14 @@ mihomo_fakeip_reverse (vlib_buffer_t *b, u32 context)
   if (clib_bihash_search_inline_24_8 (&sfdp_main.table4, &kv) ||
       sfdp_packet_dir_from_lookup (kv.value) == dir)
     return false;
-  binding_t *binding = &bindings[sfdp_session_index_from_lookup (kv.value)];
+  mihomo_fakeip_binding_t *binding =
+    &mihomo_fakeip_bindings[sfdp_session_index_from_lookup (kv.value)];
   return __atomic_load_n (&binding->published, __ATOMIC_ACQUIRE) ==
 	 1u + sfdp_session_version_from_lookup (kv.value);
 }
 
 static bool
-add_return_key (sfdp_session_t *session, u32 index, binding_t *binding)
+add_return_key (sfdp_session_t *session, u32 index, mihomo_fakeip_binding_t *binding)
 {
   sfdp_session_ip46_key_t key = { .key4 = session->keys[SFDP_SESSION_KEY_PRIMARY].key4 };
   sfdp_ip4_key_t *ip = &key.key4.ip4_key;
@@ -181,7 +246,7 @@ select_outbound (u32 fib, u32 index, ip4_address_t real)
     return false;
 
   sfdp_session_t *session = sfdp_session_at_index (index);
-  binding_t *binding = &bindings[index];
+  mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
   binding->real = real;
   switch (mihomo_outbound_get (outbound)->action)
     {
@@ -206,7 +271,7 @@ select_outbound (u32 fib, u32 index, ip4_address_t real)
 }
 
 static void
-translate (ip4_header_t *ip, binding_t *binding, bool reverse)
+translate (ip4_header_t *ip, mihomo_fakeip_binding_t *binding, bool reverse)
 {
   udp_header_t *ports = ip4_next_header (ip);
   u32 old_addr = reverse ? binding->real.as_u32 : binding->fake.as_u32;
@@ -243,7 +308,7 @@ translate (ip4_header_t *ip, binding_t *binding, bool reverse)
 static u16
 forward (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b, u32 index)
 {
-  binding_t *binding = &bindings[index];
+  mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
   ip4_header_t *ip = vlib_buffer_get_current (b);
   bool reverse = b->flow_id & 1;
   index_t outbound = mihomo_main.outbound_by_session[index];
@@ -262,10 +327,10 @@ u16
 mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
 		      sfdp_session_t *session, u32 index)
 {
-  if (!bindings)
+  if (!mihomo_fakeip_bindings)
     return MIHOMO_NEXT_DROP;
   u32 table = session->keys[SFDP_SESSION_KEY_PRIMARY].key4.context_id;
-  binding_t *binding = &bindings[index];
+  mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
   u32 fib = binding->handle ? binding->fib : fib_table_find (FIB_PROTOCOL_IP4, table);
   if (!mihomo_fakeip_enabled (fib) ||
       mihomo_buffer (b)->selected != mihomo_fakeip_routes[fib].generation ||
@@ -284,7 +349,8 @@ mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t 
   binding->fib = fib;
   binding->fake = ip->dst_address;
   mihomo_dns_result_t result;
-  if (resolve (vm, mapping.resolver_id, mapping.name, false, &result))
+  u32 slot;
+  if (resolve (vm, mapping.resolver_id, mapping.name, &result, &slot))
     return MIHOMO_NEXT_DROP;
   if (result.state == MIHOMO_DNS_STATE_READY && select_outbound (fib, index, result.address))
     return forward (vm, node, b, index);
@@ -300,7 +366,7 @@ mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t 
   p->version = session->session_version;
   p->buffer = vlib_get_buffer_index (vm, b);
   p->resolver = mapping.resolver_id;
-  p->fib = fib;
+  link_waiter (worker, p, slot);
   return MIHOMO_HELD;
 }
 
@@ -315,33 +381,31 @@ VLIB_NODE_FN (mihomo_fakeip_sched_node)
   u16 nexts[VLIB_FRAME_SIZE];
   u32 count = 0;
   f64 now = vlib_time_now (vm);
-  pending_t *p;
-  pool_foreach (p, worker->requests)
+  while (worker->ready)
     {
-      mihomo_dns_result_t result;
-      char name[254];
+      pending_t *p = pool_elt_at_index (worker->requests, worker->ready - 1);
+      unlink_waiter (worker, p);
       /* Deletion normally unlinks the waiter before SFDP recycles its
 	 index. Validate both links before consuming a completion. */
       u32 index = p->session;
       sfdp_session_t *session = sfdp_session_at_index_no_check (index);
       if (session->session_version != p->version ||
 	  session->owning_thread_index != vm->thread_index ||
-	  bindings[index].pending != 1 + (p - worker->requests))
+	  mihomo_fakeip_bindings[index].pending != 1 + (p - worker->requests))
 	{
 	  vlib_buffer_free_one (vm, p->buffer);
 	  pool_put (worker->requests, p);
 	  continue;
 	}
-      bool ok = now < p->deadline && mihomo_main.config_by_fib[p->fib].mode == MIHOMO_STATEFUL &&
-		!held_name (bindings[p->session].handle, name) &&
-		!resolve (vm, p->resolver, name, true, &result);
-      if (ok && result.state == MIHOMO_DNS_STATE_PENDING)
-	continue;
+      mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
+      u32 fib = binding->fib;
       vlib_buffer_t *b = vlib_get_buffer (vm, p->buffer);
-      bindings[index].pending = 0;
+      binding->pending = 0;
       buffers[count] = p->buffer;
-      if (ok && result.state == MIHOMO_DNS_STATE_READY &&
-	  select_outbound (p->fib, index, result.address))
+      if (now < p->deadline && p->address.as_u32 && mihomo_fakeip_enabled (fib) &&
+	  mihomo_buffer (b)->selected == mihomo_fakeip_routes[fib].generation &&
+	  mihomo_main.config_by_fib[fib].mode == MIHOMO_STATEFUL &&
+	  select_outbound (fib, index, p->address))
 	nexts[count] = forward (vm, node, b, index);
       else
 	{

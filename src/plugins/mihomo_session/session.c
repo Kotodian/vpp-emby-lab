@@ -61,42 +61,72 @@ ingress_attach (void)
   return 0;
 }
 
-/* Registration is confined to plugin init. Index zero is passive ingress.
-   SFDP pins the selected outbound DPO, including after group changes. */
-typedef struct
-{
-  const char *name;
-  mihomo_session_connect_fn *connect_fn;
-} session_outbound_t;
+/* DPO indices are one based. The barrier protects registry growth.
+   Preserve passive names until the last DPO unlock so a late binding
+   cannot silently change their meaning. */
+session_outbound_t *outbounds;
 
-static session_outbound_t *outbounds;
+static session_outbound_t *
+lookup_outbound (const char *name, bool create)
+{
+  session_outbound_t *ob, *slot = 0;
+  vec_foreach (ob, outbounds)
+    {
+      if (!ob->name)
+	slot = ob;
+      else if (!strcmp (name, ob->name))
+	return ob;
+    }
+  if (!create)
+    return 0;
+  if (!slot)
+    vec_add2 (outbounds, slot, 1);
+  *slot = (session_outbound_t){ .name = (char *) format (0, "%s%c", name, 0) };
+  return slot;
+}
 
 __clib_export int
 mihomo_session_register_outbound (const char *name, mihomo_session_connect_fn *connect_fn)
 {
   if (!name || !*name || !connect_fn || listener != SESSION_INVALID_HANDLE)
     return -1;
-  session_outbound_t *ob;
-  vec_foreach (ob, outbounds)
-    if (!strcmp (name, ob->name))
-      return -1;
-  session_outbound_t entry = { .name = (char *) format (0, "%s%c", name, 0),
-			       .connect_fn = connect_fn };
-  vec_add1 (outbounds, entry);
+  if (lookup_outbound (name, false))
+    return -1;
+  lookup_outbound (name, true)->connect_fn = connect_fn;
   return 0;
 }
 
-mihomo_session_connect_fn *
-session_outbound_connect_fn (u32 outbound_index)
+__clib_export int
+mihomo_session_set_stream (const char *name, const mihomo_stream_vft_t *vft, u32 config)
 {
-  if (!outbound_index || outbound_index > vec_len (outbounds))
+  if (!name || !*name || !vlib_thread_is_main_w_barrier ())
+    return VNET_API_ERROR_INVALID_VALUE;
+  session_outbound_t *ob = lookup_outbound (name, vft != 0);
+  if (!ob)
     return 0;
-  return outbounds[outbound_index - 1].connect_fn;
+  if (ob->connect_fn || (ob->locks && (!vft || !ob->stream)) ||
+      (ob->stream && (ob->config != config || (vft && vft != ob->stream))) ||
+      pair_uses_outbound (ob - outbounds + 1))
+    return VNET_API_ERROR_RSRC_IN_USE;
+  ob->stream = vft;
+  ob->config = config;
+  if (!vft)
+    vec_free (ob->name);
+  return 0;
 }
 
 static void
-ingress_ref (dpo_id_t *dpo)
+ingress_lock (dpo_id_t *dpo)
 {
+  outbounds[dpo->dpoi_index - 1].locks++;
+}
+
+static void
+ingress_unlock (dpo_id_t *dpo)
+{
+  session_outbound_t *ob = &outbounds[dpo->dpoi_index - 1];
+  if (!--ob->locks && !ob->stream && !ob->connect_fn)
+    vec_free (ob->name);
 }
 
 static u8 *
@@ -114,13 +144,8 @@ mihomo_session_get_dpo_by_name (dpo_id_t *parent, const u8 *name)
     return VNET_API_ERROR_UNSUPPORTED;
   if (listener == SESSION_INVALID_HANDLE && ingress_attach ())
     return VNET_API_ERROR_INIT_FAILED;
-  u32 index = 0;
-  for (u32 i = 0; i < vec_len (outbounds); i++)
-    if (!strcmp ((const char *) name, outbounds[i].name))
-      {
-	index = i + 1;
-	break;
-      }
+  session_outbound_t *ob = lookup_outbound ((const char *) name, true);
+  u32 index = ob - outbounds + 1;
   dpo_set (parent, ingress_type, DPO_PROTO_IP4, index);
   return 0;
 }
@@ -179,8 +204,13 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
 
   /* TCP lookup reuses the buffer opaque union containing the DPO index. */
   u32 outbound = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-  if (PREDICT_FALSE (outbound > vec_len (outbounds)))
+  if (PREDICT_FALSE (!outbound || outbound > vec_len (outbounds)))
     return NEXT_DROP;
+  session_outbound_t *ob = &outbounds[outbound - 1];
+  if (ob->stream && ip->protocol != IP_PROTOCOL_TCP)
+    return NEXT_DROP;
+  if (!ob->stream && !ob->connect_fn)
+    outbound = 0;
   /* The group validated the headers before SFDP. Restore the Session
      lookup context after SFDP's use of the buffer opaque union. */
   vnet_buffer (b)->ip.fib_index = 0;
@@ -286,8 +316,8 @@ static clib_error_t *
 ingress_init (vlib_main_t *vm)
 {
   static const dpo_vft_t vft = {
-    .dv_lock = ingress_ref,
-    .dv_unlock = ingress_ref,
+    .dv_lock = ingress_lock,
+    .dv_unlock = ingress_unlock,
     .dv_format = format_ingress,
   };
   static const char *const ip4_nodes[] = { "mihomo-session-ip4", 0 };

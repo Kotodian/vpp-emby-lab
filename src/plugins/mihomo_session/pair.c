@@ -37,10 +37,14 @@ enum
   PAIR_RELEASED,
 };
 
-#define UP_IDLE	      SESSION_INVALID_HANDLE
-#define UP_REQUEST    (SESSION_INVALID_HANDLE - 1)
-#define UP_CONNECTING (SESSION_INVALID_HANDLE - 2)
-#define UP_DONE	      (SESSION_INVALID_HANDLE - 3)
+#define UP_IDLE		  SESSION_INVALID_HANDLE
+#define UP_REQUEST	  (SESSION_INVALID_HANDLE - 1)
+#define UP_CONNECTING	  (SESSION_INVALID_HANDLE - 2)
+#define UP_STREAM_REQUEST (SESSION_INVALID_HANDLE - 3)
+/* No routable handle until READY. Cancellation waits for that callback
+   or a terminal event, without repeatedly waking the connect thread. */
+#define UP_STREAM_OPENING (SESSION_INVALID_HANDLE - 4)
+#define UP_DONE		  (SESSION_INVALID_HANDLE - 5)
 
 typedef struct
 {
@@ -79,6 +83,18 @@ STATIC_ASSERT_OFFSET_OF (session_pair_t, cancelled, 63);
 static session_pair_t *pairs;
 static u32 *pair_by_flow;
 static vlib_node_registration_t pair_node;
+
+/* Control plane only, with workers stopped. Includes pending opens and
+   cancelled pairs still waiting for their terminal callback. */
+bool
+pair_uses_outbound (u32 index)
+{
+  session_pair_t *p;
+  vec_foreach (p, pairs)
+    if (p->state != PAIR_FREE && p->outbound_index == index)
+      return true;
+  return false;
+}
 
 static inline u32
 owner (u32 id)
@@ -306,8 +322,18 @@ accept_session (session_t *s)
 	  p->connecting = true;
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
 	}
-      clib_atomic_store_rel_n (&p->upstream, UP_REQUEST);
-      wake (transport_cl_thread (), id);
+      /* XHTTP can reuse a parent on the calling worker. Only native
+	 transport connects need to be handed to the connect thread. */
+      if (outbounds[p->outbound_index - 1].stream)
+	{
+	  clib_atomic_store_rel_n (&p->upstream, UP_STREAM_REQUEST);
+	  wake (s->thread_index, id);
+	}
+      else
+	{
+	  clib_atomic_store_rel_n (&p->upstream, UP_REQUEST);
+	  wake (transport_cl_thread (), id);
+	}
     }
   return 0;
 }
@@ -320,6 +346,31 @@ upstream_done (u32 id)
 }
 
 static void
+stream_notify (u32 id, mihomo_stream_event_t event)
+{
+  session_pair_t *p = &pairs[id];
+  u32 thread = vlib_get_thread_index ();
+  switch (event)
+    {
+    case MIHOMO_STREAM_READY:
+      /* Only the thread field is meaningful for a byte stream. */
+      clib_atomic_store_rel_n (&p->upstream, session_make_handle (SESSION_INVALID_INDEX, thread));
+      wake (owner (id), id);
+      break;
+    case MIHOMO_STREAM_ERROR:
+      clib_atomic_store_rel_n (&p->cancelled, true);
+      upstream_done (id);
+      return;
+    case MIHOMO_STREAM_EOF:
+      clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_FIN);
+      break;
+    case MIHOMO_STREAM_IO:
+      break;
+    }
+  wake (thread, id);
+}
+
+static void
 connect_upstream (u32 id)
 {
   session_pair_t *p = &pairs[id];
@@ -328,10 +379,17 @@ connect_upstream (u32 id)
   ip4_address_t dst = p->pending.dst;
   u16 dport = p->pending.dport;
   p->blocks[0] = p->blocks[1] = 0;
-  mihomo_session_connect_fn *connect_fn = session_outbound_connect_fn (p->outbound_index);
-  if (!connect_fn || clib_atomic_load_acq_n (&p->cancelled))
+  session_outbound_t *ob = &outbounds[p->outbound_index - 1];
+  if (clib_atomic_load_acq_n (&p->cancelled))
     {
       upstream_done (id);
+      return;
+    }
+  if (ob->stream)
+    {
+      clib_atomic_store_rel_n (&p->upstream, UP_STREAM_OPENING);
+      if (ob->stream->open (ob->config, id, &dst, dport, stream_notify))
+	upstream_done (id);
       return;
     }
   vnet_connect_args_t a = { .app_index = app_index,
@@ -342,7 +400,7 @@ connect_upstream (u32 id)
   clib_atomic_store_rel_n (&p->upstream, UP_CONNECTING);
   if (!p->udp)
     clib_atomic_store_rel_n (&p->half_open, UP_CONNECTING);
-  if (connect_fn (&a, &dst, dport))
+  if (ob->connect_fn (&a, &dst, dport))
     {
       clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
       upstream_done (id);
@@ -482,6 +540,23 @@ wake_peer (u32 id, bool active)
     wake_upstream (id);
 }
 
+static pair_block_t *
+ensure_block (session_pair_t *p, bool active, u32 n)
+{
+  pair_block_t *block = p->blocks[active];
+  if (!block || n > block->capacity)
+    {
+      if (block)
+	clib_mem_free (block);
+      u32 capacity = max_pow2 (n);
+      block = clib_mem_alloc (sizeof (*block) + capacity);
+      block->capacity = capacity;
+      block->offset = 0;
+      p->blocks[active] = block;
+    }
+  return block;
+}
+
 static void
 read_block (session_t *s, u32 id, bool active)
 {
@@ -518,17 +593,7 @@ read_block (session_t *s, u32 id, bool active)
       cancel_pair (id);
       return;
     }
-  pair_block_t *block = p->blocks[active];
-  if (!block || n > block->capacity)
-    {
-      if (block)
-	clib_mem_free (block);
-      u32 capacity = max_pow2 (n);
-      block = clib_mem_alloc (sizeof (*block) + capacity);
-      block->capacity = capacity;
-      block->offset = 0;
-      p->blocks[active] = block;
-    }
+  pair_block_t *block = ensure_block (p, active, n);
   if (svm_fifo_dequeue (rx, n, block->data) != n)
     {
       cancel_pair (id);
@@ -608,6 +673,64 @@ write_block (session_t *s, u32 id, bool active)
     session_close (s);
 }
 
+/* As with a Session upstream, each direction has one outstanding block.
+   A packet-up client FIN stops uploads. The download remains open for
+   the response until the transport reports EOF or times out. */
+static void
+service_stream (u32 id)
+{
+  session_pair_t *p = &pairs[id];
+  const mihomo_stream_vft_t *vft = outbounds[p->outbound_index - 1].stream;
+  bool cancelled = clib_atomic_load_acq_n (&p->cancelled);
+  if (p->sides[1].rx_state == RX_FIN)
+    {
+      if (!cancelled && clib_atomic_load_acq_n (&p->length[1]))
+	return;
+      clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_EOF);
+      upstream_done (id);
+      return;
+    }
+  if (cancelled)
+    goto close;
+
+  u32 length = clib_atomic_load_acq_n (&p->length[0]);
+  if (length)
+    {
+      pair_block_t *b = p->blocks[0];
+      int n = vft->write (id, b->data + b->offset, length - b->offset);
+      if (n < 0)
+	goto close;
+      b->offset += n;
+      ingress_worker_t *w = &workers[vlib_get_thread_index ()];
+      w->forwarded += n;
+      if (b->offset == length)
+	{
+	  b->offset = 0;
+	  clib_atomic_store_rel_n (&p->length[0], 0);
+	  wake (owner (id), id);
+	}
+      else
+	w->blocked++;
+    }
+  if (!clib_atomic_load_acq_n (&p->length[1]))
+    {
+      pair_block_t *b = ensure_block (p, true, 16384);
+      int n = vft->read (id, b->data, b->capacity);
+      if (n < 0)
+	goto close;
+      if (n)
+	{
+	  clib_atomic_store_rel_n (&p->length[1], n);
+	  wake (owner (id), id);
+	}
+    }
+  return;
+close:
+  vft->close (id);
+  clib_atomic_store_rel_n (&p->cancelled, true);
+  upstream_done (id);
+}
+
 static void
 service_side (u32 id, session_handle_t sh, bool active)
 {
@@ -636,6 +759,15 @@ service_side (u32 id, session_handle_t sh, bool active)
   if ((!active && clib_atomic_load_acq_n (&p->upstream) > UP_DONE) ||
       s->session_state == SESSION_STATE_TRANSPORT_DELETED)
     return;
+  /* After remote stream EOF there is no upload consumer. Reject any
+     trailing client data instead of pinning a block until SFDP expiry. */
+  if (!active && clib_atomic_load_acq_n (&p->upstream) == UP_DONE &&
+      outbounds[p->outbound_index - 1].stream &&
+      (clib_atomic_load_acq_n (&p->length[0]) || svm_fifo_max_dequeue_cons (s->rx_fifo)))
+    {
+      cancel_pair (id);
+      return;
+    }
   read_block (s, id, active);
   write_block (s, id, active);
 }
@@ -654,7 +786,9 @@ service_owner (u32 id)
 	  p->connecting = false;
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
 	}
-      if (up == UP_DONE && !p->sides[0].shutdown)
+      if (up == UP_DONE && !p->sides[0].shutdown &&
+	  (!outbounds[p->outbound_index - 1].stream ||
+	   clib_atomic_load_acq_n (&p->sides[1].rx_state) != RX_EOF))
 	clib_atomic_store_rel_n (&p->cancelled, true);
       service_side (id, p->client, false);
     }
@@ -695,7 +829,8 @@ VLIB_NODE_FN (pair_node)
     {
       session_pair_t *p = &pairs[id];
       session_handle_t sh = clib_atomic_load_acq_n (&p->upstream);
-      if (sh == UP_REQUEST && vm->thread_index == transport_cl_thread ())
+      if ((sh == UP_REQUEST && vm->thread_index == transport_cl_thread ()) ||
+	  (sh == UP_STREAM_REQUEST && vm->thread_index == owner (id)))
 	connect_upstream (id);
       else if (sh == UP_CONNECTING && vm->thread_index == transport_cl_thread () &&
 	       clib_atomic_load_acq_n (&p->cancelled))
@@ -709,7 +844,12 @@ VLIB_NODE_FN (pair_node)
 	    }
 	}
       else if (sh < UP_DONE && session_thread_from_handle (sh) == vm->thread_index)
-	service_side (id, sh, true);
+	{
+	  if (session_index_from_handle (sh) == SESSION_INVALID_INDEX)
+	    service_stream (id);
+	  else
+	    service_side (id, sh, true);
+	}
       if (owner (id) == vm->thread_index)
 	service_owner (id);
       processed++;

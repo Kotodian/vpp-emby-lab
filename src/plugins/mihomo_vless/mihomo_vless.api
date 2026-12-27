@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+option version = "1.0.0";
+
+import "vnet/ip/ip_types.api";
+
+/** Configure before adding a Session outbound with the same name.
+    Delete by name after removing the Session outbound. */
+dont_trace autoreply define mihomo_vless_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  string name[128];
+  vl_api_ip4_address_t server;
+  u16 port;
+  string hostname[256];
+  string path[1024];
+  u8 uuid[16];
+};
+
+define mihomo_vless_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+dont_trace define mihomo_vless_details
+{
+  u32 context;
+  string name[128];
+  vl_api_ip4_address_t server;
+  u16 port;
+  string hostname[256];
+  string path[1024];
+  u8 uuid[16];
+};

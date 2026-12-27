@@ -1,0 +1,9 @@
+---
+name: Mihomo VLESS IPv4 TCP outbound
+maintainer: QianKaiLin <417350372@qq.com>
+features:
+  - Select named VLESS TCP endpoints through Mihomo Session
+  - Carry IPv4 streams over XHTTP packet-up with TLS and HTTP/2
+description: Native VLESS client with Binary API configuration
+state: experimental
+properties: [API, STATS, MULTITHREAD]

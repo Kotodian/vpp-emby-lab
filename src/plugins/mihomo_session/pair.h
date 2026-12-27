@@ -14,6 +14,40 @@ typedef int mihomo_session_connect_fn (vnet_connect_args_t *args, const ip4_addr
 /* Registration copies the name. The callback must live for the plugin lifetime. */
 typedef int mihomo_session_register_fn (const char *name, mihomo_session_connect_fn *connect_fn);
 
+/* Stream opens run on the client owner. READY transfers the pair to
+   the callback worker until EOF, ERROR or close. No callbacks after close.
+   Short transfers resume on IO. The target and port are in network order. */
+typedef enum
+{
+  MIHOMO_STREAM_READY,
+  MIHOMO_STREAM_IO,
+  MIHOMO_STREAM_EOF,
+  MIHOMO_STREAM_ERROR,
+} mihomo_stream_event_t;
+
+typedef void mihomo_stream_notify_fn (u32 id, mihomo_stream_event_t event);
+
+typedef struct
+{
+  int (*open) (u32 config, u32 id, const ip4_address_t *target, u16 port,
+	       mihomo_stream_notify_fn *notify);
+  int (*read) (u32 id, u8 *dst, u32 size);
+  int (*write) (u32 id, const u8 *src, u32 size);
+  void (*close) (u32 id);
+} mihomo_stream_vft_t;
+
+/* Main thread under barrier. A null VFT removes the binding. */
+typedef int mihomo_session_stream_fn (const char *name, const mihomo_stream_vft_t *vft, u32 config);
+
+typedef struct
+{
+  char *name;
+  mihomo_session_connect_fn *connect_fn;
+  const mihomo_stream_vft_t *stream;
+  u32 config;
+  u32 locks;
+} session_outbound_t;
+
 #define PAIRS_PER_WORKER 128
 
 typedef struct
@@ -34,7 +68,8 @@ extern u32 app_index;
 extern session_cb_vft_t callbacks;
 extern int (*local_accept) (u32 index);
 
-mihomo_session_connect_fn *session_outbound_connect_fn (u32 outbound_index);
+extern session_outbound_t *outbounds;
+bool pair_uses_outbound (u32 index);
 void pair_init (void);
 u32 pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index);
 void pair_unreserve (u32 index);

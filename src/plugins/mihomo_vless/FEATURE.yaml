@@ -5,6 +5,11 @@ features:
   - Select named VLESS TCP endpoints through Mihomo Session
   - Carry IPv4 UDP datagrams over XUDP directly or as a Shadowsocks dialer
   - Carry IPv4 streams over XHTTP packet-up with TLS and HTTP/2
+  - Support XHTTP auto over TLS h2 as packet-up
+  - >-
+    Optional VLESS Encryption mlkem768x25519plus.native.0rtt with a single
+    ML-KEM-768 public key requires OpenSSL 1.1.1 or later, liboqs with
+    ML-KEM-768, libblake3 and a VPP AES-256-GCM crypto engine
   - Multiplex packet-up streams with bounded per-worker connections and upload buffers
 description: Native VLESS client with Binary API configuration
 state: experimental

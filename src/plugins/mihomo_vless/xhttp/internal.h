@@ -113,6 +113,7 @@ typedef struct
   u32 parent_index, base_len;
   xh_stream_t get;
   bool ready, readable, writable, failed, cancelled, probe;
+  bool buffered; /* Authenticated bytes still waiting for the consumer. */
 
   CLIB_CACHE_LINE_ALIGN_MARK (upload);
   xh_stream_t post;
@@ -218,6 +219,7 @@ xh_lookup (u64 handle)
 }
 
 void xh_arm (xh_flow_t *f, u32 ms);
+int xh_reserve (u64 handle, u32 size, bool atomic, u8 **dst);
 
 void xh_parent_closed (xh_parent_t *p);
 

@@ -2,20 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run https_probe.py BUILD XRAY against isolated PG and loopback peers."""
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 from pathlib import Path
 import re
 import ssl
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 
 from scapy.all import DNS, DNSRR, IP, UDP, rdpcap, wrpcap
 
-from endpoint import TARGET, USER, endpoint
+from endpoint import TARGET, USER, endpoint, keypair
 from policy import check, node, wait_for
 from run import Bridges, instance, peer
 
@@ -120,13 +120,62 @@ def direct_dns(api, cli, root, worker, settings):
     cli("packet-generator enable-stream answer")
 
 
-def run(build, binary, workers, proxy, case):
+def cancel_handshake(api, cli, root, workers, stats):
+    """Complete outer TLS and accept the first POST, withholding the VLESS reply."""
+    transport = peer.Peer(root, "post-timeout", cli, int(bool(workers)))
+    cli(f"packet-generator capture pg0 pcap {transport.capture}")
+    check(
+        api.mihomo_probe_start(
+            id=10,
+            outbound="local",
+            host="health.example",
+            port=443,
+            address=TARGET,
+            path="/check",
+            timeout_ms=15000,
+            tls=True,
+        )
+    )
+    transport.until(lambda: transport.chunks and not transport.posts)
+    assert not api.mihomo_probe_get(id=10).state
+    assert sum(stats.values("streams")) == 2
+    check(api.mihomo_probe_cancel(id=10))
+    assert api.mihomo_probe_get(id=10).state == 4
+
+    def released():
+        transport.pump()
+        stats.segment.refresh()
+        return (
+            stats.drained()
+            and not re.search(r"pairs [1-9]", cli("show mihomo session"))
+            and not stats.segment["/mihomo/probe/current"]
+        )
+
+    wait_for(released, timeout=2)
+
+    def disconnected():
+        transport.pump()
+        return not re.search(
+            r"active fifos: [1-9]", cli("show segment-manager segments")
+        )
+
+    wait_for(disconnected, timeout=5)
+    cli("packet-generator capture pg0 disable")
+    print("PASS", workers, "cancel during encrypted handshake", flush=True)
+
+
+def run(build, binary, workers, proxy, case, encrypted=False):
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool:
         root = Path(tmp)
-        with endpoint(root, binary, root / "trace", probe=True) as (
+        public_key, decryption = keypair(binary) if encrypted else (None, "none")
+        with endpoint(
+            root, binary, root / "trace", probe=True, decryption=decryption
+        ) as (
             listener,
             upstream,
-        ), instance(build, root, workers) as api:
+        ), instance(
+            build, root, workers
+        ) as api:
 
             def cli(command):
                 reply = api.cli_inband(cmd=command)
@@ -139,7 +188,11 @@ def run(build, binary, workers, proxy, case):
             cli("set int state pg0 up")
             cli("set ip neighbor pg0 192.0.2.2 02:00:00:00:02:02 static")
             if proxy:
-                check(api.mihomo_vless_add_del(is_add=True, **node("/lab", USER)))
+                check(
+                    api.mihomo_vless_add_del(
+                        is_add=True, **node("/lab", USER, public_key=public_key)
+                    )
+                )
                 check(api.mihomo_session_outbound_add_del(is_add=True, name="local"))
             else:
                 check(api.mihomo_outbound_add_del(is_add=True, name="local", action=1))
@@ -147,13 +200,15 @@ def run(build, binary, workers, proxy, case):
             member = dict(group="media", outbound="local")
             check(api.mihomo_group_member_add_del(is_add=True, **member))
             check(api.mihomo_group_select(**member))
+            stats = peer.Counters(root, int(bool(workers)))
+            if encrypted and case == "cancel":
+                cancel_handshake(api, cli, root, workers, stats)
             bridge = Bridges(
                 root,
                 cli,
                 int(bool(workers)),
                 upstream if proxy else listener.getsockname(),
             )
-            stats = peer.Counters(root, int(bool(workers)))
             address = TARGET if proxy else "192.0.2.2"
             host = address if case == "ip" else "health.example"
             if case == "wrong":
@@ -291,7 +346,13 @@ def run(build, binary, workers, proxy, case):
 
 
 if __name__ == "__main__":
-    build, binary = [Path(arg).resolve() for arg in sys.argv[1:]]
-    for workers, proxy in product((0, 2), (False, True)):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--encrypted", action="store_true")
+    args = parser.parse_args()
+    build, binary = args.build.resolve(), args.binary.resolve()
+    proxies = (True,) if args.encrypted else (False, True)
+    for workers, proxy in product((0, 2), proxies):
         for case in ("name", "ip", "wrong", "untrusted", "cancel", "timeout", "domain"):
-            run(build, binary, workers, proxy, case)
+            run(build, binary, workers, proxy, case, args.encrypted)

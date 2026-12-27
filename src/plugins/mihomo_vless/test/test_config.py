@@ -34,6 +34,9 @@ def check_config(api, workers, capacity):
         dict(port=0),
         dict(hostname="bad/host"),
         dict(path="/bad path"),
+        dict(encryption=2),
+        dict(public_key=bytes([1]) * 1184),
+        dict(encryption=1, public_key=bytes([255]) * 1184),
     ):
         assert add(**invalid)
     assert not list(api.mihomo_vless_dump())
@@ -50,7 +53,9 @@ def check_config(api, workers, capacity):
     assert add() == 0
     for i in range(32):
         assert delete(f"extra-{i}") == 0
+    assert add(encryption=1, public_key=bytes([255]) * 1184)
     (entry,) = api.mihomo_vless_dump()
+    assert entry.encryption == 0 and entry.public_key == bytes(1184)
     for key, value in node.items():
         assert getattr(entry, key) == value, key
     assert session("proxy", False) == 0

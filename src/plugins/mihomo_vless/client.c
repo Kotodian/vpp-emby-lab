@@ -20,6 +20,10 @@ typedef struct
   u8 uuid[16];
   u8 name[128];
   bool xudp;
+  u8 encryption;
+  u8 public_key[1184];
+  u32 probes;
+  vless_ticket_t *tickets;
 } vless_config_t;
 
 enum
@@ -64,6 +68,39 @@ count (u32 metric, u32 n)
 }
 
 static void
+cleanup (vless_flow_t *f)
+{
+  if (f->crypto)
+    {
+      vless_crypto_close (f->crypto);
+      f->crypto = 0;
+    }
+}
+
+/* The XHTTP callback owner chooses its ticket after the dial has been
+   bound. Never publish Session READY until the encrypted request is sent. */
+static int
+send_request (vless_flow_t *f, const char *domain)
+{
+  if (f->encrypted_config && !f->negotiated)
+    {
+      if (!f->crypto)
+	{
+	  vless_config_t *cfg = pool_elt_at_index (vless_main.configs, f->encrypted_config - 1);
+	  f->crypto =
+	    vless_crypto_open (f->handle, cfg->public_key, &cfg->tickets[vlib_get_thread_index ()]);
+	  if (!f->crypto)
+	    return -1;
+	}
+      int rv = vless_crypto_handshake (f->crypto, f->handle);
+      if (rv <= 0)
+	return rv;
+      f->negotiated = true;
+    }
+  return vless_write_request (f, domain);
+}
+
+static void
 finish (u32 id, bool error, bool notify)
 {
   vless_flow_t *f = &vless_main.flows[id];
@@ -71,6 +108,7 @@ finish (u32 id, bool error, bool notify)
   if (error)
     count (ERRORS, 1);
   count (CLOSED, 1);
+  cleanup (f);
   clib_memset (f, 0, sizeof (*f));
   if (notify)
     callback (id, error ? MIHOMO_STREAM_ERROR : MIHOMO_STREAM_EOF);
@@ -97,7 +135,8 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
       finish (id, true, true);
       return;
     case XHTTP_EOF:
-      finish (id, !vless_response_complete (f), true);
+      finish (id, !vless_response_complete (f) || (f->crypto && !vless_crypto_complete (f->crypto)),
+	      true);
       return;
     case XHTTP_READY:
       f->handle = handle;
@@ -110,11 +149,11 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
     }
   if (f->request_sent < f->request_size)
     {
-      if (event == XHTTP_READABLE)
+      if (event == XHTTP_READABLE && (!f->encrypted_config || f->negotiated))
 	return;
       const char *domain =
 	f->request.address_type == VLESS_ADDRESS_DOMAIN ? vless_main.target_domain (id) : 0;
-      int rv = vless_write_request (f, domain);
+      int rv = send_request (f, domain);
       if (rv < 0)
 	{
 	  mihomo_xhttp_close (handle);
@@ -122,6 +161,8 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 	}
       else if (rv)
 	f->notify (id, MIHOMO_STREAM_READY);
+      else if (event == XHTTP_READY && f->encrypted_config)
+	f->notify (id, MIHOMO_STREAM_BOUND);
       return;
     }
   f->notify (id, MIHOMO_STREAM_IO);
@@ -135,6 +176,7 @@ start_flow (u32 index, u32 id, const ip4_address_t *target, u16 port,
   vless_flow_t *f = &vless_main.flows[id];
   f->handle = SESSION_INVALID_HANDLE;
   f->notify = notify;
+  f->encrypted_config = cfg->encryption ? index + 1 : 0;
   vless_init_request (f, cfg->uuid, target, port,
 		      !xudp && vless_main.target_domain ? vless_main.target_domain (id) : 0);
   if (xudp)
@@ -248,7 +290,7 @@ write_stream (u32 id, const u8 *src, u32 size)
   vless_flow_t *f = &vless_main.flows[id];
   if (f->blocked)
     return 0;
-  int n = mihomo_xhttp_write (f->handle, src, size);
+  int n = vless_write (f, src, size);
   f->blocked = n >= 0 && (u32) n < size;
   if (n < 0)
     f->failed = true;
@@ -282,20 +324,51 @@ probe_prepare (const u8 *name, vless_flow_t *flow, mihomo_xhttp_endpoint_t *ep,
     return VNET_API_ERROR_UNSUPPORTED;
   vless_config_t *cfg = pool_elt_at_index (vless_main.configs, *index);
   *ep = cfg->endpoint;
+  /* HTTPS uses the native Session stream and pins via its pair. */
+  if (!flow)
+    return 0;
+  if (cfg->encryption)
+    {
+      cfg->probes++;
+      flow->encrypted_config = *index + 1;
+    }
   flow->handle = SESSION_INVALID_HANDLE;
   vless_init_request (flow, cfg->uuid, target, port, domain);
   return 0;
+}
+
+static void
+probe_unpin (vless_flow_t *flow)
+{
+  if (flow->encrypted_config)
+    {
+      vless_config_t *cfg = pool_elt_at_index (vless_main.configs, flow->encrypted_config - 1);
+      ASSERT (cfg->probes);
+      cfg->probes--;
+    }
 }
 
 __clib_export const vless_probe_vft_t mihomo_vless_probe = {
   .prepare = probe_prepare,
   .open = xh_probe_open,
   .cancel = xh_probe_cancel,
-  .request = vless_write_request,
-  .write = mihomo_xhttp_write,
+  .request = send_request,
+  .write = vless_write,
   .read = vless_read_payload,
   .close = mihomo_xhttp_close,
+  .cleanup = cleanup,
+  .unpin = probe_unpin,
 };
+
+static void
+free_tickets (vless_config_t *cfg)
+{
+  if (cfg->tickets)
+    {
+      explicit_bzero (cfg->tickets, vec_len (cfg->tickets) * sizeof (*cfg->tickets));
+      vec_free (cfg->tickets);
+    }
+}
 
 static int
 configure (vl_api_mihomo_vless_add_del_t *mp)
@@ -309,9 +382,12 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
     {
       if (!old)
 	return 0;
+      if (old->probes)
+	return VNET_API_ERROR_RSRC_IN_USE;
       int rv = vless_main.set_stream (name, 0, old - vless_main.configs);
       if (!rv)
 	{
+	  free_tickets (old);
 	  clib_memset (old, 0, sizeof (*old));
 	  mhash_unset (&vless_main.config_by_name, mp->name, 0);
 	  pool_put (vless_main.configs, old);
@@ -334,8 +410,21 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
   clib_memcpy_fast (ep->path, mp->path, sizeof (ep->path));
   clib_memcpy_fast (next.name, mp->name, sizeof (next.name));
   clib_memcpy_fast (next.uuid, mp->uuid, sizeof (next.uuid));
-  if (old && !memcmp (old, &next, sizeof (next)))
+  if (mp->encryption > 1 ||
+      (!mp->encryption && memcmp (mp->public_key, next.public_key, sizeof (next.public_key))))
+    return VNET_API_ERROR_INVALID_VALUE;
+  next.encryption = mp->encryption;
+  clib_memcpy_fast (next.public_key, mp->public_key, sizeof (next.public_key));
+  if (old && !memcmp (old, &next, STRUCT_OFFSET_OF (vless_config_t, probes)))
     return 0;
+  if (next.encryption)
+    {
+      int rv = vless_crypto_validate (next.public_key);
+      if (rv)
+	return rv;
+    }
+  if (old && old->probes)
+    return VNET_API_ERROR_RSRC_IN_USE;
   if (!vless_main.set_stream || !session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
   if (!vless_main.flows)
@@ -353,7 +442,13 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
     pool_get (vless_main.configs, cfg);
   int rv = vless_main.set_stream (name, &vft, cfg - vless_main.configs);
   if (!rv)
-    clib_memcpy_fast (cfg, &next, sizeof (next));
+    {
+      if (old)
+	free_tickets (old);
+      if (next.encryption)
+	vec_validate_aligned (next.tickets, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
+      clib_memcpy_fast (cfg, &next, sizeof (next));
+    }
   else if (!old)
     pool_put (vless_main.configs, cfg);
   if (!rv && !old)
@@ -381,16 +476,18 @@ vl_api_mihomo_vless_dump_t_handler (vl_api_mihomo_vless_dump_t *mp)
   pool_foreach (cfg, vless_main.configs)
     {
       mihomo_xhttp_endpoint_t *ep = &cfg->endpoint;
-      REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_VLESS_DETAILS, rp, context, ({
-				  clib_memcpy_fast (rmp->name, cfg->name, sizeof (cfg->name));
-				  ip4_address_encode (&ep->ip.ip4, rmp->server);
-				  rmp->port = clib_net_to_host_u16 (ep->port);
-				  rmp->xudp = cfg->xudp;
-				  clib_memcpy_fast (rmp->hostname, ep->hostname,
-						    sizeof (ep->hostname));
-				  clib_memcpy_fast (rmp->path, ep->path, sizeof (ep->path));
-				  clib_memcpy_fast (rmp->uuid, cfg->uuid, sizeof (cfg->uuid));
-				}));
+      REPLY_MACRO_DETAILS4_END (
+	VL_API_MIHOMO_VLESS_DETAILS, rp, context, ({
+	  clib_memcpy_fast (rmp->name, cfg->name, sizeof (cfg->name));
+	  ip4_address_encode (&ep->ip.ip4, rmp->server);
+	  rmp->port = clib_net_to_host_u16 (ep->port);
+	  rmp->xudp = cfg->xudp;
+	  rmp->encryption = cfg->encryption;
+	  clib_memcpy_fast (rmp->public_key, cfg->public_key, sizeof (cfg->public_key));
+	  clib_memcpy_fast (rmp->hostname, ep->hostname, sizeof (ep->hostname));
+	  clib_memcpy_fast (rmp->path, ep->path, sizeof (ep->path));
+	  clib_memcpy_fast (rmp->uuid, cfg->uuid, sizeof (cfg->uuid));
+	}));
     }
 }
 

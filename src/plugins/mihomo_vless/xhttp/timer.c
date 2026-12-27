@@ -47,7 +47,8 @@ tick (xh_flow_t *f)
     }
   if (f->cancelled)
     return;
-  if (f->get.eof && !svm_fifo_max_dequeue (session_get_from_handle (f->get.session)->rx_fifo))
+  if (f->get.eof && !f->buffered &&
+      !svm_fifo_max_dequeue (session_get_from_handle (f->get.session)->rx_fifo))
     {
       xh_release (f, XHTTP_EOF);
       return;

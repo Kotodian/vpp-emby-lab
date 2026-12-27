@@ -24,7 +24,8 @@ typedef int mihomo_session_connect_fn (vnet_connect_args_t *args, const ip4_addr
 /* Registration copies the name. The callback must live for the plugin lifetime. */
 typedef int mihomo_session_register_fn (const char *name, mihomo_session_connect_fn *connect_fn);
 
-/* Stream opens run on the client owner. READY transfers the pair to
+/* Stream opens run on the client owner. BOUND permits owner-side close
+   during an optional handshake. READY transfers the pair to
    the callback worker until EOF, ERROR or close. No callbacks after close.
    Short transfers resume on IO. The target and port are in network order. */
 typedef enum
@@ -33,6 +34,7 @@ typedef enum
   MIHOMO_STREAM_IO,
   MIHOMO_STREAM_EOF,
   MIHOMO_STREAM_ERROR,
+  MIHOMO_STREAM_BOUND,
 } mihomo_stream_event_t;
 
 /* Look up by pair index during open or request writes.

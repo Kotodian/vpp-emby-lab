@@ -74,8 +74,8 @@ enum
 #define UP_REQUEST	  (SESSION_INVALID_HANDLE - 1)
 #define UP_CONNECTING	  (SESSION_INVALID_HANDLE - 2)
 #define UP_STREAM_REQUEST (SESSION_INVALID_HANDLE - 3)
-/* No routable handle until READY. Cancellation waits for that callback
-   or a terminal event, without repeatedly waking the connect thread. */
+/* During a stream handshake half_open routes cancellation to the
+   callback owner. Only READY enables application traffic. */
 #define UP_STREAM_OPENING (SESSION_INVALID_HANDLE - 4)
 #define UP_DONE		  (SESSION_INVALID_HANDLE - 5)
 
@@ -271,6 +271,13 @@ wake_upstream (u32 id)
   session_handle_t sh = clib_atomic_load_acq_n (&pairs[id].upstream);
   if (sh == UP_REQUEST || sh == UP_CONNECTING)
     wake (transport_cl_thread (), id);
+  else if (sh == UP_STREAM_OPENING)
+    {
+      session_handle_t bound = clib_atomic_load_acq_n (&pairs[id].half_open);
+      if (bound != SESSION_INVALID_HANDLE &&
+	  session_index_from_handle (bound) == SESSION_INVALID_INDEX)
+	wake (session_thread_from_handle (bound), id);
+    }
   else if (sh < UP_DONE)
     wake (session_thread_from_handle (sh), id);
 }
@@ -770,12 +777,19 @@ stream_notify (u32 id, mihomo_stream_event_t event)
   u32 thread = vlib_get_thread_index ();
   switch (event)
     {
+    case MIHOMO_STREAM_BOUND:
+      clib_atomic_store_rel_n (&p->half_open, session_make_handle (SESSION_INVALID_INDEX, thread));
+      /* Check once on this owner in case cancellation raced publication. */
+      wake (thread, id);
+      return;
     case MIHOMO_STREAM_READY:
+      clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
       /* Only the thread field is meaningful for a byte stream. */
       clib_atomic_store_rel_n (&p->upstream, session_make_handle (SESSION_INVALID_INDEX, thread));
       wake (mihomo_pair_owner (id), id);
       break;
     case MIHOMO_STREAM_ERROR:
+      clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
       clib_atomic_store_rel_n (&p->cancelled, true);
       upstream_done (id);
       return;
@@ -1846,6 +1860,13 @@ VLIB_NODE_FN (pair_node)
 	      if (s && s->opaque == id && s->session_state == SESSION_STATE_CONNECTING)
 		session_close (s);
 	    }
+	}
+      else if (sh == UP_STREAM_OPENING && clib_atomic_load_acq_n (&p->cancelled) &&
+	       clib_atomic_load_acq_n (&p->half_open) ==
+		 session_make_handle (SESSION_INVALID_INDEX, vm->thread_index))
+	{
+	  clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
+	  service_stream (id, 0);
 	}
       else if (sh < UP_DONE && session_thread_from_handle (sh) == vm->thread_index)
 	{

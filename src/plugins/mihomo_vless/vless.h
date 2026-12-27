@@ -4,6 +4,7 @@
 
 #include <mihomo_session/pair.h>
 #include <mihomo_vless/xhttp/xhttp.h>
+#include <mihomo_vless/encryption.h>
 
 #define VLESS_VERSION	     0
 #define VLESS_CMD_TCP	     1
@@ -51,8 +52,9 @@ typedef struct
   u16 request_size;
   u8 response_received;
   u8 addons_left;
-  bool failed;
-  bool blocked;
+  u8 failed : 1, blocked : 1, negotiated : 1;
+  u32 encrypted_config; /* One-based pool index, pinned through the handshake. */
+  vless_crypto_t *crypto;
 } vless_flow_t;
 
 STATIC_ASSERT_SIZEOF (vless_flow_t, CLIB_CACHE_LINE_BYTES);
@@ -81,6 +83,22 @@ vless_init_request (vless_flow_t *f, const u8 uuid[16], const ip4_address_t *tar
 }
 
 static inline int
+vless_write (vless_flow_t *f, const u8 *data, u32 size)
+{
+  if (f->encrypted_config)
+    return f->negotiated ? vless_crypto_write (f->crypto, f->handle, data, size) : -1;
+  return mihomo_xhttp_write (f->handle, data, size);
+}
+
+static inline int
+vless_read (vless_flow_t *f, u8 *data, u32 size)
+{
+  if (f->encrypted_config)
+    return f->negotiated ? vless_crypto_read (f->crypto, f->handle, data, size) : -1;
+  return mihomo_xhttp_read (f->handle, data, size);
+}
+
+static inline int
 vless_write_request (vless_flow_t *f, const char *domain)
 {
   bool named = f->request.address_type == VLESS_ADDRESS_DOMAIN;
@@ -92,8 +110,7 @@ vless_write_request (vless_flow_t *f, const char *domain)
   u32 header = named ? STRUCT_OFFSET_OF (vless_ip4_request_t, dst_address) + 1 : f->request_size;
   if (f->request_sent < header)
     {
-      int written =
-	mihomo_xhttp_write (f->handle, data + f->request_sent, header - f->request_sent);
+      int written = vless_write (f, data + f->request_sent, header - f->request_sent);
       if (written < 0)
 	return written;
       f->request_sent += written;
@@ -103,8 +120,7 @@ vless_write_request (vless_flow_t *f, const char *domain)
   if (!named)
     return 1;
   u32 offset = f->request_sent - header;
-  int n =
-    mihomo_xhttp_write (f->handle, (const u8 *) domain + offset, f->request_size - f->request_sent);
+  int n = vless_write (f, (const u8 *) domain + offset, f->request_size - f->request_sent);
   if (n < 0)
     return n;
   f->request_sent += n;
@@ -125,8 +141,8 @@ vless_read_payload (vless_flow_t *f, u8 *dst, u32 size)
   if (f->response_received < sizeof (f->response))
     {
       u8 *header = (u8 *) &f->response;
-      int n = mihomo_xhttp_read (f->handle, header + f->response_received,
-				 sizeof (f->response) - f->response_received);
+      int n =
+	vless_read (f, header + f->response_received, sizeof (f->response) - f->response_received);
       if (n <= 0)
 	return n;
       if (f->response.version != VLESS_VERSION)
@@ -141,12 +157,12 @@ vless_read_payload (vless_flow_t *f, u8 *dst, u32 size)
      be queued behind them in the same READABLE event. */
   while (f->addons_left)
     {
-      int n = mihomo_xhttp_read (f->handle, dst, clib_min (size, f->addons_left));
+      int n = vless_read (f, dst, clib_min (size, f->addons_left));
       if (n <= 0)
 	return n;
       f->addons_left -= n;
     }
-  return mihomo_xhttp_read (f->handle, dst, size);
+  return vless_read (f, dst, size);
 }
 
 /* A probe owns a private VLESS request and a snapshot of the transport
@@ -158,9 +174,11 @@ typedef struct
   typeof (xh_probe_open) *open;
   typeof (xh_probe_cancel) *cancel;
   typeof (vless_write_request) *request;
-  typeof (mihomo_xhttp_write) *write;
+  typeof (vless_write) *write;
   typeof (vless_read_payload) *read;
   typeof (mihomo_xhttp_close) *close;
+  void (*cleanup) (vless_flow_t *flow);
+  void (*unpin) (vless_flow_t *flow);
 } vless_probe_vft_t;
 
 #endif

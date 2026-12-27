@@ -57,7 +57,16 @@ xudp_write (vless_flow_t *f, xudp_flow_t *x, const u8 *data, u32 size)
     .ip = f->request.dst_address,
     .size = clib_host_to_net_u16 (size),
   };
-  int rv = xh_write_packet (f->handle, (const u8 *) &header, sizeof (header), data, size);
+  int rv;
+  if (f->encrypted_config)
+    {
+      if (!f->negotiated)
+	return -1;
+      rv = vless_crypto_packet (f->crypto, f->handle, (const u8 *) &header, sizeof (header), data,
+				size);
+    }
+  else
+    rv = xh_write_packet (f->handle, (const u8 *) &header, sizeof (header), data, size);
   if (rv > 0)
     x->sent = true;
   return rv;

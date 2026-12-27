@@ -308,6 +308,8 @@ proxy_io (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 		  event == XHTTP_LOCAL_ERROR;
   if (!p)
     return;
+  if (terminal)
+    vless->cleanup (&p->flow);
   if (p->state)
     {
       /* A terminal notification may precede the queued close command.
@@ -347,7 +349,7 @@ proxy_io (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
     }
   if (p->sent < vec_len (p->request))
     {
-      int n = vless->write (handle, p->request + p->sent, vec_len (p->request) - p->sent);
+      int n = vless->write (&p->flow, p->request + p->sent, vec_len (p->request) - p->sent);
       if (n < 0)
 	goto done;
       p->sent += n;
@@ -599,8 +601,14 @@ stop_probe (probe_t *p, u32 state, bool *barrier)
 static void
 retire (probe_t *p)
 {
+  /* The XHTTP owner tears down crypto on the terminal callback. Keep
+     its ticket and flow pinned until the cancellation has drained. */
+  if (p->proxy && clib_atomic_load_acq_n (&p->closing))
+    return;
   if (p->outbound != INDEX_INVALID)
     {
+      if (p->proxy)
+	vless->unpin (&p->flow);
       mihomo_outbound_get (p->outbound)->memberships--;
       p->outbound = INDEX_INVALID;
       vlib_stats_set_gauge (completed_stat[p->state], ++completed[p->state]);
@@ -736,7 +744,7 @@ start_probe (vl_api_mihomo_probe_start_t *mp)
     }
   int rv = 0;
   if (ob->action == MIHOMO_ACTION_SESSION)
-    rv = vless->prepare (mp->outbound, &p->flow, &p->endpoint, &p->address,
+    rv = vless->prepare (mp->outbound, p->proxy ? &p->flow : 0, &p->endpoint, &p->address,
 			 clib_host_to_net_u16 (p->port), p->address.as_u32 ? 0 : p->host);
   if (!rv && !p->proxy && app_index == APP_INVALID_INDEX)
     {

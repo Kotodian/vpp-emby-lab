@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-option version = "1.0.0";
+option version = "2.0.0";
 
 import "vnet/ip/ip_types.api";
 
 /** Configure before adding a Session outbound with the same name.
+    XHTTP auto over TLS h2 uses packet-up. Encryption 0 requires an
+    all-zero public_key. Encryption 1 is mlkem768x25519plus.native.0rtt
+    with one raw ML-KEM-768 encapsulation key.
     Delete by name after removing the Session outbound. */
 dont_trace autoreply define mihomo_vless_add_del
 {
@@ -18,6 +21,8 @@ dont_trace autoreply define mihomo_vless_add_del
   string path[1024];
   u8 uuid[16];
   bool xudp;
+  u8 encryption;
+  u8 public_key[1184];
 };
 
 define mihomo_vless_dump
@@ -36,4 +41,6 @@ dont_trace define mihomo_vless_details
   string path[1024];
   u8 uuid[16];
   bool xudp;
+  u8 encryption;
+  u8 public_key[1184];
 };

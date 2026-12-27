@@ -65,8 +65,20 @@ test_xudp (void)
   flow.request_size = STRUCT_OFFSET_OF (vless_ip4_request_t, dst_port);
   available = offset = 0;
   limit = 64;
-  CHECK (vless_write_request (&flow, 0) == 1 && available == 19 && wire[18] == 3);
   u8 data[] = { 1, 2, 3 };
+  /* The packet test links the unsupported crypto implementation. Neither
+     handshake state may pass a header or datagram to plain XHTTP. */
+  flow.encrypted_config = 1;
+  for (u32 ready = 0; ready < 2; ready++)
+    {
+      flow.negotiated = ready;
+      CHECK (vless_write_request (&flow, 0) < 0);
+      CHECK (vless_write (&flow, data, sizeof (data)) < 0);
+      CHECK (xudp_write (&flow, x, data, sizeof (data)) < 0);
+      CHECK (!available && !flow.request_sent && !x->sent);
+    }
+  flow.encrypted_config = flow.negotiated = 0;
+  CHECK (vless_write_request (&flow, 0) == 1 && available == 19 && wire[18] == 3);
   limit = 18;
   CHECK (!xudp_write (&flow, x, data, 3) && !x->sent && available == 19);
   limit = 19;

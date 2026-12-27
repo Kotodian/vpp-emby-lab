@@ -63,47 +63,56 @@ done:
   return rv;
 }
 
-/* A framed write reserves both spans together. Streams may short-write. */
-static_always_inline int
-xh_append (u64 handle, const u8 *header, u32 hlen, const u8 *data, u32 size)
+/* Reserve before advancing a record nonce. Only the callback owner writes
+ * pending and the POST timer cannot run until the callback returns. */
+int
+xh_reserve (u64 handle, u32 size, bool atomic, u8 **dst)
 {
   xh_flow_t *f = xh_lookup (handle);
-  if (!f || !f->ready || f->failed || f->get.eof || (!data && size))
-    return -1;
-  if (header && (hlen > XH_POST || size > XH_POST - hlen))
+  if (!f || !f->ready || f->failed || f->get.eof || (atomic && size > XH_POST))
     return -1;
   u32 space = XH_POST - vec_len (f->pending);
-  if (space < hlen + size)
+  if (space < size)
     {
       f->writable = true;
       xh_count (&xh_counters.blocked);
-      if (header)
+      if (atomic)
 	return 0;
       size = space;
     }
-  if (!hlen && !size)
+  if (!size)
     return 0;
   if (!vec_len (f->pending))
     f->next_post = clib_max (f->next_post, xh_now () + 0.001);
-  if (header)
-    vec_add (f->pending, header, hlen);
-  if (size)
-    vec_add (f->pending, data, size);
+  vec_add2 (f->pending, *dst, size);
   if (!f->post_started)
     xh_arm (f, 1);
-  return header ? 1 : size;
+  return size;
 }
 
 int
 mihomo_xhttp_write (u64 handle, const u8 *src, u32 size)
 {
-  return xh_append (handle, 0, 0, src, size);
+  if (!src && size)
+    return -1;
+  u8 *dst;
+  int n = xh_reserve (handle, size, false, &dst);
+  if (n > 0)
+    clib_memcpy_fast (dst, src, n);
+  return n;
 }
 
 int
 xh_write_packet (u64 handle, const u8 *header, u32 hlen, const u8 *data, u32 size)
 {
-  if (!header || !hlen)
+  if (!header || !hlen || hlen > XH_POST || size > XH_POST - hlen || (!data && size))
     return -1;
-  return xh_append (handle, header, hlen, data, size);
+  u8 *dst;
+  int n = xh_reserve (handle, hlen + size, true, &dst);
+  if (n <= 0)
+    return n;
+  clib_memcpy_fast (dst, header, hlen);
+  if (size)
+    clib_memcpy_fast (dst + hlen, data, size);
+  return 1;
 }

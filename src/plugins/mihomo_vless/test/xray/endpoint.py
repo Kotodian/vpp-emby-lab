@@ -1,17 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real Xray inbound and a loopback-only TCP or UDP target for the PG test."""
 
+import base64
 import json
 import os
 import re
 import socket
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from uuid import UUID
 
 USER = UUID("12345678-1234-4234-8234-123456789abc")
 TARGET = "198.51.100.42"
+
+
+def keypair(binary):
+    result = subprocess.check_output(
+        [binary, "mlkem768"], text=True, stderr=subprocess.DEVNULL
+    )
+    fields = dict(line.split(": ", 1) for line in result.splitlines() if ": " in line)
+    public = base64.urlsafe_b64decode(fields["Client"] + "=")
+    assert len(public) == 1184
+    return public, "mlkem768x25519plus.native.600s." + fields["Seed"]
+
+
+def record_trace(pipe, trace, ready, encrypted):
+    # Filter DATA frames and user IDs before writing any Xray debug output.
+    with pipe, trace.open("w") as output:
+        for line in pipe:
+            if "listening tcp for XHTTP" in line:
+                ready.set()
+            if "data=" in line:
+                continue
+            if not encrypted:
+                output.write(re.sub(r"(user id:).*", r"\1 [redacted]", line))
+                continue
+            match = re.search(
+                r'decoded hpack field .*?"(:method|:path|content-length)" = "([^"]+)"',
+                line,
+            )
+            if match:
+                print(*match.groups(), file=output)
 
 
 def config(root, port, target_port, network="tcp"):
@@ -79,7 +110,9 @@ def config(root, port, target_port, network="tcp"):
 
 
 @contextmanager
-def endpoint(root, binary, trace, target_port=None, *, udp=False, probe=False):
+def endpoint(
+    root, binary, trace, target_port=None, *, udp=False, probe=False, decryption="none"
+):
     subprocess.run(
         [
             "openssl",
@@ -104,14 +137,13 @@ def endpoint(root, binary, trace, target_port=None, *, udp=False, probe=False):
         stderr=subprocess.DEVNULL,
         check=True,
     )
-    raw = root / "xray.log"
     if udp:
         echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         echo.bind(("127.0.0.1", 0))
         echo.setblocking(False)
     else:
         echo = socket.create_server(("127.0.0.1", 0))
-    with echo, raw.open("w") as log:
+    with echo:
         with socket.create_server(("127.0.0.1", 0)) as reservation:
             port = reservation.getsockname()[1]
         settings = config(
@@ -126,19 +158,27 @@ def endpoint(root, binary, trace, target_port=None, *, udp=False, probe=False):
                     outboundTag="echo",
                 )
             )
+        encrypted = decryption != "none"
+        settings["inbounds"][0]["settings"]["decryption"] = decryption
         (root / "server.json").write_text(json.dumps(settings))
         with subprocess.Popen(
             [binary, "run", "-c", "server.json"],
             cwd=root,
-            stdout=log,
+            stdout=subprocess.PIPE,
+            text=True,
+            errors="replace",
             stderr=subprocess.STDOUT,
             env=dict(os.environ, GODEBUG="http2debug=2"),
         ) as proc:
+            ready = threading.Event()
+            reader = threading.Thread(
+                target=record_trace, args=(proc.stdout, trace, ready, encrypted)
+            )
+            reader.start()
             try:
                 deadline = time.monotonic() + 5
-                while "listening tcp for XHTTP" not in raw.read_text():
+                while not ready.wait(0.02):
                     assert proc.poll() is None and time.monotonic() < deadline, trace
-                    time.sleep(0.02)
                 yield echo, ("127.0.0.1", port)
             finally:
                 proc.terminate()
@@ -147,11 +187,4 @@ def endpoint(root, binary, trace, target_port=None, *, udp=False, probe=False):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-                # HTTP/2 DATA frames and rejection details can contain the user ID.
-                with trace.open("w") as output:
-                    for line in raw.read_text().splitlines():
-                        if "data=" not in line:
-                            print(
-                                re.sub(r"(user id:).*", r"\1 [redacted]", line),
-                                file=output,
-                            )
+                reader.join()

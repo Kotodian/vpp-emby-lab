@@ -169,18 +169,27 @@ def lifecycle(api, workers, capacity, *, with_mock):
         send([refused / UDP(sport=5098, dport=5353) / b"refused"], worker=1)
         wait_empty()
 
-        def handshake(sport, *, switch_after_syn=False, early=b""):
+        def start_handshake(sport):
             incoming = capture(1)
             send([client / TCP(sport=sport, dport=443, seq=100, flags="S")], worker=1)
             (synack,) = read(1, incoming)
             assert synack[TCP].flags == "SA" and synack[TCP].ack == 101
-            ack = (synack[TCP].seq + 1) & 0xFFFFFFFF
+            return (synack[TCP].seq + 1) & 0xFFFFFFFF
+
+        def handshake(sport, *, switch_after_syn=False, early=b"", batch_fin=False):
+            ack = start_handshake(sport)
             if switch_after_syn:
                 check(api.mihomo_group_select(group="media", outbound="mock"))
             outgoing = capture(2)
             flags = "PA" if early else "A"
             tcp = TCP(sport=sport, dport=443, seq=101, ack=ack, flags=flags)
-            send([client / tcp / early])
+            packets = [client / tcp / early]
+            if batch_fin:
+                fin = TCP(
+                    sport=sport, dport=443, seq=101 + len(early), ack=ack, flags="FA"
+                )
+                packets.append(client / fin)
+            send(packets)
             (syn,) = read(2, outgoing)
             assert syn[TCP].flags == "S"
             assert syn[IP].dst == backend.src
@@ -206,26 +215,45 @@ def lifecycle(api, workers, capacity, *, with_mock):
         check(api.mihomo_group_select(group="media", outbound="alternate"))
         handshake(5101, switch_after_syn=True)
         wait_empty()
-        # Data arrives with the client ACK, then FIN before the upstream
-        # answers. The connected callback must resume the client FIFO.
+        # No further client packets should be needed to deliver the data
+        # and FIN when the upstream completes its handshake.
         early = b"early data"
-        ack, port, start = handshake(5102, early=early)
-        fin = TCP(sport=5102, dport=443, seq=101 + len(early), ack=ack, flags="FA")
-        send([client / fin])
-        outgoing = capture(2)
-        synack = TCP(sport=9000, dport=port, seq=500, ack=start, flags="SA")
-        send([backend / synack], upstream=True)
-        packets = read(2, outgoing)
-        assert b"".join(bytes(p[TCP].payload) for p in packets) == early, diagnostics()
-        if not any(p[TCP].flags.F for p in packets):
+        # A separate FIN in the same frame can reach SFDP before the
+        # transport's queued accept callback is dispatched.
+        for sport, batch_fin in ((5102, False), (5103, True)):
+            ack, port, start = handshake(sport, early=early, batch_fin=batch_fin)
+            if not batch_fin:
+                fin = TCP(
+                    sport=sport, dport=443, seq=101 + len(early), ack=ack, flags="FA"
+                )
+                send([client / fin])
             outgoing = capture(2)
-            received = (start + len(early)) & 0xFFFFFFFF
-            tcp = TCP(sport=9000, dport=port, seq=501, ack=received, flags="A")
-            send([backend / tcp], upstream=True)
+            synack = TCP(sport=9000, dport=port, seq=500, ack=start, flags="SA")
+            send([backend / synack], upstream=True)
             packets = read(2, outgoing)
-        assert any(p[TCP].flags.F for p in packets), diagnostics()
-        check(api.sfdp_kill_session(is_all=True))
+            assert b"".join(bytes(p[TCP].payload) for p in packets) == early, diagnostics()
+            if not any(p[TCP].flags.F for p in packets):
+                outgoing = capture(2)
+                received = (start + len(early)) & 0xFFFFFFFF
+                tcp = TCP(sport=9000, dport=port, seq=501, ack=received, flags="A")
+                send([backend / tcp], upstream=True)
+                packets = read(2, outgoing)
+            assert any(p[TCP].flags.F for p in packets), diagnostics()
+            check(api.sfdp_kill_session(is_all=True))
+            wait_empty()
+        # A FIN on the final ACK itself closes SYN_RCVD in VPP TCP.
+        # Transport skips accept, so the application must never connect.
+        ack = start_handshake(5104)
+        incoming = capture(1)
+        outgoing = capture(2)
+        final = TCP(sport=5104, dport=443, seq=101, ack=ack, flags="FPA")
+        send([client / final / early])
+        (reply,) = read(1, incoming)
+        assert reply[TCP].flags == "FA" and reply[TCP].dport == 5104
+        cli("packet-generator capture pg2 disable")
+        assert not outgoing.exists() or not rdpcap(str(outgoing)), diagnostics()
         wait_empty()
+
         ack, port, start = handshake(5200)
 
         def upload(seq, flags="A", data=b"", reply=ack):

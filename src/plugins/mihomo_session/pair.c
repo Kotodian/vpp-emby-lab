@@ -11,14 +11,17 @@
    transfers ownership to the consumer until it publishes zero again. */
 typedef struct
 {
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u8 *data;
   u32 length;
   u32 capacity;
-  u32 offset;
+  u32 offset; /* Consumer progress within this direction. */
   bool eof;
   bool shutdown;
   bool fin;
 } pair_side_t;
+
+STATIC_ASSERT_SIZEOF (pair_side_t, CLIB_CACHE_LINE_BYTES);
 
 #define UP_IDLE	      SESSION_INVALID_HANDLE
 #define UP_REQUEST    (SESSION_INVALID_HANDLE - 1)
@@ -34,16 +37,21 @@ typedef struct
   bool cancelled;
   session_handle_t client;
   u32 flow_index;
-  ip4_address_t src, dst;
-  u16 sport, dport;
-  mihomo_session_connect_fn *connect_fn;
+  u32 outbound_index;
   bool udp;
   bool accepted;
   bool connecting;
   bool cleanup_pending;
   bool used;
+  ip4_address_t src, dst;
+  u16 sport, dport;
+
+  /* Keep control state and the two independently published blocks on
+     separate cache lines, including across adjacent vector elements. */
   pair_side_t sides[2];
 } session_pair_t;
+
+STATIC_ASSERT_SIZEOF (session_pair_t, 3 * CLIB_CACHE_LINE_BYTES);
 
 static session_pair_t *pairs;
 static u32 *pair_by_flow;
@@ -83,7 +91,7 @@ pair_init (void)
 {
   u32 n = vlib_get_n_threads ();
   vec_validate_aligned (workers, n - 1, CLIB_CACHE_LINE_BYTES);
-  vec_validate (pairs, n * PAIRS_PER_WORKER);
+  vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
   vec_validate (pair_by_flow, sfdp_num_sessions () - 1);
   for (u32 i = 0; i < n; i++)
     {
@@ -113,7 +121,7 @@ set_timeout (session_pair_t *p, u32 timeout)
 /* SFDP supplies the only flow key and timer. Keep one association per
    slot until its deletion callback, even while a connect is outstanding. */
 u32
-pair_reserve (u32 index, ip4_header_t *ip, mihomo_session_connect_fn *connect_fn)
+pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index)
 {
   ingress_worker_t *w = &workers[vlib_get_thread_index ()];
   if (pair_by_flow[index])
@@ -122,7 +130,8 @@ pair_reserve (u32 index, ip4_header_t *ip, mihomo_session_connect_fn *connect_fn
 	 within the same SFDP lifetime without consuming another slot. */
       u32 id = pair_by_flow[index];
       session_pair_t *p = &pairs[id];
-      if (p->accepted || clib_atomic_load_acq_n (&p->cancelled))
+      if (p->outbound_index != outbound_index || p->accepted ||
+	  clib_atomic_load_acq_n (&p->cancelled))
 	return 0;
       if (!p->udp)
 	set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
@@ -138,7 +147,7 @@ pair_reserve (u32 index, ip4_header_t *ip, mihomo_session_connect_fn *connect_fn
   session_pair_t *p = &pairs[id];
   udp_header_t *ports = ip4_next_header (ip);
   p->flow_index = index;
-  p->connect_fn = connect_fn;
+  p->outbound_index = outbound_index;
   p->src = ip->src_address;
   p->dst = ip->dst_address;
   p->sport = ports->src_port;
@@ -156,6 +165,7 @@ pair_unreserve (u32 index)
 {
   u32 id = pair_by_flow[index];
   ASSERT (id && owner (id) == vlib_get_thread_index () && !pairs[id].accepted);
+  pairs[id].outbound_index = 0;
   pairs[id].used = false;
   pair_by_flow[index] = 0;
   vec_add1 (workers[owner (id)].free_slots, id);
@@ -175,7 +185,7 @@ pair_bind (u32 index, session_t *s)
      SYN or a half-close must not discard the binding before TCP finishes. */
   if (!p->udp && (!p->accepted || p->connecting))
     set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
-  else if (!p->udp && p->connect_fn && p->sides[0].fin)
+  else if (!p->udp && p->outbound_index && p->sides[0].fin)
     set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
   p->client = s->handle;
   s->opaque = id;
@@ -265,7 +275,7 @@ accept_session (session_t *s)
   workers[s->thread_index].accepted++;
   p->accepted = true;
   s->session_state = SESSION_STATE_READY;
-  if (p->connect_fn)
+  if (p->outbound_index)
     {
       if (!p->udp)
 	{
@@ -289,7 +299,10 @@ static void
 connect_upstream (u32 id)
 {
   session_pair_t *p = &pairs[id];
-  if (clib_atomic_load_acq_n (&p->cancelled))
+  /* UP_REQUEST publishes the pinned DPO index. The owner cannot recycle
+     this slot until the connect thread and both endpoints have finished. */
+  mihomo_session_connect_fn *connect_fn = session_outbound_connect_fn (p->outbound_index);
+  if (!connect_fn || clib_atomic_load_acq_n (&p->cancelled))
     {
       upstream_done (id);
       return;
@@ -302,7 +315,7 @@ connect_upstream (u32 id)
   clib_atomic_store_rel_n (&p->upstream, UP_CONNECTING);
   if (!p->udp)
     clib_atomic_store_rel_n (&p->half_open, UP_CONNECTING);
-  if (p->connect_fn (&a, &p->dst, p->dport))
+  if (connect_fn (&a, &p->dst, p->dport))
     {
       clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
       upstream_done (id);
@@ -357,7 +370,7 @@ disconnected (session_t *s)
 {
   u32 id = s->opaque;
   session_pair_t *p = &pairs[id];
-  if (!id || !p->connect_fn || p->udp)
+  if (!id || !p->outbound_index || p->udp)
     {
       session_close (s);
       return;
@@ -508,7 +521,7 @@ write_block (session_t *s, u32 id, bool active)
   u32 length = clib_atomic_load_acq_n (&in->length);
   if (length)
     {
-      u32 remaining = length - side->offset;
+      u32 remaining = length - in->offset;
       u32 space = svm_fifo_max_enqueue_prod (tx);
       if (!space || (p->udp && space < remaining))
 	{
@@ -517,13 +530,13 @@ write_block (session_t *s, u32 id, bool active)
 	  return;
 	}
       u32 n = clib_min (space, remaining);
-      svm_fifo_seg_t seg = { .data = in->data + side->offset, .len = n };
+      svm_fifo_seg_t seg = { .data = in->data + in->offset, .len = n };
       if (svm_fifo_enqueue_segments (tx, &seg, 1, 0) != n)
 	{
 	  cancel_pair (id);
 	  return;
 	}
-      side->offset += n;
+      in->offset += n;
       w->forwarded += n - (p->udp ? sizeof (session_dgram_hdr_t) : 0);
       if (!active)
 	set_timeout (p, p->udp ? SFDP_TIMEOUT_INDEX (ESTABLISHED) :
@@ -534,13 +547,13 @@ write_block (session_t *s, u32 id, bool active)
 	  cancel_pair (id);
 	  return;
 	}
-      if (side->offset < length)
+      if (in->offset < length)
 	{
 	  w->blocked++;
 	  svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
 	  return;
 	}
-      side->offset = 0;
+      in->offset = 0;
       clib_atomic_store_rel_n (&in->length, 0);
       wake_peer (id, active);
     }
@@ -580,7 +593,7 @@ service_side (u32 id, session_handle_t sh, bool active)
 	session_reset (s);
       return;
     }
-  if (!p->connect_fn || s->session_state == SESSION_STATE_TRANSPORT_DELETED)
+  if (!p->outbound_index || s->session_state == SESSION_STATE_TRANSPORT_DELETED)
     return;
   read_block (s, id, active);
   write_block (s, id, active);

@@ -80,16 +80,18 @@ mihomo_session_register_outbound (const char *name, mihomo_session_connect_fn *c
   vec_foreach (ob, outbounds)
     if (!strcmp (name, ob->name))
       return -1;
-  session_outbound_t entry = { .name = name, .connect_fn = connect_fn };
+  session_outbound_t entry = { .name = (char *) format (0, "%s%c", name, 0),
+			       .connect_fn = connect_fn };
   vec_add1 (outbounds, entry);
   return 0;
 }
 
-static inline mihomo_session_connect_fn *
-selected_outbound (u32 index)
+mihomo_session_connect_fn *
+session_outbound_connect_fn (u32 outbound_index)
 {
-  ASSERT (index <= vec_len (outbounds));
-  return index ? outbounds[index - 1].connect_fn : 0;
+  if (!outbound_index || outbound_index > vec_len (outbounds))
+    return 0;
+  return outbounds[outbound_index - 1].connect_fn;
 }
 
 static void
@@ -146,7 +148,7 @@ ingress_udp (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip, u32 index, u32
   if (!tc)
     {
       session_t *ls = session_get_from_handle_if_valid (udp_listener);
-      if (!ls || !pair_reserve (index, ip, selected_outbound (outbound)))
+      if (!ls || !pair_reserve (index, ip, outbound))
 	return NEXT_DROP;
       udp_connection_t *uc = udp_accept_transparent_ip4 (ls->connection_index, ip);
       if (!uc)
@@ -208,8 +210,7 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
   if ((tcp->flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_FIN | TCP_FLAG_RST)) != TCP_FLAG_SYN)
     return NEXT_DROP;
   session_t *ls = session_get_from_handle_if_valid (listener);
-  if (!ls || ls->session_state != SESSION_STATE_LISTENING ||
-      !pair_reserve (index, ip, selected_outbound (outbound)))
+  if (!ls || ls->session_state != SESSION_STATE_LISTENING || !pair_reserve (index, ip, outbound))
     return NEXT_DROP;
   vnet_buffer (b)->tcp.connection_index = ls->connection_index;
   vnet_buffer (b)->tcp.flags = TCP_STATE_LISTEN;

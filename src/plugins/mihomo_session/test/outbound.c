@@ -6,7 +6,8 @@
 #include <mihomo_session/pair.h>
 
 static int
-mock_connect (vnet_connect_args_t *args, const ip4_address_t *target, u16 target_port)
+connect_server (vnet_connect_args_t *args, const ip4_address_t *target, u16 target_port,
+		u16 server_port)
 {
   const ip4_address_t intercepted = { .as_u8 = { 198, 51, 100, 1 } };
   const ip4_address_t server = { .as_u8 = { 198, 51, 100, 9 } };
@@ -14,8 +15,20 @@ mock_connect (vnet_connect_args_t *args, const ip4_address_t *target, u16 target
   if (target->as_u32 != intercepted.as_u32 || target_port != clib_host_to_net_u16 (port))
     return -1;
   args->sep.ip.ip4 = server;
-  args->sep.port = clib_host_to_net_u16 (9000);
+  args->sep.port = clib_host_to_net_u16 (server_port);
   return vnet_connect (args);
+}
+
+static int
+mock_connect (vnet_connect_args_t *args, const ip4_address_t *target, u16 target_port)
+{
+  return connect_server (args, target, target_port, 9000);
+}
+
+static int
+alternate_connect (vnet_connect_args_t *args, const ip4_address_t *target, u16 target_port)
+{
+  return connect_server (args, target, target_port, 9001);
 }
 
 static clib_error_t *
@@ -23,8 +36,12 @@ mock_outbound_init (vlib_main_t *vm)
 {
   mihomo_session_register_fn *register_outbound =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_register_outbound");
-  if (!register_outbound || register_outbound ("mock", mock_connect))
+  char name[] = "alternate";
+  if (!register_outbound || register_outbound ("mock", mock_connect) ||
+      register_outbound (name, alternate_connect))
     return clib_error_return (0, "cannot attach mock Session outbound");
+  /* The registry owns the name after registration. */
+  name[0] = 0;
   return 0;
 }
 

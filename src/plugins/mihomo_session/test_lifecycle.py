@@ -28,8 +28,9 @@ def lifecycle(api, workers, capacity, *, with_mock):
     cli("set ip neighbor pg2 198.51.100.1 02:00:00:00:01:01 static")
     cli("set sfdp timeout tenant 101 established 1")
     cli("set ip neighbor pg2 198.51.100.9 02:00:00:00:01:09 static")
-    check(api.mihomo_session_outbound_add_del(is_add=True, name="mock"))
-    check(api.mihomo_group_member_add_del(is_add=True, group="media", outbound="mock"))
+    for name in ("mock", "alternate"):
+        check(api.mihomo_session_outbound_add_del(is_add=True, name=name))
+        check(api.mihomo_group_member_add_del(is_add=True, group="media", outbound=name))
     client = IP(src="192.0.2.2", dst="198.51.100.1")
     backend = IP(src="198.51.100.9", dst="198.51.100.2")
     serial = 0
@@ -79,7 +80,7 @@ def lifecycle(api, workers, capacity, *, with_mock):
         for accepted, released in re.findall(r"accepted (\d+) released (\d+)", status):
             assert accepted == released, status
         flows = cli("show mihomo flows")
-        for name in ("local", "mock"):
+        for name in ("local", "mock", "alternate"):
             assert f"outbound {name} refs 0" in flows, flows
         print(status)
 
@@ -138,7 +139,12 @@ def lifecycle(api, workers, capacity, *, with_mock):
         wait_empty()
 
         # Cancel both live endpoints and reuse the previous tuple.
+        check(api.mihomo_group_select(group="media", outbound="alternate"))
+        outgoing = capture(2)
         send([client / UDP(sport=5000, dport=5353) / b"reuse"], worker=1)
+        (reused,) = read(2, outgoing)
+        assert reused[UDP].dport == 9001 and bytes(reused[UDP].payload) == b"reuse"
+        check(api.mihomo_group_select(group="media", outbound="mock"))
         assert "target 198.51.100.1:5353" in cli("show mihomo session")
         check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
         wait_empty()
@@ -158,17 +164,20 @@ def lifecycle(api, workers, capacity, *, with_mock):
             wait_empty()
             check(api.mihomo_group_select(group="media", outbound="mock"))
 
-        def handshake(sport):
+        def handshake(sport, *, switch_after_syn=False):
             incoming = capture(1)
             send([client / TCP(sport=sport, dport=443, seq=100, flags="S")], worker=1)
             (synack,) = read(1, incoming)
             assert synack[TCP].flags == "SA" and synack[TCP].ack == 101
             ack = (synack[TCP].seq + 1) & 0xFFFFFFFF
+            if switch_after_syn:
+                check(api.mihomo_group_select(group="media", outbound="mock"))
             outgoing = capture(2)
             send([client / TCP(sport=sport, dport=443, seq=101, ack=ack, flags="A")])
             (syn,) = read(2, outgoing)
             assert syn[TCP].flags == "S"
-            assert syn[IP].dst == backend.src and syn[TCP].dport == 9000
+            assert syn[IP].dst == backend.src
+            assert syn[TCP].dport == (9001 if switch_after_syn else 9000)
             return ack, syn[TCP].sport, (syn[TCP].seq + 1) & 0xFFFFFFFF
 
         send([client / TCP(sport=5099, dport=443, seq=100, flags="S")], worker=1)
@@ -186,7 +195,9 @@ def lifecycle(api, workers, capacity, *, with_mock):
         check(api.sfdp_kill_session(is_all=True))
         wait_empty()
         # The client handshake succeeded but the upstream never answers.
-        handshake(5101)
+        # The connect callback must use the DPO pinned by the SYN.
+        check(api.mihomo_group_select(group="media", outbound="alternate"))
+        handshake(5101, switch_after_syn=True)
         wait_empty()
         ack, port, start = handshake(5200)
 

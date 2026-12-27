@@ -37,9 +37,13 @@ xh_drop (session_handle_t handle)
 int
 xh_child (xh_flow_t *f, xh_stream_t *stream)
 {
-  u32 context = 2 * (f - xh_worker ()->flows) + (stream == &f->post);
+  xh_worker_t *w = xh_worker ();
+  xh_parent_t *p = xh_parent_get (w, f->parent_index);
+  if (!p || p->closing || p->session == SESSION_INVALID_HANDLE)
+    return SESSION_E_INVALID;
+  u32 context = 2 * (f - w->flows) + (stream == &f->post);
   vnet_connect_args_t a = { .app_index = app_index, .api_context = context };
-  a.sep_ext.parent_handle = f->parent->session;
+  a.sep_ext.parent_handle = p->session;
   a.sep_ext.transport_proto = TRANSPORT_PROTO_HTTP;
   int rv = vnet_connect_stream (&a);
   if (!rv)
@@ -56,48 +60,75 @@ count_terminal (mihomo_xhttp_event_t event)
     xh_count (&xh_counters.timed_out);
 }
 
-void
-xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
+/* Detach before Session can call back during a close. A partial open
+ * has no member bit or stream credits yet, but may already be armed. */
+static void
+discard_flow (xh_flow_t *f)
 {
   xh_worker_t *w = xh_worker ();
-  mihomo_xhttp_notify_t notify = f->notify;
   u32 slot = f - w->flows;
-  w->armed &= ~(1ULL << slot);
+  u64 bit = 1ULL << slot;
+  ASSERT (!(w->free_flows & bit));
+  w->armed &= ~bit;
   clib_atomic_store_rel_n (&w->deadline_ms[slot], 0);
   f->notify = 0;
-  xh_parent_t *p = f->parent;
-  p->members &= ~(1ULL << slot);
-  if (event != XHTTP_EOF && !p->members)
-    xh_parent_closed (p);
+  f->parent_index = SESSION_INVALID_INDEX;
   xh_drop (f->post.session);
   xh_drop (f->get.session);
   vec_free (f->target);
   vec_free (f->query);
   vec_free (f->pending);
+  w->free_flows |= bit;
+}
+
+void
+xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
+{
+  xh_worker_t *w = xh_worker ();
+  mihomo_xhttp_notify_t notify = f->cancelled ? 0 : f->notify;
+  if (!f->notify)
+    return;
+  u64 cookie = f->cookie, handle = f->handle;
+  xh_parent_t *p = xh_parent_get (w, f->parent_index);
+  u64 bit = 1ULL << (f - w->flows);
+  bool member = p && (p->members & bit);
+  if (member)
+    {
+      p->members &= ~bit;
+      if (!p->members)
+	{
+	  if (event != XHTTP_EOF)
+	    xh_parent_closed (p);
+	  clib_atomic_store_rel_n (&p->idle_ms, (u64) (xh_now () * 1000));
+	}
+    }
+  discard_flow (f);
+  if (member)
+    clib_atomic_fetch_sub_rel (&p->count, 1);
   vlib_decrement_simple_counter (&xh_counters.streams, vlib_get_thread_index (), 0, 2);
-  if (!p->members)
-    clib_atomic_store_rel_n (&p->idle_ms, (u64) (xh_now () * 1000));
-  clib_atomic_fetch_sub_rel (&p->count, 1);
-  if (f->cancelled)
+  if (!notify)
     return;
   count_terminal (event);
-  notify (f->cookie, f->handle, event);
+  notify (cookie, handle, event);
 }
 
 static int
-start_flow (xh_parent_t *p, const xh_open_t *r)
+start_flow (u32 parent_index, const xh_dial_t *r)
 {
   xh_worker_t *w = xh_worker ();
-  xh_flow_t *f;
-  for (f = w->flows; f < w->flows + XH_FLOWS && f->notify; f++)
-    ;
-  if (f == w->flows + XH_FLOWS)
+  xh_parent_t *p = xh_parent_get (w, parent_index);
+  if (!p)
+    return SESSION_E_INVALID;
+  if (!w->free_flows)
     {
       xh_count (&xh_counters.allocation_failures);
       return SESSION_E_ALLOC;
     }
 
-  *f = (xh_flow_t){ .parent = p,
+  u32 slot = count_trailing_zeros (w->free_flows);
+  w->free_flows &= ~(1ULL << slot);
+  xh_flow_t *f = &w->flows[slot];
+  *f = (xh_flow_t){ .parent_index = parent_index,
 		    .get.session = SESSION_INVALID_HANDLE,
 		    .post.session = SESSION_INVALID_HANDLE,
 		    .notify = r->notify,
@@ -118,18 +149,14 @@ start_flow (xh_parent_t *p, const xh_open_t *r)
   if ((rv = xh_child (f, &f->get)) || (rv = xh_child (f, &f->post)) || (rv = xh_request (f, false)))
     goto fail;
   f->handle = f->get.session;
-  p->members |= 1ULL << (f - w->flows);
+  p->members |= 1ULL << slot;
   clib_atomic_fetch_add_rel (&p->count, 1);
   vlib_increment_simple_counter (&xh_counters.streams, vlib_get_thread_index (), 0, 2);
   xh_peak (&xh_counters.peak_streams, xh_counters.streams.counters[vlib_get_thread_index ()][0]);
   xh_arm (f, 1);
   return 0;
 fail:
-  xh_drop (f->post.session);
-  xh_drop (f->get.session);
-  vec_free (f->target);
-  vec_free (f->query);
-  f->notify = 0;
+  discard_flow (f);
   xh_count (&xh_counters.allocation_failures);
   return rv;
 }
@@ -159,13 +186,16 @@ retire (xh_parent_t *p)
 }
 
 static void
-finish_open (xh_dial_t *d, mihomo_xhttp_event_t event)
+finish_open (u32 id, mihomo_xhttp_event_t event)
 {
-  mihomo_xhttp_notify_t notify = d->request.notify;
-  u64 cookie = d->request.cookie;
-  if (clib_atomic_load_relax_n (&d->state) == XH_CONNECTING)
+  xh_dial_t *d = &xh_dials[id];
+  u32 *state = xh_dial_state (id);
+  mihomo_xhttp_notify_t notify = d->notify;
+  u64 cookie = d->cookie;
+  if (clib_atomic_load_relax_n (state) == XH_CONNECTING)
     clib_atomic_fetch_sub_rel (&xh_connecting, 1);
-  clib_atomic_store_rel_n (&d->state, XH_UNUSED);
+  d->parent_index = SESSION_INVALID_INDEX;
+  clib_atomic_store_rel_n (state, XH_UNUSED);
   if (event == XHTTP_READY)
     return;
   count_terminal (event);
@@ -176,8 +206,8 @@ static int
 connected (u32 app, u32 id, session_t *s, session_error_t error)
 {
   xh_worker_t *w = xh_worker ();
-  xh_dial_t *d = vec_elt_at_index (xh_dials, id);
-  if (PREDICT_FALSE (clib_atomic_load_acq_n (&d->state) != XH_CONNECTING))
+  xh_dial_t *d = id < vec_len (xh_dials) ? &xh_dials[id] : 0;
+  if (PREDICT_FALSE (!d || clib_atomic_load_acq_n (xh_dial_state (id)) != XH_CONNECTING))
     {
       if (!error && s)
 	xh_drop (session_handle (s));
@@ -189,36 +219,43 @@ connected (u32 app, u32 id, session_t *s, session_error_t error)
     {
       if (!error && s)
 	xh_drop (session_handle (s));
-      finish_open (d, timeout ? XHTTP_TIMEOUT : XHTTP_FAILED);
+      finish_open (id, timeout ? XHTTP_TIMEOUT : XHTTP_FAILED);
       return 0;
     }
 
   /* The RX thread becomes known only at completion. Bind its local
    * Session slot before publishing the immutable endpoint to main. */
+  u32 parent_index;
   xh_parent_t *p;
-  for (p = w->parents; p < w->parents + XH_PARENTS; p++)
-    if (clib_atomic_load_acq_n (&p->state) == XH_FREE)
-      break;
-  if (p == w->parents + XH_PARENTS)
+  for (parent_index = 0; parent_index < XH_PARENTS; parent_index++)
+    {
+      p = xh_parent_get (w, parent_index);
+      if (clib_atomic_load_acq_n (&p->state) == XH_FREE)
+	break;
+    }
+  if (parent_index == XH_PARENTS)
     {
       xh_count (&xh_counters.allocation_failures);
       xh_drop (session_handle (s));
-      finish_open (d, XHTTP_FAILED);
+      finish_open (id, XHTTP_FAILED);
       return 0;
     }
   p->session = session_handle (s);
-  p->endpoint = d->request.endpoint;
-  s->opaque = XH_PARENT_BIT | (p - w->parents);
+  xh_origin_t *origin = &w->origins[parent_index];
+  origin->ip = d->endpoint.ip.ip4;
+  origin->port = d->endpoint.port;
+  clib_memcpy_fast (origin->hostname, d->endpoint.hostname, sizeof (origin->hostname));
+  s->opaque = XH_PARENT_BIT | parent_index;
   vlib_increment_simple_counter (&xh_counters.parents, vlib_get_thread_index (), 0, 1);
   xh_peak (&xh_counters.peak_parents, xh_counters.parents.counters[vlib_get_thread_index ()][0]);
-  if (start_flow (p, &d->request))
+  if (start_flow (parent_index, d))
     {
       retire (p);
-      finish_open (d, XHTTP_FAILED);
+      finish_open (id, XHTTP_FAILED);
       return 0;
     }
   clib_atomic_store_rel_n (&p->state, XH_LIVE);
-  finish_open (d, XHTTP_READY);
+  finish_open (id, XHTTP_READY);
   xh_signal_manager ();
   return 0;
 }
@@ -227,14 +264,14 @@ static void
 dial (u32 id)
 {
   xh_dial_t *d = &xh_dials[id];
-  if (clib_atomic_load_acq_n (&d->state) != XH_CONNECTING)
+  if (clib_atomic_load_acq_n (xh_dial_state (id)) != XH_CONNECTING)
     return;
   if (session_connect_remaining_ms (d->deadline, xh_now ()) <= 0)
     {
-      finish_open (d, XHTTP_TIMEOUT);
+      finish_open (id, XHTTP_TIMEOUT);
       return;
     }
-  const mihomo_xhttp_endpoint_t *ep = &d->request.endpoint;
+  const mihomo_xhttp_endpoint_t *ep = &d->endpoint;
   vnet_connect_args_t a = { .app_index = app_index,
 			    .api_context = id,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
@@ -259,7 +296,7 @@ dial (u32 id)
   int rv = vnet_connect (&a);
   session_endpoint_free_ext_cfgs (&a.sep_ext);
   if (rv)
-    finish_open (d, XHTTP_FAILED);
+    finish_open (id, XHTTP_FAILED);
 }
 
 void
@@ -272,27 +309,27 @@ xh_dispatch (u32 owner, u32 id)
 }
 
 static void
-open_reserved (xh_dial_t *d)
+open_reserved (u32 id)
 {
-  xh_worker_t *w = xh_worker ();
-  if (d->parent == XH_PARENTS)
+  xh_dial_t *d = &xh_dials[id];
+  xh_parent_t *p = xh_parent_get (xh_worker (), d->parent_index);
+  if (!p)
     {
       xh_count (&xh_counters.allocation_failures);
-      finish_open (d, XHTTP_FAILED);
+      finish_open (id, XHTTP_FAILED);
       return;
     }
-  xh_parent_t *p = &w->parents[d->parent];
-  int rv = p->closing ? SESSION_E_MAX_STREAMS_HIT : start_flow (p, &d->request);
+  int rv = p->closing ? SESSION_E_MAX_STREAMS_HIT : start_flow (d->parent_index, d);
   clib_atomic_fetch_sub_rel (&p->reservations, 1);
   if (rv == SESSION_E_MAX_STREAMS_HIT)
     {
-      clib_atomic_store_rel_n (&d->state, XH_RETRY);
+      clib_atomic_store_rel_n (xh_dial_state (id), XH_RETRY);
       xh_signal_manager ();
       return;
     }
   if (!rv)
     xh_count (&xh_counters.reused);
-  finish_open (d, rv ? XHTTP_FAILED : XHTTP_READY);
+  finish_open (id, rv ? XHTTP_FAILED : XHTTP_READY);
 }
 
 VLIB_NODE_FN (xh_owner_node)
@@ -310,15 +347,15 @@ VLIB_NODE_FN (xh_owner_node)
 	}
       else if (id >= XH_RETIRE_CMD)
 	{
-	  xh_parent_t *p = &w->parents[id - XH_RETIRE_CMD];
+	  xh_parent_t *p = xh_parent_get (w, id - XH_RETIRE_CMD);
 	  if (clib_atomic_load_acq_n (&p->state) == XH_RETIRING)
 	    retire (p);
 	}
       else if (id >= XH_OPEN_CMD)
 	{
-	  xh_dial_t *d = &xh_dials[vm->thread_index * XH_FLOWS + id - XH_OPEN_CMD];
-	  if (clib_atomic_load_acq_n (&d->state) == XH_RESERVED)
-	    open_reserved (d);
+	  u32 slot = id - XH_OPEN_CMD;
+	  if (clib_atomic_load_acq_n (&w->dial_state[slot]) == XH_RESERVED)
+	    open_reserved (vm->thread_index * XH_FLOWS + slot);
 	}
       else
 	{
@@ -350,15 +387,16 @@ xh_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t no
       !memchr (ep->path, 0, sizeof (ep->path)) || strpbrk (ep->path, "# \r\n\t") ||
       strpbrk (ep->hostname, "/?# \r\n\t"))
     return SESSION_E_INVALID;
+  xh_worker_t *w = xh_worker ();
   u32 base = vlib_get_thread_index () * XH_FLOWS;
-  for (u32 i = base; i < base + XH_FLOWS; i++)
-    if (!clib_atomic_load_acq_n (&xh_dials[i].state))
+  for (u32 i = 0; i < XH_FLOWS; i++)
+    if (clib_atomic_load_acq_n (&w->dial_state[i]) == XH_UNUSED)
       {
-	xh_dial_t *d = &xh_dials[i];
-	d->request.endpoint = *ep;
-	d->request.cookie = cookie;
-	d->request.notify = notify;
-	clib_atomic_store_rel_n (&d->state, XH_NEW);
+	xh_dial_t *d = &xh_dials[base + i];
+	d->endpoint = *ep;
+	d->cookie = cookie;
+	d->notify = notify;
+	clib_atomic_store_rel_n (&w->dial_state[i], XH_NEW);
 	xh_signal_manager ();
 	return 0;
       }
@@ -426,22 +464,25 @@ attach (void)
 #define _(metric)                                                                                  \
   xh_counters.metric.stat_segment_name = "/mihomo/xhttp/" #metric;                                 \
   vlib_validate_simple_counter (&xh_counters.metric, 0);
-  foreach_xh_counter
+  foreach_xh_counter;
 #undef _
 
-    vec_validate (xh_dials, vlib_get_n_threads () * XH_FLOWS - 1);
+  vec_validate_aligned (xh_dials, vlib_get_n_threads () * XH_FLOWS - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (xh_workers, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   xh_worker_t *w;
   vec_foreach (w, xh_workers)
     {
       u32 n_dials = w - xh_workers == transport_cl_thread () ? vec_len (xh_dials) : 0;
+      w->free_flows = ~0ULL;
       w->last_command = -1;
       clib_interrupt_init (&w->commands, XH_DIAL_CMD + n_dials);
       w->padding_seed = random_default_seed () ^ (w - xh_workers);
       vlib_set_simple_counter (&xh_counters.max_parents, w - xh_workers, 0, XH_PARENTS);
       vlib_set_simple_counter (&xh_counters.max_streams, w - xh_workers, 0, 2 * XH_FLOWS);
       for (u32 i = 0; i < XH_PARENTS; i++)
-	w->parents[i].session = SESSION_INVALID_HANDLE;
+	xh_parent_get (w, i)->session = SESSION_INVALID_HANDLE;
+      for (u32 i = 0; i < XH_FLOWS; i++)
+	w->flows[i].parent_index = SESSION_INVALID_INDEX;
     }
   return 0;
 }

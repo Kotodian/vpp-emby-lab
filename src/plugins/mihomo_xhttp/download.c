@@ -15,7 +15,7 @@ consumed (session_t *s, u32 n)
 static xh_flow_t *
 flow_for (session_t *s)
 {
-  if (s->opaque >= 2 * XH_FLOWS)
+  if (s->thread_index != vlib_get_thread_index () || s->opaque >= 2 * XH_FLOWS)
     return 0;
   xh_flow_t *f = &xh_worker ()->flows[s->opaque / 2];
   xh_stream_t *st = s->opaque & 1 ? &f->post : &f->get;
@@ -101,15 +101,24 @@ xh_read (u64 handle, u8 *dst, u32 size)
   return rv;
 }
 
+static xh_parent_t *
+parent_for (session_t *s)
+{
+  if (s->thread_index != vlib_get_thread_index ())
+    return 0;
+  xh_parent_t *p = xh_parent_get (xh_worker (), s->opaque & ~XH_PARENT_BIT);
+  return p && p->session == s->handle ? p : 0;
+}
+
 static void
 closed (session_t *s, bool reset)
 {
   if (s->opaque == ~0U)
     return;
-  if ((s->opaque & XH_PARENT_BIT) && (s->opaque & ~XH_PARENT_BIT) < XH_PARENTS)
+  if (s->opaque & XH_PARENT_BIT)
     {
-      xh_parent_t *p = &xh_worker ()->parents[s->opaque & ~XH_PARENT_BIT];
-      if (p->session == s->handle)
+      xh_parent_t *p = parent_for (s);
+      if (p)
 	xh_parent_closed (p);
       return;
     }
@@ -146,10 +155,10 @@ xh_cleanup (session_t *s, session_cleanup_ntf_t ntf)
 {
   if (s->opaque == ~0U || ntf == SESSION_CLEANUP_TRANSPORT)
     return;
-  if ((s->opaque & XH_PARENT_BIT) && (s->opaque & ~XH_PARENT_BIT) < XH_PARENTS)
+  if (s->opaque & XH_PARENT_BIT)
     {
-      xh_parent_t *p = &xh_worker ()->parents[s->opaque & ~XH_PARENT_BIT];
-      if (p->session == s->handle)
+      xh_parent_t *p = parent_for (s);
+      if (p)
 	{
 	  xh_parent_closed (p);
 	  p->session = SESSION_INVALID_HANDLE;

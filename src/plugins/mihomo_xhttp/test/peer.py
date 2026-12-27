@@ -437,10 +437,17 @@ def exercise(api, root, mode, worker, stats):
 
     assert not re.search(r"^\[", cli("show session verbose"), re.M)
     started = time.monotonic()
-    cli(command + (" pause" if mode == "ok" else ""))
+    cli(command + {"ok": " pause", "cancel": " cancel"}.get(mode, ""))
     stats.check_capacity()
-    if mode == "reuse":
-        for i in range(32):
+    if mode == "cancel":
+        # Close inline from READY. A subsequent dial must reuse the freed
+        # slots without delivering another callback for this cookie.
+        peer.until(lambda: "event 0 " in result() and stats.drained())
+        stats.check_owner(peak_parents=1, peak_streams=2, failed=0, timed_out=0)
+    elif mode == "reuse":
+        # Exceed the 64 local slots to exercise repeated release and reuse.
+        attempts = 65
+        for i in range(attempts):
             if i:
                 cli(command + f" on {owner}")
             peer.until(lambda: len(peer.gets) == i + 1)
@@ -448,8 +455,8 @@ def exercise(api, root, mode, worker, stats):
             peer.until(lambda: peer.download(stream, 1234))
             peer.until(lambda: result().count("event 3 ") == i + 1)
         report = result()
-        assert report.count("received 1234 errors 0") == 32, report
-        stats.check_owner(parents=1, streams=0, peak_parents=1, peak_streams=2, reused=31)
+        assert report.count("received 1234 errors 0") == attempts, report
+        stats.check_owner(parents=1, streams=0, peak_parents=1, peak_streams=2, reused=attempts - 1)
         peer.until(stats.drained, 18)
     elif mode == "ok":
         peer.until(lambda: len(peer.gets) == 1)
@@ -503,7 +510,7 @@ def exercise(api, root, mode, worker, stats):
         if mode in ("timeout", "status", "reset", "duplicate", "idle", "post-timeout"):
             assert len(peer.gets) == 1
     assert peer.sni == ([] if mode in ("stall", "refused") else [host]), peer.sni
-    if mode in ("ok", "pressure"):
+    if mode in ("ok", "pressure", "cancel"):
         # HTTP flushes postponed half-open cleanups on the next dial.
         # Reconnect in this instance and require bounded deferred state.
         drain(peer, cli, result, stats)
@@ -516,6 +523,9 @@ def exercise(api, root, mode, worker, stats):
         peer.until(lambda: re.search(rf"id {expected} owner \d+ event 4 ", result()))
         assert list(peer.uploads.values()) == [pattern(17)]
     drain(peer, cli, result, stats)
+    if mode == "cancel":
+        assert f"id 0 owner {owner} event 0 sent 0 received 0 errors 0" in result()
+        stats.check_owner(peak_parents=1, peak_streams=2, failed=1)
 
 
 def check_ports(cli):
@@ -599,7 +609,8 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path)
     modes = [
         "ok", "reuse", "name", "chain", "alpn", "quota", "status", "reset", "refused",
-        "timeout", "stall", "settings", "burst", "boundary", "post-timeout", "idle", "pressure", "duplicate",
+        "timeout", "stall", "settings", "burst", "boundary", "post-timeout", "idle",
+        "pressure", "duplicate", "cancel",
     ]
     parser.add_argument("--case", choices=modes)
     parser.add_argument("--workers", type=int, choices=[0, 2], default=0)

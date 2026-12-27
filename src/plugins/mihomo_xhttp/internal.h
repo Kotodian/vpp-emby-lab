@@ -60,12 +60,14 @@ xh_count (vlib_simple_counter_main_t *counter)
 
 typedef struct
 {
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   mihomo_xhttp_endpoint_t endpoint;
+  u32 parent_index;
   mihomo_xhttp_notify_t notify;
   u64 cookie;
   char target[sizeof (((mihomo_xhttp_endpoint_t *) 0)->path) + 40];
-  u32 base_len, target_len, query_offset;
-} xh_open_t;
+  u32 base_len, target_len, query_offset, deadline;
+} xh_dial_t;
 
 typedef enum
 {
@@ -77,15 +79,21 @@ typedef enum
 
 typedef struct
 {
-  session_handle_t session;
-  mihomo_xhttp_endpoint_t endpoint;
-  /* Endpoint is immutable from LIVE until the manager orders retirement.
-   * reservations protect queued stream opens before count is incremented. */
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  /* Reservations pin the slot until the owner publishes the flow count. */
   u32 state, count, reservations;
-  u64 idle_ms;
-  u64 members;
   bool closing;
+  u64 idle_ms, members;
+  session_handle_t session;
 } xh_parent_t;
+
+/* Immutable from LIVE until retirement. Paths belong to individual flows. */
+typedef struct
+{
+  ip4_address_t ip;
+  u16 port;
+  char hostname[sizeof (((mihomo_xhttp_endpoint_t *) 0)->hostname)];
+} xh_origin_t;
 
 typedef struct
 {
@@ -98,27 +106,33 @@ typedef struct
 {
   u64 handle, cookie, sequence;
   mihomo_xhttp_notify_t notify;
-  xh_parent_t *parent;
+  u32 parent_index, base_len;
   xh_stream_t get, post;
   u8 *target, *query, *pending;
-  u32 base_len;
   f64 due, activity, post_started, next_post, opened;
   bool ready, readable, writable, failed, cancelled;
 } xh_flow_t;
 
 typedef struct
 {
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  xh_parent_t parents[XH_PARENTS];
-  xh_flow_t flows[XH_FLOWS];
-  u32 padding_seed;
-  void *commands;
-  u64 armed;
-  /* Owner publishes one deadline, main requests a local recheck. */
+  /* Main scans only these arrays. State publishes the corresponding
+   * cold dial by global index (owner * XH_FLOWS + slot). */
+  CLIB_CACHE_LINE_ALIGN_MARK (shared);
+  u32 dial_state[XH_FLOWS];
+  CLIB_CACHE_LINE_ALIGN_MARK (deadlines);
   u64 deadline_ms[XH_FLOWS];
+  xh_parent_t parents[XH_PARENTS];
+
+  /* Only the owner runs the timer and touches flow state. */
+  CLIB_CACHE_LINE_ALIGN_MARK (local);
+  u64 armed, free_flows;
   int last_command;
-  u32 next_timer;
+  u32 next_timer, padding_seed;
   bool running;
+  CLIB_CACHE_LINE_ALIGN_MARK (flow_data);
+  xh_flow_t flows[XH_FLOWS];
+  xh_origin_t origins[XH_PARENTS];
+  void *commands;
 } xh_worker_t;
 
 /* api_context is the request index. Only the terminal connect callback
@@ -136,11 +150,10 @@ typedef enum
 #define XH_RETIRE_CMD (2 * XH_FLOWS)
 #define XH_DIAL_CMD   (XH_RETIRE_CMD + XH_PARENTS)
 
-typedef struct
-{
-  xh_open_t request;
-  u32 state, parent, deadline;
-} xh_dial_t;
+STATIC_ASSERT (XH_FLOWS == STRUCT_BITS_OF (xh_worker_t, free_flows), "one free bit per flow");
+STATIC_ASSERT_SIZEOF (xh_parent_t, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT (sizeof (xh_worker_t) % CLIB_CACHE_LINE_BYTES == 0, "workers share a cache line");
+STATIC_ASSERT (sizeof (xh_dial_t) % CLIB_CACHE_LINE_BYTES == 0, "dial payloads share a cache line");
 
 extern xh_dial_t *xh_dials;
 extern u32 xh_connecting;
@@ -148,10 +161,24 @@ void xh_signal_manager (void);
 void xh_dispatch (u32 owner, u32 id);
 
 extern xh_worker_t *xh_workers;
+static inline u32 *
+xh_dial_state (u32 id)
+{
+  return &xh_workers[id / XH_FLOWS].dial_state[id % XH_FLOWS];
+}
+
 static inline xh_worker_t *
 xh_worker (void)
 {
   return &xh_workers[vlib_get_thread_index ()];
+}
+
+/* Parent indices are local to one worker. The manager only reads the
+ * published fields, while Session callbacks resolve on the RX owner. */
+static inline xh_parent_t *
+xh_parent_get (xh_worker_t *w, u32 parent_index)
+{
+  return parent_index < XH_PARENTS ? &w->parents[parent_index] : 0;
 }
 
 static inline f64

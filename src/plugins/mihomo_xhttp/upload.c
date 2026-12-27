@@ -10,7 +10,11 @@ xh_request (xh_flow_t *f, bool post)
 {
   u8 headers[4096];
   http_headers_ctx_t ctx;
-  const char *host = f->parent->endpoint.hostname;
+  xh_worker_t *w = xh_worker ();
+  xh_parent_t *p = xh_parent_get (w, f->parent_index);
+  if (!p || p->closing)
+    return SESSION_E_INVALID;
+  const char *host = w->origins[f->parent_index].hostname;
   u8 *path = vec_dup (f->target);
   if (post)
     path = format (path, "/%llu", f->sequence);
@@ -20,7 +24,7 @@ xh_request (xh_flow_t *f, bool post)
   u8 *ref = format (0, "https://%s", host);
   vec_add (ref, f->target, f->base_len);
   ref = format (ref, "?x_padding=");
-  u32 padding = 100 + random_u32 (&xh_worker ()->padding_seed) % 901;
+  u32 padding = 100 + random_u32 (&w->padding_seed) % 901;
   u8 *pad;
   vec_add2 (ref, pad, padding);
   clib_memset (pad, 'X', padding);

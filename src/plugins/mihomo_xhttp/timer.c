@@ -34,7 +34,8 @@ static void
 tick (xh_flow_t *f)
 {
   f64 now = xh_now ();
-  if (f->failed || f->cancelled || f->parent->closing)
+  xh_parent_t *p = xh_parent_get (xh_worker (), f->parent_index);
+  if (!p || f->failed || f->cancelled || p->closing)
     goto fail;
   if (!f->ready)
     {

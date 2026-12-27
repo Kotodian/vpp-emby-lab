@@ -29,7 +29,7 @@ VLIB_REGISTER_NODE (xh_signal_node, static) = {
 };
 
 static bool
-prepare_target (xh_open_t *r)
+prepare_target (xh_dial_t *r)
 {
   u8 id[16];
   if (RAND_bytes (id, sizeof (id)) != 1)
@@ -61,31 +61,33 @@ prepare_target (xh_open_t *r)
 }
 
 static void
-plan_open (xh_dial_t *d, bool retry, f64 now)
+plan_open (u32 id, bool retry, f64 now)
 {
-  u32 id = d - xh_dials;
+  xh_dial_t *d = &xh_dials[id];
   u32 owner = id / XH_FLOWS;
   xh_worker_t *w = &xh_workers[owner];
-  const mihomo_xhttp_endpoint_t *ep = &d->request.endpoint;
-  u32 first = retry ? d->parent + 1 : 0;
-  d->parent = XH_PARENTS;
-  if (!retry && !prepare_target (&d->request))
+  const mihomo_xhttp_endpoint_t *ep = &d->endpoint;
+  u32 first = retry ? d->parent_index + 1 : 0;
+  d->parent_index = SESSION_INVALID_INDEX;
+  if (!retry && !prepare_target (d))
     goto dispatch;
   bool full = true;
   for (u32 i = 0; i < XH_PARENTS; i++)
     {
-      xh_parent_t *p = &w->parents[i];
+      xh_parent_t *p = xh_parent_get (w, i);
       u32 state = clib_atomic_load_acq_n (&p->state);
       full &= state != XH_FREE;
-      if (i < first || state != XH_LIVE || p->endpoint.port != ep->port ||
-	  p->endpoint.ip.ip4.as_u32 != ep->ip.ip4.as_u32 ||
-	  strcmp (p->endpoint.hostname, ep->hostname))
+      if (i < first || state != XH_LIVE)
+	continue;
+      const xh_origin_t *origin = &w->origins[i];
+      if (origin->port != ep->port || origin->ip.as_u32 != ep->ip.ip4.as_u32 ||
+	  strcmp (origin->hostname, ep->hostname))
 	continue;
       u32 reserved = clib_atomic_load_acq_n (&p->reservations);
       if (reserved + clib_atomic_load_acq_n (&p->count) >= XH_PER_PARENT)
 	continue;
       clib_atomic_fetch_add (&p->reservations, 1);
-      d->parent = i;
+      d->parent_index = i;
       goto dispatch;
     }
   /* A whole batch may land on the same RX worker. Only this process
@@ -94,12 +96,12 @@ plan_open (xh_dial_t *d, bool retry, f64 now)
     {
       clib_atomic_fetch_add_relax (&xh_connecting, 1);
       d->deadline = (u32) (u64) ((now + XH_TIMEOUT) * 1000) ?: 1;
-      clib_atomic_store_rel_n (&d->state, XH_CONNECTING);
+      clib_atomic_store_rel_n (xh_dial_state (id), XH_CONNECTING);
       xh_dispatch (transport_cl_thread (), XH_DIAL_CMD + id);
       return;
     }
 dispatch:
-  clib_atomic_store_rel_n (&d->state, XH_RESERVED);
+  clib_atomic_store_rel_n (xh_dial_state (id), XH_RESERVED);
   xh_dispatch (owner, XH_OPEN_CMD + id % XH_FLOWS);
 }
 
@@ -113,17 +115,16 @@ manage (f64 now)
       xh_worker_t *w = &xh_workers[owner];
       for (u32 i = 0; i < XH_FLOWS; i++)
 	{
-	  xh_dial_t *d = &xh_dials[owner * XH_FLOWS + i];
-	  u32 state = clib_atomic_load_acq_n (&d->state);
+	  u32 state = clib_atomic_load_acq_n (&w->dial_state[i]);
 	  if (state == XH_NEW || state == XH_RETRY)
-	    plan_open (d, state == XH_RETRY, now);
+	    plan_open (owner * XH_FLOWS + i, state == XH_RETRY, now);
 	  u64 deadline = clib_atomic_load_acq_n (&w->deadline_ms[i]);
 	  if (deadline && ms >= deadline)
 	    xh_dispatch (owner, i);
 	}
       for (u32 i = 0; i < XH_PARENTS; i++)
 	{
-	  xh_parent_t *p = &w->parents[i];
+	  xh_parent_t *p = xh_parent_get (w, i);
 	  u32 state = clib_atomic_load_acq_n (&p->state);
 	  if (state == XH_FREE || state == XH_RETIRING)
 	    continue;

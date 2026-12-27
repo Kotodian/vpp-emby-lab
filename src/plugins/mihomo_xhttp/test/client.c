@@ -10,7 +10,7 @@ typedef struct
   mihomo_xhttp_endpoint_t ep;
   u64 handle;
   u32 size, sent, received, errors, owner;
-  bool paused;
+  bool paused, cancel;
   mihomo_xhttp_event_t event;
 } probe_t;
 
@@ -24,9 +24,16 @@ static void
 notify (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 {
   probe_t *p = &probes[cookie];
+  if (p->cancel && p->event == XHTTP_READY)
+    p->errors++;
   p->event = event;
   p->handle = handle;
   p->owner = vlib_get_thread_index ();
+  if (p->cancel && event == XHTTP_READY)
+    {
+      api->close (handle);
+      return;
+    }
   u8 block[4096];
   if (event == XHTTP_READY || event == XHTTP_WRITABLE)
     while (p->sent < p->size)
@@ -146,6 +153,7 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   vec_free (name);
   vec_free (path);
   probes[count] = (probe_t){ .size = size, .paused = unformat (input, "pause"), .event = ~0 };
+  probes[count].cancel = unformat (input, "cancel");
   u32 owner;
   if (unformat (input, "on %u", &owner))
     {
@@ -166,8 +174,9 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 
 VLIB_CLI_COMMAND (test_command, static) = {
   .path = "test mihomo xhttp",
-  .short_help = "test mihomo xhttp open <ip4> <port> <hostname> <path> <bytes> [pause] [on "
-		"<worker>] | resume <id> | result | pressure <worker> | release",
+  .short_help =
+    "test mihomo xhttp open <ip4> <port> <hostname> <path> <bytes> [pause] [cancel] [on "
+    "<worker>] | resume <id> | result | pressure <worker> | release",
   .function = test_client,
 };
 

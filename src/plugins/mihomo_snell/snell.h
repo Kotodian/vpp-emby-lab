@@ -20,7 +20,7 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   vnet_crypto_ctx_t *tx_ctx, *rx_ctx;
   u8 tx_nonce[12], rx_nonce[12];
-  u32 config;
+  u32 config_index;
   ip4_address_t client, target;
   u16 sport, dport;
   u16 padding, payload;
@@ -35,12 +35,11 @@ typedef struct
   } __clib_packed state;
   bool partial;
 
-  /* Handshake, split records and deferred dispatch only. */
+  /* Handshake and split records only. */
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
   u8 *buffer;
   u32 received;
-  u32 job;
-  mihomo_wake_fn *wake;
+  u32 job_index;
   u8 salt[16];
 } snell_flow_t;
 
@@ -67,6 +66,7 @@ enum
   SNELL_DROPPED
 };
 
+extern mihomo_wake_fn *snell_wake_pair;
 extern snell_config_t *snell_configs;
 extern snell_flow_t *snell_flows;
 extern vlib_simple_counter_main_t snell_counters[];
@@ -80,7 +80,7 @@ snell_count (u32 index)
 }
 
 void snell_kdf_init (void);
-int snell_submit (snell_flow_t *f, const snell_config_t *cfg, const u8 *salt);
-int snell_collect (snell_flow_t *f, vnet_crypto_ctx_t *ctx);
-void snell_cancel (snell_flow_t *f);
+int snell_submit (u32 pair_index, const u8 *salt);
+int snell_collect (u32 pair_index);
+void snell_cancel (u32 pair_index);
 int snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity);

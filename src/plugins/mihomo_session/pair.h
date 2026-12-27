@@ -36,7 +36,7 @@ typedef void mihomo_wake_fn (u32 thread, u32 id);
 typedef struct
 {
   void (*prepare) (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src,
-		   u16 sport, const ip4_address_t *dst, u16 dport, mihomo_wake_fn *wake);
+		   u16 sport, const ip4_address_t *dst, u16 dport);
   int (*service) (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity);
   void (*release) (u32 id);
 } mihomo_dgram_vft_t;

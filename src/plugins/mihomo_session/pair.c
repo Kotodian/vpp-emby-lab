@@ -122,6 +122,12 @@ wake (u32 thread, u32 id)
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread), pair_node.index);
 }
 
+__clib_export void
+mihomo_session_wake_pair (u32 thread, u32 id)
+{
+  wake (thread, id);
+}
+
 static void
 wake_upstream (u32 id)
 {
@@ -421,7 +427,7 @@ connect_upstream (u32 id)
   if (a.sep.transport_proto == TRANSPORT_PROTO_TCP)
     clib_atomic_store_rel_n (&p->half_open, UP_CONNECTING);
   if (adapter)
-    adapter->prepare (ob->config, id, &a.sep_ext, &src, sport, &dst, dport, wake);
+    adapter->prepare (ob->config, id, &a.sep_ext, &src, sport, &dst, dport);
   if (adapter ? vnet_connect (&a) : ob->connect_fn (&a, &dst, dport))
     {
       clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);

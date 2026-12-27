@@ -315,14 +315,15 @@ read_record (session_t *s, snell_flow_t *f, const snell_profile_t *p, vlib_frame
 }
 
 static int
-handshake (session_t *s, snell_flow_t *f, const snell_config_t *cfg)
+handshake (session_t *s, u32 pair_index, const snell_config_t *cfg)
 {
+  snell_flow_t *f = &snell_flows[pair_index];
   int rv;
   if (f->state == TX_KEY)
     {
-      if (!f->job)
-	return snell_submit (f, cfg, 0);
-      rv = snell_collect (f, f->tx_ctx);
+      if (f->job_index == ~0u)
+	return snell_submit (pair_index, 0);
+      rv = snell_collect (pair_index);
       if (rv <= 0)
 	return rv;
       f->state = HELLO;
@@ -347,11 +348,11 @@ handshake (session_t *s, snell_flow_t *f, const snell_config_t *cfg)
       if (!consume_region (s, &region))
 	return -1;
       f->state = RX_KEY;
-      return snell_submit (f, cfg, salt);
+      return snell_submit (pair_index, salt);
     }
   if (f->state == RX_KEY)
     {
-      rv = snell_collect (f, f->rx_ctx);
+      rv = snell_collect (pair_index);
       if (rv <= 0)
 	return rv;
       f->state = REPLY;
@@ -363,14 +364,14 @@ int
 snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
 {
   snell_flow_t *f = &snell_flows[id];
-  const snell_config_t *cfg = pool_elt_at_index (snell_configs, f->config);
+  const snell_config_t *cfg = pool_elt_at_index (snell_configs, f->config_index);
   svm_fifo_t *rx = s->rx_fifo;
   svm_fifo_unset_event (rx);
   /* Only the consumer moves head. New arrivals can change occupancy. */
   u32 head = rx->shr->head;
   int status = 1;
   if (f->state < REPLY)
-    status = handshake (s, f, cfg);
+    status = handshake (s, id, cfg);
   vlib_frame_t *batch = 0;
   if (status > 0)
     for (u32 i = 0; i < 32 && svm_fifo_max_dequeue_cons (rx); i++)
@@ -399,7 +400,7 @@ snell_service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity
   if (f->state != READY)
     return 0;
   if (svm_fifo_max_dequeue_cons (rx))
-    f->wake (s->thread_index, id);
+    snell_wake_pair (s->thread_index, id);
   if (!payload)
     return 0;
   if (size > MAX_REQUEST - sizeof (udp_request_t))

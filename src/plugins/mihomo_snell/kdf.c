@@ -18,16 +18,17 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u32 state;
-  clib_thread_index_t thread;
+  clib_thread_index_t thread_index;
   u8 psk_len;
-  u8 generate : 1, failed : 1;
-  mihomo_wake_fn *wake;
-  u8 salt[16], key[32];
+  u8 is_tx : 1, failed : 1;
+  u32 pair_index;
+  u8 salt[16] __clib_aligned (16);
+  u8 key[32];
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
   u8 psk[255];
 } kdf_job_t;
 
-STATIC_ASSERT (STRUCT_OFFSET_OF (kdf_job_t, psk) <= CLIB_CACHE_LINE_BYTES,
-	       "KDF result spans cache lines");
+STATIC_ASSERT_OFFSET_OF (kdf_job_t, psk, CLIB_CACHE_LINE_BYTES);
 
 /* Two slots per pair permit reuse during cancellation. The process owns
    a pending slot until it publishes DONE or observes cancellation. */
@@ -39,7 +40,8 @@ static vlib_node_registration_t kdf_process;
 void
 snell_kdf_init (void)
 {
-  vec_validate_aligned (jobs, 2 * vlib_get_n_threads () * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (jobs, 2 * vlib_get_n_threads () * PAIRS_PER_WORKER - 1,
+			CLIB_CACHE_LINE_BYTES);
   clib_interrupt_init (&pending, vec_len (jobs));
 }
 
@@ -61,15 +63,16 @@ derive (u32 index)
       clear_job (job);
       return;
     }
-  u32 thread = job->thread;
-  mihomo_wake_fn *wake = job->wake;
-  job->failed = job->generate && getrandom (job->salt, 16, GRND_NONBLOCK) != 16;
+  /* Publishing DONE lets the owner recycle the slot immediately. */
+  clib_thread_index_t thread_index = job->thread_index;
+  u32 pair_index = job->pair_index;
+  job->failed = job->is_tx && getrandom (job->salt, 16, GRND_NONBLOCK) != 16;
   if (!job->failed)
     job->failed =
       argon2id_hash_raw (3, 8, 1, job->psk, job->psk_len, job->salt, 16, job->key, 32) != 0;
   explicit_bzero (job->psk, sizeof (job->psk));
   if (clib_atomic_cmp_and_swap (&job->state, PENDING, DONE) == PENDING)
-    wake (thread, (index + 1) / 2);
+    snell_wake_pair (thread_index, pair_index);
   else
     clear_job (job);
 }
@@ -122,22 +125,25 @@ VLIB_REGISTER_NODE (kdf_process, static) = {
 };
 
 int
-snell_submit (snell_flow_t *f, const snell_config_t *cfg, const u8 *salt)
+snell_submit (u32 pair_index, const u8 *salt)
 {
-  u32 index = 2 * (f - snell_flows) - 1;
+  ASSERT (pair_index && pair_index < vec_len (snell_flows));
+  snell_flow_t *f = &snell_flows[pair_index];
+  const snell_config_t *cfg = pool_elt_at_index (snell_configs, f->config_index);
+  u32 index = 2 * (pair_index - 1);
   if (clib_atomic_load_acq_n (&jobs[index].state) != FREE)
     index++;
   kdf_job_t *job = &jobs[index];
   if (clib_atomic_load_acq_n (&job->state) != FREE)
     return -1;
-  job->thread = vlib_get_thread_index ();
-  job->wake = f->wake;
-  job->generate = !salt;
+  job->thread_index = vlib_get_thread_index ();
+  job->pair_index = pair_index;
+  job->is_tx = !salt;
   job->psk_len = cfg->psk_len;
   clib_memcpy_fast (job->psk, cfg->psk, cfg->psk_len);
   if (salt)
     clib_memcpy_fast (job->salt, salt, 16);
-  f->job = index;
+  f->job_index = index;
   clib_atomic_store_rel_n (&job->state, PENDING);
   /* The interrupt bit is a relaxed RMW. Publish PENDING before the
      dispatch node takes that bit with clib_interrupt_get_next_and_clear. */
@@ -150,28 +156,33 @@ snell_submit (snell_flow_t *f, const snell_config_t *cfg, const u8 *salt)
 }
 
 void
-snell_cancel (snell_flow_t *f)
+snell_cancel (u32 pair_index)
 {
-  if (!f->job)
+  snell_flow_t *f = &snell_flows[pair_index];
+  if (f->job_index == ~0u)
     return;
-  kdf_job_t *job = &jobs[f->job];
+  kdf_job_t *job = &jobs[f->job_index];
   if (clib_atomic_cmp_and_swap (&job->state, PENDING, CANCELLED) == DONE)
     clear_job (job);
-  f->job = 0;
+  f->job_index = ~0u;
 }
 
 int
-snell_collect (snell_flow_t *f, vnet_crypto_ctx_t *ctx)
+snell_collect (u32 pair_index)
 {
-  kdf_job_t *job = &jobs[f->job];
+  snell_flow_t *f = &snell_flows[pair_index];
+  ASSERT (f->job_index < vec_len (jobs));
+  kdf_job_t *job = &jobs[f->job_index];
   if (clib_atomic_load_acq_n (&job->state) != DONE)
     return 0;
-  if (PREDICT_FALSE (job->thread != vlib_get_thread_index ()))
+  if (PREDICT_FALSE (job->pair_index != pair_index ||
+		     job->thread_index != vlib_get_thread_index ()))
     return -1;
+  vnet_crypto_ctx_t *ctx = job->is_tx ? f->tx_ctx : f->rx_ctx;
   int rv = !job->failed && vnet_crypto_ctx_set_cipher_key (ctx, job->key, 16) ? 1 : -1;
-  if (job->generate)
+  if (job->is_tx)
     clib_memcpy_fast (f->salt, job->salt, 16);
   clear_job (job);
-  f->job = 0;
+  f->job_index = ~0u;
   return rv;
 }

@@ -12,6 +12,7 @@ static u16 msg_id_base;
 #define REPLY_MSG_ID_BASE msg_id_base
 #include <vlibapi/api_helper_macros.h>
 
+mihomo_wake_fn *snell_wake_pair;
 snell_config_t *snell_configs;
 snell_flow_t *snell_flows;
 snell_worker_t *snell_workers;
@@ -31,12 +32,11 @@ vlib_simple_counter_main_t snell_counters[] = {
 
 static void
 prepare (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src, u16 sport,
-	 const ip4_address_t *dst, u16 dport, mihomo_wake_fn *wake)
+	 const ip4_address_t *dst, u16 dport)
 {
   snell_config_t *cfg = pool_elt_at_index (snell_configs, config);
   snell_flow_t *f = &snell_flows[id];
-  f->config = config;
-  f->wake = wake;
+  f->config_index = config;
   f->client = *src;
   f->target = *dst;
   f->sport = sport;
@@ -50,16 +50,16 @@ static void
 release (u32 id)
 {
   snell_flow_t *f = &snell_flows[id];
-  if (!f->wake)
+  if (f->config_index == ~0u)
     return;
-  snell_cancel (f);
+  snell_cancel (id);
   vec_free (f->buffer);
   vnet_crypto_ctx_t *tx = f->tx_ctx, *rx = f->rx_ctx;
   if (tx->cipher_key_sz)
     vnet_crypto_ctx_set_cipher_key (tx, 0, 0);
   if (rx->cipher_key_sz)
     vnet_crypto_ctx_set_cipher_key (rx, 0, 0);
-  *f = (snell_flow_t){ .tx_ctx = tx, .rx_ctx = rx };
+  *f = (snell_flow_t){ .tx_ctx = tx, .rx_ctx = rx, .config_index = ~0u, .job_index = ~0u };
   snell_count (SNELL_CLOSED);
 }
 
@@ -73,7 +73,7 @@ static const mihomo_stream_vft_t vft = { .datagram = &datagram };
 static int
 initialize (void)
 {
-  if (!set_stream || !session_main_is_enabled ())
+  if (!set_stream || !snell_wake_pair || !session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
   if (snell_flows)
     return 0;
@@ -89,6 +89,8 @@ initialize (void)
   /* Reserve crypto contexts under the configuration barrier, outside IO. */
   for (u32 i = 1; i < vec_len (snell_flows); i++)
     {
+      snell_flows[i].config_index = ~0u;
+      snell_flows[i].job_index = ~0u;
       snell_flows[i].tx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
       snell_flows[i].rx_ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
     }
@@ -198,6 +200,7 @@ static clib_error_t *
 snell_init (vlib_main_t *vm)
 {
   set_stream = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
+  snell_wake_pair = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_wake_pair");
   snell_ip4_lookup = vlib_get_node_by_name (vm, (u8 *) "ip4-lookup")->index;
   msg_id_base = setup_message_id_table ();
   my_api_main->msg_data[msg_id_base + VL_API_MIHOMO_SNELL_ADD_DEL].trace_enable = 0;

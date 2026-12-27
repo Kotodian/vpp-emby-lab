@@ -1141,9 +1141,11 @@ VLIB_NODE_FN (pair_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
   ingress_worker_t *w = &mihomo_session_main.workers[vm->thread_index];
-  int id = -1;
+  int *cursor = (void *) node->runtime_data;
+  int start = *cursor, id = start;
   u32 processed = 0;
-  while ((id = clib_interrupt_get_next_and_clear (w->pending, id)) != -1)
+  while (processed < MIHOMO_PAIR_BATCH &&
+	 (id = clib_interrupt_get_next_and_clear (w->pending, id)) != -1)
     {
       session_pair_t *p = &pairs[id];
       session_handle_t sh = clib_atomic_load_acq_n (&p->upstream);
@@ -1172,11 +1174,17 @@ VLIB_NODE_FN (pair_node)
 	service_owner (id);
       processed++;
     }
+  /* Resume above this batch, then revisit lower bits set during service. */
+  *cursor = id;
+  if (id >= 0 || start >= 0)
+    vlib_node_set_interrupt_pending (vm, node->node_index);
   return processed;
 }
 
 VLIB_REGISTER_NODE (pair_node, static) = {
   .name = "mihomo-session-pair",
+  .runtime_data = &(int){ -1 },
+  .runtime_data_bytes = sizeof (int),
   .type = VLIB_NODE_TYPE_SCHED,
   .state = VLIB_NODE_STATE_INTERRUPT,
 };

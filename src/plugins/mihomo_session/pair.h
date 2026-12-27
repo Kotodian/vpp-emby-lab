@@ -7,6 +7,9 @@
 #include <vnet/session/application_interface.h>
 #include <vnet/sfdp/sfdp.h>
 
+/* Independent pair events per interrupt dispatch. */
+#define MIHOMO_PAIR_BATCH 16
+
 /* The callback runs on the connect thread. Target and port are metadata
    in network order. The outbound supplies the peer and calls vnet_connect. */
 typedef int mihomo_session_connect_fn (vnet_connect_args_t *args, const ip4_address_t *target,

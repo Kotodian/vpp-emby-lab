@@ -65,18 +65,26 @@ derive (u32 pair_index)
 VLIB_NODE_FN (dispatch_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  int index = -1;
+  int *cursor = (void *) node->runtime_data;
+  int start = *cursor, index = start;
   u32 count = 0;
-  while ((index = clib_interrupt_get_next_and_clear (pending, index)) != -1)
+  while (count < MIHOMO_PAIR_BATCH &&
+	 (index = clib_interrupt_get_next_and_clear (pending, index)) != -1)
     {
       vlib_process_signal_event (vm, kdf_process.index, 1, index);
       count++;
     }
+  /* Resume above this batch, then revisit lower bits set during service. */
+  *cursor = index;
+  if (index >= 0 || start >= 0)
+    vlib_node_set_interrupt_pending (vm, node->node_index);
   return count;
 }
 
 VLIB_REGISTER_NODE (dispatch_node, static) = {
   .name = "mihomo-snell-dispatch",
+  .runtime_data = &(int){ -1 },
+  .runtime_data_bytes = sizeof (int),
   .type = VLIB_NODE_TYPE_SCHED,
   .state = VLIB_NODE_STATE_INTERRUPT,
 };

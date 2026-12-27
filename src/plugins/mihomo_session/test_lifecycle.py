@@ -117,6 +117,21 @@ def lifecycle(api, workers, capacity, *, with_mock):
             return
 
         outgoing = capture(2)
+        # Drain full dispatch batches and a partial tail from one burst.
+        burst = [bytes([i]) for i in range(min(37, capacity - 2))]
+        send(
+            [
+                client / UDP(sport=7000 + i, dport=5353) / data
+                for i, data in enumerate(burst)
+            ],
+            worker=1,
+        )
+        received = read(2, outgoing)
+        assert sorted(bytes(p[UDP].payload) for p in received) == burst, diagnostics()
+        check(api.sfdp_kill_session(is_all=True))
+        wait_empty()
+
+        outgoing = capture(2)
         payloads = [b"abc", bytes(range(256)) * 5, b"last"]
         for i, payload in enumerate(payloads):
             send([client / UDP(sport=5000, dport=5353) / payload], worker=1 - i % 2)

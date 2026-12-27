@@ -112,7 +112,13 @@ wake (u32 thread, u32 id)
   if (thread == vlib_get_thread_index ())
     clib_interrupt_set (workers[thread].pending, id);
   else
-    clib_interrupt_set_atomic (workers[thread].pending, id);
+    {
+      /* Both interrupt bitmaps use relaxed RMWs. Publish the route and
+	 payload before the pair bit, and the pair bit before the node. */
+      clib_atomic_fence_rel ();
+      clib_interrupt_set_atomic (workers[thread].pending, id);
+      clib_atomic_fence_rel ();
+    }
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread), pair_node.index);
 }
 

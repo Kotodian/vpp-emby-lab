@@ -133,7 +133,12 @@ snell_submit (snell_flow_t *f, const snell_config_t *cfg, const u8 *salt)
     clib_memcpy_fast (job->salt, salt, 16);
   f->job = index;
   clib_atomic_store_rel_n (&job->state, PENDING);
+  /* The interrupt bit is a relaxed RMW. Publish PENDING before the
+     dispatch node takes that bit with clib_interrupt_get_next_and_clear. */
+  clib_atomic_fence_rel ();
   clib_interrupt_set_atomic (pending, index);
+  /* The scheduler must observe the job bit before the node interrupt. */
+  clib_atomic_fence_rel ();
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (0), dispatch_node.index);
   return 0;
 }
@@ -155,6 +160,8 @@ snell_collect (snell_flow_t *f, vnet_crypto_ctx_t *ctx)
   kdf_job_t *job = &jobs[f->job];
   if (clib_atomic_load_acq_n (&job->state) != DONE)
     return 0;
+  if (PREDICT_FALSE (job->thread != vlib_get_thread_index ()))
+    return -1;
   int rv = !job->failed && vnet_crypto_ctx_set_cipher_key (ctx, job->key, 16) ? 1 : -1;
   if (job->generate)
     clib_memcpy_fast (f->salt, job->salt, 16);

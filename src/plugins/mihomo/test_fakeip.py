@@ -56,10 +56,10 @@ def check_fakeip(api, workers, capacity):
     interfaces = {i.interface_name: i for i in api.sw_interface_dump()}
     check(
         api.mihomo_dns_config(
-            enable=True, server=upstream, capacity=16, timeout_ms=1500
+            enable=True, server=upstream, capacity=32, timeout_ms=1500
         )
     )
-    pool = dict(table_id=101, base="198.18.0.0", prefix_len=16, capacity=8, ttl=30)
+    pool = dict(table_id=101, base="198.18.0.0", prefix_len=16, capacity=32, ttl=30)
     check(api.mihomo_fakeip_config(enable=True, pool=pool, filters=[], count=0))
     assert "mihomo-fakeip-dpo" in cli("show ip fib table 101 198.18.0.4")
     assert rule("198.18.0.4/32", "allow").retval < 0
@@ -253,6 +253,26 @@ def check_fakeip(api, workers, capacity):
             < 0
         )
         assert all(p[IP].dst in (server, upstream) for p in packets(1) if IP in p)
+        # Place the final separator on either side of each SIMD boundary.
+        # A suffix hit must reject before the resolver sees the name.
+        keys = [dict(kind=2, pattern="example", group="deny")]
+        check(api.mihomo_domain_table_replace(domain_table_id=9, count=1, entries=keys))
+        bind([domain(0), action(7, "allow")])
+        labels = ["a" * n for n in (15, 16, 17, 31, 32, 33, 63)]
+        labels += ["a." + "b" * n for n in (62, 63)]
+        labels.append(("c" * 63 + ".") * 3 + "d" * 53)
+        for i, label in enumerate(labels):
+            addr = allocate(label + ".example", 100 + i)
+            send(IP(src=client, dst=addr) / UDP(sport=5200 + i, dport=443))
+        time.sleep(0.05)
+        assert f"outbound deny refs {2 + len(labels)}" in cli("show mihomo flows")
+        addr = allocate("badexample", 120)
+        send(IP(src=client, dst=addr, id=120) / UDP(sport=5300, dport=443))
+        answer("badexample", server)
+        receive(1, lambda p: p.dst == server and p.id == 120)
+        bind([])
+        check(api.mihomo_domain_table_replace(domain_table_id=9, count=0, entries=[]))
+
         # Keep one flow past the mapping lease. A different tuple cannot
         # acquire the expired slot even though the resolver still caches it.
         check(rule("203.0.113.9/32", "allow"))

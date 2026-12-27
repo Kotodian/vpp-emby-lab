@@ -3,6 +3,7 @@
 
 #include <vnet/ip/ip.h>
 
+#define DNS_MAX_RESOLVERS 8
 #define DNS_MAX_CAPACITY 4096
 
 enum

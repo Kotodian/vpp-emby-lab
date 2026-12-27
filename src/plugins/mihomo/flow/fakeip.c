@@ -13,9 +13,10 @@ typedef struct
   u32 session;
   ip4_address_t address;
   u32 policy_generation;
+  u32 rank;
   session_version_t version;
-  u16 prev, next, slot, rank;
-  u8 resolver;
+  u16 prev, next;
+  u16 slot : 13, resolver : 3;
 } pending_t;
 
 typedef struct
@@ -30,12 +31,10 @@ typedef struct
    are private to one worker, so no two workers share a writable pool. */
 STATIC_ASSERT_SIZEOF (mihomo_fakeip_binding_t, 32);
 STATIC_ASSERT_OFFSET_OF (mihomo_fakeip_binding_t, published, 24);
-#define PENDING_NO_RANK ((u16) ~0)
-STATIC_ASSERT (DOMAIN_LIMIT < PENDING_NO_RANK, "rank must fit in a pending slot");
 STATIC_ASSERT_SIZEOF (pending_t, 32);
 STATIC_ASSERT_OFFSET_OF (pending_t, session, 8);
 STATIC_ASSERT_OFFSET_OF (pending_t, policy_generation, 16);
-STATIC_ASSERT_OFFSET_OF (pending_t, rank, 28);
+STATIC_ASSERT_OFFSET_OF (pending_t, rank, 20);
 STATIC_ASSERT_SIZEOF (worker_t, CLIB_CACHE_LINE_BYTES);
 STATIC_ASSERT_OFFSET_OF (worker_t, requests, 0);
 
@@ -70,7 +69,9 @@ mihomo_fakeip_flow_domain (u32 flow_index, char *name)
 
 /* One-based links allow cancellation from either list in constant time.
    The owner detaches the entire result before DNS can reuse its slot. */
-#define READY_SLOT ((u16) ~0)
+#define READY_SLOT 8191
+STATIC_ASSERT (DNS_MAX_CAPACITY <= READY_SLOT, "DNS slot overflow");
+STATIC_ASSERT (DNS_MAX_RESOLVERS <= 8, "resolver overflow");
 extern vlib_node_registration_t mihomo_fakeip_sched_node;
 
 static_always_inline void
@@ -414,7 +415,7 @@ queue_resolution (vlib_main_t *vm, u32 index, mihomo_fakeip_binding_t *binding,
   p->version = sfdp_session_at_index (index)->session_version;
   p->buffer = buffer;
   p->resolver = resolver_id;
-  p->rank = rank == ~0 ? PENDING_NO_RANK : (u16) rank;
+  p->rank = rank;
   p->policy_generation = policy ? policy->generation : 0;
   link_waiter (worker, p, slot);
   return true;
@@ -617,7 +618,7 @@ VLIB_NODE_FN (mihomo_fakeip_sched_node)
       u32 fib = binding->fib;
       binding->pending = 0;
       domain_policy_t *policy = domain_policy_get (fib);
-      u32 rank = p->rank == PENDING_NO_RANK ? ~0u : p->rank;
+      u32 rank = p->rank;
       ip4_address_t real = (i32) (p->deadline_ms - now_ms) > 0 ? p->address : (ip4_address_t){ 0 };
       if (p->buffer == ~0)
 	{

@@ -5,7 +5,6 @@
 #include <mihomo_dns/resolve.h>
 
 #define DNS_MAX_UPSTREAMS 8
-#define DNS_MAX_RESOLVERS 8
 #define DNS_MAX_PEERS	  (DNS_MAX_UPSTREAMS * DNS_MAX_RESOLVERS)
 
 typedef enum

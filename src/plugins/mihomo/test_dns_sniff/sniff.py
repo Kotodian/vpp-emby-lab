@@ -87,18 +87,23 @@ def check_sniff(build, root, workers, daemon, xray):
         )
         return config
 
-    initial = policy.yaml("/lab")
+    initial = policy.yaml("/lab").split("rules:")[0] + """rules:
+  - DOMAIN-SUFFIX,example,media
+  - DOMAIN,media.example,REJECT
+  - MATCH,REJECT
+"""
     with patch.object(endpoint, "config", routes), endpoint.endpoint(
         root, xray, trace
     ) as (echo, upstream), instance(build, root, workers, daemon, initial) as lab:
         port = echo.getsockname()[1]
         lab.network()
-        lab.configure(initial + f"""sniffer:
+        config = initial + f"""sniffer:
   enable: true
   sniff:
     HTTP: {{ports: [{port}]}}
     TLS: {{ports: [{port}]}}
-""")
+"""
+        lab.configure(config)
         (item,) = lab.api.mihomo_sniff_dump()
         assert item.config.enable and item.config.parse_pure_ip
         assert not list(lab.api.mihomo_dns_resolver_dump())
@@ -112,6 +117,7 @@ def check_sniff(build, root, workers, daemon, xray):
             exchange(
                 lab, bridge, echo, 4101, tls, tls.index(DOMAIN.encode()) + 3, "tls"
             )
+            lab.configure(config.replace("MATCH,REJECT", "MATCH,media"))
             partial = b"GET / HTTP/1.1\r\nHo"
             exchange(lab, bridge, echo, 4102, partial, len(partial), "timeout")
             assert lab.count("sniff/alpn") == 1

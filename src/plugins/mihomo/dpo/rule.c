@@ -44,9 +44,11 @@ VLIB_NODE_FN (mihomo_rule_node)
     {
       vlib_buffer_t *b = buffers[i];
       index_t id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+      bool resume = (id & MIHOMO_RULE_RESUME) != 0;
+      id &= ~MIHOMO_RULE_RESUME;
       mihomo_rule_t *rule = mihomo_rule_get (id);
       const dpo_id_t *next = mihomo_rule_next (id);
-      if (rule->key.len == MIHOMO_DOMAIN_RULE)
+      if (resume)
 	{
 	  /* SFDP already owns this packet. Continue in the group sibling
 	     arc without a second lookup or overwriting the flow ID. */

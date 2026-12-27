@@ -84,19 +84,51 @@ valid_pattern (domain_key_t *key, u32 len)
 }
 
 #ifdef MIHOMO_HAVE_HS
+/* A content-addressed table can change order or actions while retaining
+   exactly the same pattern set. Translate the existing dense IDs by key. */
+static bool
+reuse_patterns (domain_table_t *t)
+{
+  domain_table_t *other;
+  pool_foreach (other, domain_tables)
+    {
+      if (vec_len (other->pattern_ids) != vec_len (t->pattern_ids))
+	continue;
+      u32 *ids = 0;
+      for (u32 j = 0; j < vec_len (other->pattern_ids); j++)
+	{
+	  domain_key_t *key = &other->keys[other->pattern_ids[j]];
+	  u32 id = domain_find (t, key->kind, key->pattern, strlen ((char *) key->pattern));
+	  if (id == ~0)
+	    break;
+	  vec_add1 (ids, id);
+	}
+      if (vec_len (ids) == vec_len (t->pattern_ids))
+	{
+	  vec_free (t->pattern_ids);
+	  t->pattern_ids = ids;
+	  t->program = other->program;
+	  t->program->refs++;
+	  return true;
+	}
+      vec_free (ids);
+    }
+  return false;
+}
+
 static int
 compile_patterns (domain_table_t *t, bool regex)
 {
   if (hs_valid_platform () != HS_SUCCESS)
     return VNET_API_ERROR_UNSUPPORTED;
+  if (reuse_patterns (t))
+    return 0;
   char **patterns = 0;
   u32 *flags = 0, *ids = 0;
   size_t *lengths = 0;
-  for (u32 i = 0; i < vec_len (t->keys); i++)
+  for (u32 i = 0; i < vec_len (t->pattern_ids); i++)
     {
-      domain_key_t *key = &t->keys[i];
-      if (key->kind < DOMAIN_KEYWORD || t->canonical[i] != i)
-	continue;
+      domain_key_t *key = &t->keys[t->pattern_ids[i]];
       u8 *pattern = 0;
       if (regex && key->kind == DOMAIN_KEYWORD)
 	for (u8 *c = key->pattern; *c; c++)
@@ -119,7 +151,8 @@ compile_patterns (domain_table_t *t, bool regex)
   if (error)
     {
       clib_warning ("domain table %u entry %d: %s", t->id,
-		    error->expression < 0 ? -1 : (int) ids[error->expression], error->message);
+		    error->expression < 0 ? -1 : (int) t->pattern_ids[error->expression],
+		    error->message);
       hs_free_compile_error (error);
     }
   for (u32 i = 0; i < vec_len (patterns); i++)
@@ -130,14 +163,16 @@ compile_patterns (domain_table_t *t, bool regex)
   vec_free (lengths);
   if (rv != HS_SUCCESS)
     return VNET_API_ERROR_INVALID_VALUE;
-  t->database = db;
-  vec_validate (t->scratch, vlib_get_n_threads () - 1);
-  for (u32 i = 0; i < vec_len (t->scratch); i++)
+  domain_program_t *program = clib_mem_alloc (sizeof (*program));
+  *program = (domain_program_t){ .database = db, .refs = 1 };
+  t->program = program;
+  vec_validate (program->scratch, vlib_get_n_threads () - 1);
+  for (u32 i = 0; i < vec_len (program->scratch); i++)
     {
       hs_scratch_t *scratch = 0;
       if (hs_alloc_scratch (db, &scratch) != HS_SUCCESS)
 	return VNET_API_ERROR_NO_MEMORY;
-      t->scratch[i] = scratch;
+      program->scratch[i] = scratch;
     }
   return 0;
 }
@@ -146,7 +181,7 @@ compile_patterns (domain_table_t *t, bool regex)
    actions terminate, so the minimum rank suffices even for overlaps. */
 typedef struct
 {
-  const u32 *rank;
+  const u32 *rank, *pattern_ids;
   u32 best;
 } scan_result_t;
 
@@ -154,7 +189,7 @@ static int
 on_match (unsigned id, unsigned long long from, unsigned long long to, unsigned flags, void *ctx)
 {
   scan_result_t *result = ctx;
-  result->best = clib_min (result->best, result->rank[id]);
+  result->best = clib_min (result->best, result->rank[result->pattern_ids[id]]);
   return 0;
 }
 #endif
@@ -181,11 +216,12 @@ domain_lookup (domain_policy_t *p, const char *name)
   if (best && !all_zero (t->suffix_lengths, sizeof (t->suffix_lengths)))
     best = CLIB_MARCH_FN_SELECT (domain_suffix) (t, p->rank, normalized, len, best);
 #ifdef MIHOMO_HAVE_HS
-  if (best && t->database)
+  domain_program_t *program = t->program;
+  if (best && program)
     {
-      scan_result_t result = { p->rank, best };
-      if (hs_scan (t->database, (char *) normalized, len, 0, t->scratch[vlib_get_thread_index ()],
-		   on_match, &result) != HS_SUCCESS)
+      scan_result_t result = { p->rank, t->pattern_ids, best };
+      if (hs_scan (program->database, (char *) normalized, len, 0,
+		   program->scratch[vlib_get_thread_index ()], on_match, &result) != HS_SUCCESS)
 	return ~0;
       best = result.best;
     }
@@ -197,12 +233,18 @@ static void
 free_table (domain_table_t *t)
 {
 #ifdef MIHOMO_HAVE_HS
-  for (u32 i = 0; i < vec_len (t->scratch); i++)
-    hs_free_scratch (t->scratch[i]);
-  vec_free (t->scratch);
-  if (t->database)
-    hs_free_database (t->database);
+  domain_program_t *program = t->program;
+  if (program && !--program->refs)
+    {
+      for (u32 i = 0; i < vec_len (program->scratch); i++)
+	if (program->scratch[i])
+	  hs_free_scratch (program->scratch[i]);
+      vec_free (program->scratch);
+      hs_free_database (program->database);
+      clib_mem_free (program);
+    }
 #endif
+  vec_free (t->pattern_ids);
   clib_bihash_free_8_8 (t->names);
   clib_mem_free (t->names);
   vec_free (t->keys);
@@ -214,7 +256,6 @@ free_table (domain_table_t *t)
 static int
 prepare_table (domain_table_t *t, domain_key_t *keys, u32 count)
 {
-  bool patterns = false;
   CLIB_UNUSED (bool regex) = false;
   t->names = clib_mem_alloc_aligned (sizeof (*t->names), CLIB_CACHE_LINE_BYTES);
   clib_memset (t->names, 0, sizeof (*t->names));
@@ -248,11 +289,11 @@ prepare_table (domain_table_t *t, domain_key_t *keys, u32 count)
 	t->suffix_lengths[len >> 6] |= 1ULL << (len & 63);
       else
 	{
-	  patterns = true;
+	  vec_add1 (t->pattern_ids, i);
 	  regex |= key->kind == DOMAIN_REGEX;
 	}
     }
-  if (!patterns)
+  if (!vec_len (t->pattern_ids))
     return 0;
 #ifdef MIHOMO_HAVE_HS
   return compile_patterns (t, regex);

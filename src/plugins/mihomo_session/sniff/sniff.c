@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
+#include <vlib/unix/plugin.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
 #include <mihomo_session/sniff/sniff.h>
@@ -51,6 +52,13 @@ matches (const vl_api_mihomo_sniff_protocol_t *proto, u16 port)
   return false;
 }
 
+__clib_export bool
+mihomo_sniff_enabled (u16 port, bool mapped)
+{
+  return config.enable && (mapped ? config.force_dns_mapping : config.parse_pure_ip) &&
+	 (matches (&config.http, port) || matches (&config.tls, port));
+}
+
 bool
 mihomo_sniff_start (mihomo_sniff_t *state, u16 port, bool mapped)
 {
@@ -71,6 +79,7 @@ mihomo_sniff_start (mihomo_sniff_t *state, u16 port, bool mapped)
 bool
 mihomo_sniff_poll (mihomo_sniff_t *state, svm_fifo_t *fifo, bool fin, mihomo_sniff_result_t *meta)
 {
+  meta->host[0] = 0;
   meta->override_destination = false;
   meta->alpn_len = 0;
   svm_fifo_unset_event (fifo);
@@ -92,6 +101,7 @@ mihomo_sniff_poll (mihomo_sniff_t *state, svm_fifo_t *fifo, bool fin, mihomo_sni
     return false;
   if (result == SNIFF_MORE || result == SNIFF_MISS)
     {
+      meta->host[0] = 0;
       count (result == SNIFF_MORE && size == state->limit ? LIMIT : MISS);
       return true;
     }
@@ -126,7 +136,13 @@ vl_api_mihomo_sniff_set_t_handler (vl_api_mihomo_sniff_set_t *mp)
       (next->enable && (!next->timeout_ms || !next->max_bytes)))
     rv = VNET_API_ERROR_INVALID_VALUE;
   else
-    config = *next;
+    {
+      int (*prepare) (void) = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_sniff_prepare");
+      if (next->enable && prepare)
+	rv = prepare ();
+      if (!rv)
+	config = *next;
+    }
   REPLY_MACRO_END (VL_API_MIHOMO_SNIFF_SET_REPLY);
 }
 

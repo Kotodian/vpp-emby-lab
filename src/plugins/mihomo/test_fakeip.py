@@ -140,6 +140,12 @@ def check_fakeip(api, workers, capacity):
             assert ip.chksum == rebuilt.chksum
             assert ip[proto].chksum == rebuilt[proto].chksum
 
+        def verify_trace():
+            trace = cli("show trace")
+            assert "mihomo-rule-ip4" in trace and "mihomo-fakeip-resume" in trace, trace
+            cli("clear trace")
+
+        cli("trace add pg-input 50")
         for ident, proto in enumerate((UDP, UDP, TCP), 1):
             name = f"host{ident}.example"
             fake = allocate(name, ident)
@@ -163,6 +169,8 @@ def check_fakeip(api, workers, capacity):
             assert back[proto].dport == 4321
             checksums(back, proto)
 
+        verify_trace()
+        cli("trace add pg-input 50")
         # The no-resolve /32 projected into the FIB must be skipped before
         # DNS. The later /24 still wins after the resolver completes.
         keys = [
@@ -171,7 +179,13 @@ def check_fakeip(api, workers, capacity):
             dict(kind=3, pattern="host2.", group="allow"),
             dict(kind=4, pattern=r"^host[3]\.example$", group="allow"),
         ]
+        # Reordering keeps the compiled set. IDs from the original
+        # database must resolve after that table has been released.
+        check(api.mihomo_domain_table_replace(
+            domain_table_id=8, count=4, entries=list(reversed(keys))
+        ))
         check(api.mihomo_domain_table_replace(domain_table_id=9, count=4, entries=keys))
+        check(api.mihomo_domain_table_replace(domain_table_id=8, count=0, entries=[]))
 
         def bind(order):
             check(api.mihomo_domain_policy_replace(
@@ -192,6 +206,7 @@ def check_fakeip(api, workers, capacity):
             send(IP(src=client, dst=addr, id=100 + ident) / UDP(sport=5000 + ident, dport=443))
             receive(1, lambda p: p.dst == server and p.id == 100 + ident)
 
+        verify_trace()
         bind([domain(0), domain(1), fallback])
         addr = allocate("host1.example", 15)
         send(IP(src=client, dst=addr, id=110) / UDP(sport=5001, dport=443))

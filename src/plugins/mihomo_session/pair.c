@@ -123,6 +123,8 @@ STATIC_ASSERT (sizeof (target_worker_t) % CLIB_CACHE_LINE_BYTES == 0, "timer ali
 
 static pair_target_t *targets;
 static target_worker_t *target_workers;
+static int (*flow_decide) (u32 index, const char *host, const char *destination,
+			   ip4_address_t *dst);
 static int (*flow_domain) (u32 flow_index, char *name);
 
 static void
@@ -206,6 +208,7 @@ pair_init (void)
   u32 n = vlib_get_n_threads ();
   vec_validate_aligned (workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  flow_decide = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_sniff_decide");
   flow_domain = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_flow_domain");
   for (u32 side = 0; side < 2; side++)
     vec_validate_aligned (payloads[side], n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
@@ -477,6 +480,51 @@ sniff_stop (u32 id)
   t->active--;
 }
 
+/* Resolve only on the SFDP owner, before publishing UP_REQUEST. A
+   positive result is the one-based Session DPO. Zero uses direct TCP. */
+__clib_export void
+mihomo_session_decided (u32 index, int result, ip4_address_t dst)
+{
+  u32 id = pair_by_flow[index];
+  if (!id)
+    return;
+  session_pair_t *p = &pairs[id];
+  if (p->state != PAIR_ACCEPTED || p->flow_index != index || clib_atomic_load_acq_n (&p->cancelled))
+    return;
+  if (result < 0 ||
+      (result && (pool_is_free_index (outbounds, result - 1) ||
+		  (!outbounds[result - 1].connect_fn && !outbounds[result - 1].stream) ||
+		  (outbounds[result - 1].stream && outbounds[result - 1].stream->datagram))))
+    {
+      cancel_pair (id);
+      return;
+    }
+  if (result)
+    {
+      release_outbound (id);
+      p->outbound_index = result;
+      workers[mihomo_pair_owner (id)].outbound_refs[result - 1]++;
+    }
+  p->pending.dst = dst;
+  request_upstream (id);
+}
+
+static void
+decide_upstream (u32 id, const char *host)
+{
+  session_pair_t *p = &pairs[id];
+  if (outbounds[p->outbound_index - 1].name[0])
+    {
+      request_upstream (id);
+      return;
+    }
+  ip4_address_t dst = p->pending.dst;
+  int result =
+    flow_decide ? flow_decide (p->flow_index, host, mihomo_session_target_domain (id), &dst) : -1;
+  if (result != -2)
+    mihomo_session_decided (p->flow_index, result, dst);
+}
+
 static int
 accept_session (session_t *s)
 {
@@ -517,6 +565,8 @@ accept_session (session_t *s)
 	  wake (s->thread_index, id);
 	  return 0;
 	}
+      decide_upstream (id, 0);
+      return 0;
     }
   request_upstream (id);
   return 0;
@@ -1021,7 +1071,8 @@ service_owner (u32 id)
 	{
 	  mihomo_sniff_t *sniff = &targets[id - 1].sniff;
 	  mihomo_sniff_result_t meta;
-	  ASSERT (sniff->deadline);
+	  if (!sniff->deadline)
+	    return; /* Waiting on the owner's resolver slot. */
 	  session_t *client = session_get_from_handle_if_valid (p->client);
 	  if (client && client->opaque == id && !(client->flags & SESSION_F_APP_CLOSED))
 	    {
@@ -1032,7 +1083,7 @@ service_owner (u32 id)
 		  if (meta.override_destination)
 		    set_domain (id, meta.host);
 		  sniff->deadline = 0;
-		  request_upstream (id);
+		  decide_upstream (id, meta.host);
 		}
 	      return;
 	    }

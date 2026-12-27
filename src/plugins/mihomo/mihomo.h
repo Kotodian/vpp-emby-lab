@@ -65,9 +65,18 @@ typedef struct
 
 typedef struct
 {
+  index_t outbound;
+  u32 sniff_generation;
+} mihomo_flow_binding_t;
+STATIC_ASSERT_SIZEOF (mihomo_flow_binding_t, 8);
+
+typedef struct
+{
   mihomo_fib_config_t *config_by_fib;
   /* Each SFDP session owner writes its own outbound slot. */
-  index_t *outbound_by_session;
+  mihomo_flow_binding_t *bindings;
+  dpo_id_t sniff_dpo;
+  bool (*sniff_enabled) (u16 port, bool mapped);
   /* Keep lifecycle refs unnamed and private to avoid stats segment resets.
      SFDP owners update their own row. Read totals under the worker barrier. */
   vlib_simple_counter_main_t flow_refs;

@@ -30,7 +30,14 @@ typedef struct
 {
   u64 handle;
   ip4_address_t fake, real;
-  u16 original_port, translated_port;
+  union
+  {
+    struct
+    {
+      u16 original_port, translated_port;
+    };
+    u8 resolver_id;
+  };
   u32 fib;
   u32 published;
   u32 pending;

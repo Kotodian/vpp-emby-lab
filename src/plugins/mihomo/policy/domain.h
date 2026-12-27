@@ -2,6 +2,7 @@
 #pragma once
 
 #include <mihomo/mihomo.h>
+#include <vnet/tcp/tcp_packet.h>
 #include <vppinfra/bihash_8_8.h>
 
 #define DOMAIN_LIMIT 2048
@@ -26,6 +27,15 @@ typedef struct
 } domain_target_t;
 STATIC_ASSERT_SIZEOF (domain_target_t, 16);
 
+/* The main thread owns references. Published databases are immutable
+   and each VPP thread serially uses its own block-scan scratch. */
+typedef struct
+{
+  void *database;
+  void **scratch;
+  u32 refs;
+} domain_program_t;
+
 /* IDs are local to an immutable domain table. A policy maps each ID to
    its earliest terminal rule, independently of scan or hash order. */
 typedef struct
@@ -38,8 +48,8 @@ typedef struct
   bool exact;
   CLIB_CACHE_LINE_ALIGN_MARK (cache1);
   clib_bihash_8_8_t *names;
-  void *database;
-  void **scratch;
+  domain_program_t *program;
+  u32 *pattern_ids;
   fib_node_t node;
   index_t *paths;
   domain_target_t *targets;
@@ -114,3 +124,15 @@ domain_rule (domain_policy_t *p, u32 rank)
 
 void domain_bind_paths (domain_table_t *p);
 void domain_unbind_paths (domain_table_t *p);
+
+static_always_inline bool
+mihomo_should_sniff (domain_policy_t *p, ip4_header_t *ip, bool mapped)
+{
+  if (ip->protocol != IP_PROTOCOL_TCP || !mihomo_main.sniff_enabled ||
+      p->first_domain >= p->fallback)
+    return false;
+  tcp_header_t *tcp = ip4_next_header (ip);
+  if (!mihomo_main.sniff_enabled (clib_net_to_host_u16 (tcp->dst_port), mapped))
+    return false;
+  return mapped || p->first_domain < domain_ip_rank (p, ip->dst_address, false);
+}

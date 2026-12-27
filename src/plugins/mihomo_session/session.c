@@ -147,6 +147,15 @@ format_ingress (u8 *s, va_list *args)
   return format (s, "mihomo-session-ip4");
 }
 
+static int
+direct_connect (vnet_connect_args_t *args, const ip4_address_t *target, u16 port)
+{
+  args->sep.ip.ip4 = *target;
+  args->sep.port = port;
+  args->sep.fib_index = 0;
+  return vnet_connect (args);
+}
+
 __clib_export int
 mihomo_session_get_dpo_by_name (dpo_id_t *parent, const u8 *name)
 {
@@ -157,6 +166,9 @@ mihomo_session_get_dpo_by_name (dpo_id_t *parent, const u8 *name)
   if (listener == SESSION_INVALID_HANDLE && ingress_attach ())
     return VNET_API_ERROR_INIT_FAILED;
   session_outbound_t *ob = lookup_outbound ((const char *) name, true);
+  /* Empty names are reserved for ingress pending Host/SNI selection. */
+  if (!name[0])
+    ob->connect_fn = direct_connect;
   u32 index = ob - outbounds + 1;
   dpo_set (parent, ingress_type, DPO_PROTO_IP4, index);
   return 0;

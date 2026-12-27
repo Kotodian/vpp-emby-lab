@@ -18,7 +18,13 @@ DNS_CONFIG = POLICY + """dns:
   nameserver: [192.0.2.2:5300]
 """
 NORMAL = DNS_CONFIG + "  enhanced-mode: normal\n"
-CONFIG = DNS_CONFIG + """  enhanced-mode: fake-ip
+CONFIG = DNS_CONFIG.replace(POLICY, """rules:
+  - IP-CIDR,198.51.100.0/24,REJECT,no-resolve
+  - DOMAIN-KEYWORD,one.,DIRECT
+  - DOMAIN-REGEX,^two[.]example$,DIRECT
+  - DOMAIN-SUFFIX,example,DIRECT
+  - MATCH,REJECT
+""") + """  enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/29
   fake-ip-filter: ['+.bypass.example']
 """
@@ -256,3 +262,37 @@ def check_dns(build, root, workers, daemon):
         assert bytes(wire.receive(0, CLIENT, REAL, UDP, 9000).payload) == b"direct"
         wait(lambda: not list(lab.api.sfdp_session_dump()))
         print("Fake-IP TCP/UDP, ordinary cache, shutdown quarantine", ports, flush=True)
+
+        # SniffHost chooses DIRECT. With override disabled the original
+        # mapped name still drives the asynchronous Session connect.
+        mapped = CONFIG[CONFIG.index("dns:"):] + """sniffer:
+  enable: true
+  force-dns-mapping: true
+  sniff:
+    HTTP: {ports: [8080], override-destination: false}
+rules:
+  - DOMAIN,direct.test,DIRECT
+  - MATCH,REJECT
+"""
+        lab.configure(mapped)
+        fake = wire.query("three.example")
+        client = IP(src=CLIENT, dst=fake)
+        wire.send(client / TCP(sport=4500, dport=8080, flags="S", seq=100))
+        syn = wire.receive(1, fake, CLIENT, TCP, 4500)
+        assert syn.flags == "SA"
+        ack = (syn.seq + 1) & 0xFFFFFFFF
+        wire.send(client / TCP(sport=4500, dport=8080, flags="A", seq=101, ack=ack))
+        wire.send(
+            client / TCP(sport=4500, dport=8080, flags="PA", seq=101, ack=ack)
+            / b"GET / HTTP/1.1\r\nHost: direct.test\r\n\r\n"
+        )
+        wire.answer("three.example")
+        upstream = wire.receive(0, "192.0.2.1", REAL, TCP, 8080)
+        assert upstream.flags == "S"
+        wire.send(
+            IP(src=REAL, dst="192.0.2.1")
+            / TCP(sport=8080, dport=upstream.sport, flags="RA", ack=upstream.seq + 1),
+            interface=0,
+        )
+        wait(lambda: not list(lab.api.sfdp_session_dump()))
+        print("Fake-IP sniff DIRECT via Session", flush=True)

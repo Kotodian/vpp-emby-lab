@@ -8,6 +8,10 @@
 #include <vnet/tcp/tcp_packet.h>
 #include <vnet/udp/udp_packet.h>
 
+/* Private graph edge from the SFDP owner. Native FIB DPO indices have
+   this bit clear. The rule node consumes it before dereferencing the pool. */
+#define MIHOMO_RULE_RESUME (1U << 31)
+
 typedef enum
 {
   MIHOMO_NEXT_DROP,
@@ -67,7 +71,9 @@ mihomo_forward_outbound (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer
 			 index_t outbound)
 {
   mihomo_trace (vm, node, b, index, outbound);
-  const dpo_id_t *next = &mihomo_outbound_get (outbound)->dpo;
+  const dpo_id_t *next = mihomo_main.bindings[index].sniff_generation ?
+			   &mihomo_main.sniff_dpo :
+			   &mihomo_outbound_get (outbound)->dpo;
   /* SFDP and ip share the primary buffer opaque union. */
   vnet_buffer (b)->ip = (typeof (vnet_buffer (b)->ip)){
     .adj_index = { [VLIB_RX] = INDEX_INVALID, [VLIB_TX] = next->dpoi_index },

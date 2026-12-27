@@ -87,6 +87,8 @@ class Lab:
         self.configure(EMPTY)
         for dump in (
             self.api.mihomo_rule_dump,
+            self.api.mihomo_domain_policy_dump,
+            self.api.mihomo_domain_table_dump,
             self.api.mihomo_dns_intercept_dump,
             self.api.mihomo_fakeip_dump,
             self.api.mihomo_dns_resolver_dump,

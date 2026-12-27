@@ -3,8 +3,7 @@
 #include <vnet/plugin/plugin.h>
 #include <vnet/session/session.h>
 #include <vpp/app/version.h>
-#include <mihomo_session/pair.h>
-#include <mihomo_vless/codec.h>
+#include <mihomo_vless/vless.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
 #include <vnet/ip/ip_types_api.h>
@@ -21,20 +20,6 @@ typedef struct
   u8 uuid[16];
   u8 name[128];
 } vless_config_t;
-
-/* The Session pair pins this slot through the final notification. Only
-   the callback owner accesses it after open publishes the XHTTP dial. */
-typedef struct
-{
-  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  u64 handle;
-  mihomo_stream_notify_fn *notify;
-  vless_codec_t codec;
-  bool failed;
-  bool blocked;
-} vless_flow_t;
-
-STATIC_ASSERT_SIZEOF (vless_flow_t, CLIB_CACHE_LINE_BYTES);
 
 static vless_config_t *configs;
 static vless_flow_t *flows;
@@ -89,7 +74,7 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
       finish (id, true, true);
       return;
     case XHTTP_EOF:
-      finish (id, !vless_header_complete (&f->codec), true);
+      finish (id, !vless_response_complete (f), true);
       return;
     case XHTTP_READY:
       f->handle = handle;
@@ -100,11 +85,11 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
     case XHTTP_READABLE:
       break;
     }
-  if (f->codec.sent < sizeof (f->codec.request))
+  if (f->request_sent < sizeof (f->request))
     {
       if (event == XHTTP_READABLE)
 	return;
-      int rv = vless_send_header (&f->codec, io, handle);
+      int rv = vless_write_request (f, io);
       if (rv < 0)
 	{
 	  io->close (handle);
@@ -124,7 +109,7 @@ open_stream (u32 index, u32 id, const ip4_address_t *target, u16 port,
   vless_config_t *cfg = pool_elt_at_index (configs, index);
   vless_flow_t *f = &flows[id];
   f->notify = notify;
-  vless_encode (&f->codec, cfg->uuid, target, port);
+  vless_init_request (&f->request, cfg->uuid, target, port);
   count (OPENED, 1);
   int rv = io->open (&cfg->endpoint, id, on_event);
   if (rv)
@@ -136,7 +121,7 @@ static int
 read_stream (u32 id, u8 *dst, u32 size)
 {
   vless_flow_t *f = &flows[id];
-  int n = vless_receive (&f->codec, io, f->handle, dst, size);
+  int n = vless_read_payload (f, io, dst, size);
   if (n < 0)
     f->failed = true;
   else if (n)

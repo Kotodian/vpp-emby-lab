@@ -63,45 +63,47 @@ done:
   return rv;
 }
 
+/* A framed write reserves both spans together. Streams may short-write. */
+static_always_inline int
+xh_append (u64 handle, const u8 *header, u32 hlen, const u8 *data, u32 size)
+{
+  xh_flow_t *f = xh_lookup (handle);
+  if (!f || !f->ready || f->failed || f->get.eof || (!data && size))
+    return -1;
+  if (header && (hlen > XH_POST || size > XH_POST - hlen))
+    return -1;
+  u32 space = XH_POST - vec_len (f->pending);
+  if (space < hlen + size)
+    {
+      f->writable = true;
+      xh_count (&xh_counters.blocked);
+      if (header)
+	return 0;
+      size = space;
+    }
+  if (!hlen && !size)
+    return 0;
+  if (!vec_len (f->pending))
+    f->next_post = clib_max (f->next_post, xh_now () + 0.001);
+  if (header)
+    vec_add (f->pending, header, hlen);
+  if (size)
+    vec_add (f->pending, data, size);
+  if (!f->post_started)
+    xh_arm (f, 1);
+  return header ? 1 : size;
+}
+
 int
 mihomo_xhttp_write (u64 handle, const u8 *src, u32 size)
 {
-  xh_flow_t *f = xh_lookup (handle);
-  if (!f || !f->ready || f->failed || f->get.eof || (!src && size))
-    return -1;
-  u32 n = clib_min (size, XH_POST - vec_len (f->pending));
-  if (n)
-    {
-      if (!vec_len (f->pending))
-	f->next_post = clib_max (f->next_post, xh_now () + 0.001);
-      vec_add (f->pending, src, n);
-      if (!f->post_started)
-	xh_arm (f, 1);
-    }
-  if (n < size)
-    {
-      f->writable = true;
-      xh_count (&xh_counters.blocked);
-    }
-  return n;
+  return xh_append (handle, 0, 0, src, size);
 }
 
-/* Reserve both spans together. A blocked datagram never leaves a partial
-   header or ciphertext behind in the next POST. */
 int
 xh_write_packet (u64 handle, const u8 *header, u32 hlen, const u8 *data, u32 size)
 {
-  xh_flow_t *f = xh_lookup (handle);
-  if (!f || !f->ready || f->failed || f->get.eof || hlen + size > XH_POST)
+  if (!header || !hlen)
     return -1;
-  if (XH_POST - vec_len (f->pending) < hlen + size)
-    {
-      f->writable = true;
-      xh_count (&xh_counters.blocked);
-      return 0;
-    }
-  if (mihomo_xhttp_write (handle, header, hlen) != hlen)
-    return -1;
-  vec_add (f->pending, data, size);
-  return 1;
+  return xh_append (handle, header, hlen, data, size);
 }

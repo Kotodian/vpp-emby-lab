@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
+#include <mihomo_session/outbound.h>
 #include <mihomo_snell/snell.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
@@ -71,19 +72,8 @@ release (u32 id)
   return true;
 }
 
-static int
-service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
-{
-  mihomo_io_t io = { .rx_fifo = s->rx_fifo,
-		     .tx_fifo = s->tx_fifo,
-		     .handle = s->handle,
-		     .thread_index = s->thread_index };
-  return snell_tunnel (id, &io, payload, size, activity);
-}
-
 static const mihomo_dgram_vft_t datagram = {
   .prepare = prepare,
-  .service = service,
   .tunnel = snell_tunnel,
   .release = release,
 };
@@ -126,12 +116,8 @@ configure (snell_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4
 	   u16 port, u8 mode, u8 psk_len, u8 *psk, u8 userkey_len, u8 *userkey)
 {
   const char *name = (const char *) key;
-  u32 n = strnlen (name, sizeof (next->name));
-  if (!n || n == sizeof (next->name))
+  if (!mihomo_valid_field (key, sizeof (next->name), 0))
     return VNET_API_ERROR_INVALID_VALUE;
-  for (u32 i = n + 1; i < sizeof (next->name); i++)
-    if (key[i])
-      return VNET_API_ERROR_INVALID_VALUE;
   uword *index = snell_main.flows ? mhash_get (&snell_main.config_by_name, key) : 0;
   snell_config_t *old = index ? pool_elt_at_index (snell_main.configs, *index) : 0;
   if (!is_add)
@@ -148,14 +134,13 @@ configure (snell_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4
       return rv;
     }
   ip4_address_decode (server, &next->server);
-  if (!next->server.as_u32 || ip4_address_is_multicast (&next->server) ||
-      ip4_address_is_global_broadcast (&next->server) || !port || mode > 1 || psk_len < 12)
+  if (!mihomo_valid_endpoint (&next->server, port) || mode > 1 || psk_len < 12)
     return VNET_API_ERROR_INVALID_VALUE;
   next->port = clib_host_to_net_u16 (port);
   next->mode = mode;
   next->psk_len = psk_len;
   next->userkey_len = userkey_len;
-  clib_memcpy_fast (next->name, key, n);
+  clib_memcpy_fast (next->name, key, sizeof (next->name));
   clib_memcpy_fast (next->psk, psk, next->psk_len);
   clib_memcpy_fast (next->userkey, userkey, next->userkey_len);
   bool equal = old && old->server.as_u32 == next->server.as_u32 && old->port == next->port &&

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <mihomo_session/io.h>
 #include <vnet/plugin/plugin.h>
 #include <mihomo_ss/ss.h>
 #include <mihomo_session/datagram.h>
@@ -345,13 +346,8 @@ service (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity)
 	}
       svm_fifo_dequeue_drop (rx, sizeof (hdr) + hdr.data_length);
     }
-  u32 consumed = rx->shr->head - head;
-  if (consumed && svm_fifo_needs_deq_ntf (rx, consumed))
-    {
-      svm_fifo_clear_deq_ntf (rx);
-      if (session_program_transport_io_evt (s->handle, SESSION_IO_EVT_RX))
-	rv = -1;
-    }
+  if (!mihomo_notify_rx (rx, s->handle, rx->shr->head - head))
+    rv = -1;
   if (rv > 0 && svm_fifo_max_dequeue_cons (rx))
     wake_pair (s->thread_index, id);
   if (rv > 0 && payload)

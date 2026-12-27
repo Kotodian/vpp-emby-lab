@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
+#include <mihomo_session/outbound.h>
 #include <mihomo_session/pair.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
@@ -52,16 +53,6 @@ binding_name (const dialer_t *d, u8 *dst)
 		     d->target < 0 ? "REJECT" :
 				     "DIRECT";
   clib_memcpy_fast (dst, name, strlen (name));
-}
-
-static bool
-valid (const u8 *name)
-{
-  u32 len = strnlen ((const char *) name, 128);
-  for (u32 i = len + 1; i < 128; i++)
-    if (name[i])
-      return false;
-  return len && len < 128;
 }
 
 /* A group can change selection after configuration. Validate every selected
@@ -153,7 +144,8 @@ fits_path (u32 start, u32 source, u32 target)
 static int
 bind_dialer (vl_api_mihomo_dialer_add_del_t *mp)
 {
-  if (!valid (mp->name) || (mp->is_add && !valid (mp->dialer)))
+  if (!mihomo_valid_field (mp->name, sizeof (mp->name), 0) ||
+      (mp->is_add && !mihomo_valid_field (mp->dialer, sizeof (mp->dialer), 0)))
     return VNET_API_ERROR_INVALID_VALUE;
   u32 source = lookup (mp->name);
   if (!source)

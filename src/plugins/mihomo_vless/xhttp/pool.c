@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <mihomo_session/outbound.h>
 #include <mihomo_vless/xhttp/internal.h>
 #include <mihomo_vless/xhttp/cancel.h>
 #include <vppinfra/interrupt.h>
@@ -415,9 +416,9 @@ int
 xh_probe_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify,
 	       u32 deadline, u32 *dial_id)
 {
-  if (!xh_workers || !ep || !notify || !ep->port || !ep->is_ip4 || !ep->ip.ip4.as_u32 ||
-      ip4_address_is_multicast (&ep->ip.ip4) || ip4_address_is_global_broadcast (&ep->ip.ip4) ||
-      !ep->hostname[0] || !memchr (ep->hostname, 0, sizeof (ep->hostname)) ||
+  if (!xh_workers || !ep || !notify || !ep->is_ip4 ||
+      !mihomo_valid_endpoint (&ep->ip.ip4, ep->port) || !ep->hostname[0] ||
+      !memchr (ep->hostname, 0, sizeof (ep->hostname)) ||
       !memchr (ep->path, 0, sizeof (ep->path)) || strpbrk (ep->path, "# \r\n\t") ||
       strpbrk (ep->hostname, "/?# \r\n\t"))
     return SESSION_E_INVALID;

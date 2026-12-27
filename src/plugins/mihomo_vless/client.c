@@ -4,6 +4,7 @@
 #include <vppinfra/mhash.h>
 #include <vnet/session/session.h>
 #include <vpp/app/version.h>
+#include <mihomo_session/outbound.h>
 #include <mihomo_vless/vless.h>
 #include <mihomo_session/datagram.h>
 #include <mihomo_vless/xudp.h>
@@ -296,22 +297,10 @@ __clib_export const vless_probe_vft_t mihomo_vless_probe = {
   .close = mihomo_xhttp_close,
 };
 
-static bool
-valid_field (const u8 *s, u32 n, const char *forbidden)
-{
-  u32 len = strnlen ((const char *) s, n);
-  if (!len || len == n || strpbrk ((const char *) s, forbidden))
-    return false;
-  for (u32 i = len + 1; i < n; i++)
-    if (s[i])
-      return false;
-  return true;
-}
-
 static int
 configure (vl_api_mihomo_vless_add_del_t *mp)
 {
-  if (!valid_field (mp->name, sizeof (mp->name), ""))
+  if (!mihomo_valid_field (mp->name, sizeof (mp->name), 0))
     return VNET_API_ERROR_INVALID_VALUE;
   const char *name = (const char *) mp->name;
   uword *index = vless_main.flows ? mhash_get (&vless_main.config_by_name, mp->name) : 0;
@@ -335,10 +324,9 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
   mihomo_xhttp_endpoint_t *ep = &next.endpoint;
   next.xudp = mp->xudp;
   ip4_address_decode (mp->server, &ep->ip.ip4);
-  if (!mp->port || !ep->ip.ip4.as_u32 || ip4_address_is_multicast (&ep->ip.ip4) ||
-      ip4_address_is_global_broadcast (&ep->ip.ip4) ||
-      !valid_field (mp->hostname, sizeof (mp->hostname), "/?# \t\r\n\v\f") ||
-      !valid_field (mp->path, sizeof (mp->path), "# \t\r\n\v\f"))
+  if (!mihomo_valid_endpoint (&ep->ip.ip4, mp->port) ||
+      !mihomo_valid_field (mp->hostname, sizeof (mp->hostname), "/?# \t\r\n\v\f") ||
+      !mihomo_valid_field (mp->path, sizeof (mp->path), "# \t\r\n\v\f"))
     return VNET_API_ERROR_INVALID_VALUE;
   ep->is_ip4 = true;
   ep->port = clib_host_to_net_u16 (mp->port);

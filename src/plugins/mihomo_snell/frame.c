@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <mihomo_session/io.h>
 #include <mihomo_snell/snell.h>
 #include <vnet/ip/ip4_inlines.h>
 #include <vnet/udp/udp_inlines.h>
@@ -106,20 +107,15 @@ send_record (mihomo_io_t *s, snell_flow_t *f, const snell_config_t *cfg, const u
       pad = snell_padding (p, seq, size, prefix);
     }
   u32 total = salt + prefix + sizeof (record_header_t) + TAG + pad + size + TAG;
-  svm_fifo_t *tx = s->tx_fifo;
-  if (svm_fifo_max_enqueue_prod (tx) < total)
-    {
-      if (s->handle != SESSION_INVALID_HANDLE)
-	svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
-      if (svm_fifo_max_enqueue_prod (tx) < total)
-	{
-	  snell_count (SNELL_BLOCKED);
-	  return 0;
-	}
-    }
   svm_fifo_seg_t seg;
-  if (svm_fifo_provision_chunks (tx, &seg, 1, total) != 1)
+  int reserved = mihomo_record_reserve (s, &seg, total);
+  if (reserved < 0)
     return -1;
+  if (!reserved)
+    {
+      snell_count (SNELL_BLOCKED);
+      return 0;
+    }
   u8 *out = seg.data;
   if (PREDICT_FALSE (seg.len < total))
     {
@@ -176,20 +172,8 @@ send_record (mihomo_io_t *s, snell_flow_t *f, const snell_config_t *cfg, const u
     }
   if (pad)
     snell_mix (p, seq, padding, pad, size + TAG);
-  if (out == seg.data)
-    svm_fifo_enqueue_nocopy (tx, total);
-  else
-    {
-      svm_fifo_seg_t record = { .data = out, .len = total };
-      if (svm_fifo_enqueue_segments (tx, &record, 1, 0) != total)
-	return -1;
-    }
-  if (s->handle != SESSION_INVALID_HANDLE && svm_fifo_set_event (tx) &&
-      session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX))
-    {
-      svm_fifo_unset_event (tx);
-      return -1;
-    }
+  if (!mihomo_record_commit (s, &seg, out, total))
+    return -1;
   return 1;
 }
 
@@ -396,13 +380,8 @@ snell_tunnel (u32 id, mihomo_io_t *s, const u8 *payload, u32 size, bool *activit
     }
   if (status < 0)
     goto fail;
-  u32 consumed = rx->shr->head - head;
-  if (s->handle != SESSION_INVALID_HANDLE && consumed && svm_fifo_needs_deq_ntf (rx, consumed))
-    {
-      svm_fifo_clear_deq_ntf (rx);
-      if (session_program_transport_io_evt (s->handle, SESSION_IO_EVT_RX))
-	goto fail;
-    }
+  if (!mihomo_notify_rx (rx, s->handle, rx->shr->head - head))
+    goto fail;
   if (f->state != READY)
     return 0;
   if (svm_fifo_max_dequeue_cons (rx))

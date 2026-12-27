@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <mihomo_session/io.h>
 #include <mihomo_ss/ss.h>
 #include <sys/random.h>
 #include <time.h>
@@ -154,20 +155,15 @@ write_stream (u32 id, mihomo_io_t *s, const u8 *src, u32 size)
 	}
     }
   u32 total = prefix + fixed + TAG * 2 + address + pad + size;
-  svm_fifo_t *tx = s->tx_fifo;
-  if (svm_fifo_max_enqueue_prod (tx) < total)
-    {
-      if (s->handle != SESSION_INVALID_HANDLE)
-	svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
-      if (svm_fifo_max_enqueue_prod (tx) < total)
-	{
-	  count (BLOCKED, 1);
-	  return 0;
-	}
-    }
   svm_fifo_seg_t seg;
-  if (svm_fifo_provision_chunks (tx, &seg, 1, total) != 1)
+  int reserved = mihomo_record_reserve (s, &seg, total);
+  if (reserved < 0)
     goto fail;
+  if (!reserved)
+    {
+      count (BLOCKED, 1);
+      return 0;
+    }
   u8 *out = seg.len >= total ? seg.data : workers[s->thread_index].scratch;
   u8 *header = out + prefix;
   u8 *body = header + fixed + TAG;
@@ -212,16 +208,8 @@ write_stream (u32 id, mihomo_io_t *s, const u8 *src, u32 size)
       ops[0].status != VNET_CRYPTO_OP_STATUS_COMPLETED ||
       ops[1].status != VNET_CRYPTO_OP_STATUS_COMPLETED || !advance (f->tx_nonce))
     goto fail;
-  if (out == seg.data)
-    svm_fifo_enqueue_nocopy (tx, total);
-  else if (svm_fifo_enqueue (tx, total, out) != total)
+  if (!mihomo_record_commit (s, &seg, out, total))
     goto fail;
-  if (s->handle != SESSION_INVALID_HANDLE && svm_fifo_set_event (tx) &&
-      session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX))
-    {
-      svm_fifo_unset_event (tx);
-      goto fail;
-    }
   f->sent = true;
   count (TX_BYTES, size);
   return size;
@@ -330,13 +318,8 @@ read_stream (u32 id, mihomo_io_t *s, u8 *dst, u32 size, bool eof)
 done:
   if (rv < 0)
     goto fail;
-  u32 consumed = rx->shr->head - head;
-  if (s->handle != SESSION_INVALID_HANDLE && consumed && svm_fifo_needs_deq_ntf (rx, consumed))
-    {
-      svm_fifo_clear_deq_ntf (rx);
-      if (session_program_transport_io_evt (s->handle, SESSION_IO_EVT_RX))
-	goto fail;
-    }
+  if (!mihomo_notify_rx (rx, s->handle, rx->shr->head - head))
+    goto fail;
   if (rv)
     count (RX_BYTES, rv);
   return rv;

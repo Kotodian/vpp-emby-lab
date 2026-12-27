@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
+#include <mihomo_session/outbound.h>
 #include <mihomo_ss/ss.h>
 #include <vlibapi/api.h>
 #include <vlib/api/api.h>
@@ -86,12 +87,8 @@ configure (ss_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4_ad
 	   u16 port, u8 cipher, bool udp, u8 key_count, u8 *keys, bool required)
 {
   const char *name = (const char *) key;
-  u32 n = strnlen (name, sizeof (next->name));
-  if (!n || n == sizeof (next->name))
+  if (!mihomo_valid_field (key, sizeof (next->name), 0))
     return VNET_API_ERROR_INVALID_VALUE;
-  for (u32 i = n + 1; i < sizeof (next->name); i++)
-    if (key[i])
-      return VNET_API_ERROR_INVALID_VALUE;
   uword *index = ss_main.configs ? mhash_get (&ss_main.config_by_name, key) : 0;
   ss_config_t *old = index ? pool_elt_at_index (ss_main.configs, *index) : 0;
   if (!is_add)
@@ -109,8 +106,7 @@ configure (ss_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4_ad
       return rv;
     }
   ip4_address_decode (server, &next->server);
-  if (!next->server.as_u32 || ip4_address_is_multicast (&next->server) ||
-      ip4_address_is_global_broadcast (&next->server) || !port || cipher < SS_AES128 ||
+  if (!mihomo_valid_endpoint (&next->server, port) || cipher < SS_AES128 ||
       cipher >= SS_N_CIPHERS || !key_count || key_count > 8 ||
       (cipher == SS_CHACHA && key_count != 1))
     return VNET_API_ERROR_INVALID_VALUE;
@@ -120,7 +116,7 @@ configure (ss_config_t *next, bool is_add, bool *matches, u8 *key, vl_api_ip4_ad
   next->require_dialer = required;
   next->key_len = cipher == SS_AES128 ? 16 : 32;
   next->key_count = key_count;
-  clib_memcpy_fast (next->name, key, n);
+  clib_memcpy_fast (next->name, key, sizeof (next->name));
   u32 bytes = next->key_len * key_count;
   clib_memcpy_fast (next->keys, keys, bytes);
   bool equal = old && old->server.as_u32 == next->server.as_u32 && old->port == next->port &&

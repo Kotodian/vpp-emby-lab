@@ -37,9 +37,8 @@ typedef struct
   u16 original_port, translated_port;
   u32 fib;
   u32 published;
-  u16 pending;
-  u8 resolver_id;
-  bool retry;
+  u16 pending : 12, resolver_id : 3, retry : 1;
+  u16 udp_tail;
 } mihomo_fakeip_binding_t;
 
 extern mihomo_fakeip_binding_t *mihomo_fakeip_bindings;

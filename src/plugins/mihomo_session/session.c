@@ -180,6 +180,19 @@ enum
   NEXT_UDP,
 };
 
+/* Only packet-stream adapters receive distinct client and target tuples.
+   Native UDP and tunnel codecs use the client destination directly. */
+__clib_export bool
+mihomo_session_mapped_udp (u32 outbound)
+{
+  mihomo_session_main_t *sm = &mihomo_session_main;
+  if (!sm->udp_target || !outbound || pool_is_free_index (sm->outbounds, outbound - 1))
+    return false;
+  session_outbound_t *ob = &sm->outbounds[outbound - 1];
+  const mihomo_dgram_vft_t *dg = ob->stream ? ob->stream->datagram : 0;
+  return dg && dg->open && (!dg->enabled || dg->enabled (ob->config));
+}
+
 static_always_inline u16
 ingress_udp (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip, u32 index, u32 outbound)
 {
@@ -370,6 +383,7 @@ ingress_init (vlib_main_t *vm)
   mihomo_session_main_t *sm = &mihomo_session_main;
   sm->sniff_prepare = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_sniff_prepare");
   sm->flow_decide = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_sniff_decide");
+  sm->udp_target = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_udp_target");
   sm->flow_domain = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_flow_domain");
   sm->local_accept =
     vlib_get_plugin_symbol ("sfdp_services_plugin.so", "sfdp_tcp_check_local_accept");

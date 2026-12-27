@@ -4,6 +4,7 @@ maintainer: QianKaiLin <417350372@qq.com>
 features:
   - Select named VLESS TCP endpoints through Mihomo Session
   - Carry IPv4 UDP datagrams over XUDP directly or as a Shadowsocks dialer
+  - Resolve Fake-IP names for XUDP and restore the synthetic address on client replies
   - Carry IPv4 streams over XHTTP packet-up with TLS and HTTP/2
   - Support XHTTP auto over TLS h2 as packet-up
   - >-

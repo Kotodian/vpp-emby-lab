@@ -24,6 +24,14 @@ typedef struct
   u32 session, fib;
 } sniff_waiter_t;
 
+/* One-based circular links keep a FIFO per pending UDP flow. The
+   aggregate limit across all such flows is one frame per owner. */
+typedef struct
+{
+  u32 buffer;
+  u16 next;
+} datagram_t;
+
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
@@ -31,13 +39,14 @@ typedef struct
   u64 *nested_matches;
   sniff_waiter_t *sniffers;
   u16 *heads;
-  u16 ready;
+  datagram_t *datagrams;
+  u16 ready, dispatch;
 } worker_t;
 
 /* Session-indexed bindings are compact. Pending slots and their allocator
    are private to one worker, so no two workers share a writable pool. */
 STATIC_ASSERT_SIZEOF (mihomo_fakeip_binding_t, 32);
-STATIC_ASSERT (VLIB_FRAME_SIZE <= 65535, "one-based pending slot");
+STATIC_ASSERT (VLIB_FRAME_SIZE < (1 << 12), "one-based pending slot");
 STATIC_ASSERT_OFFSET_OF (mihomo_fakeip_binding_t, published, 24);
 STATIC_ASSERT_SIZEOF (pending_t, 32);
 STATIC_ASSERT_OFFSET_OF (pending_t, session, 8);
@@ -89,9 +98,18 @@ mihomo_fakeip_prepare (void)
     {
       _pool_init_fixed ((void **) &worker->requests, sizeof (pending_t), VLIB_FRAME_SIZE,
 			CLIB_CACHE_LINE_BYTES);
+      pool_init_fixed (worker->datagrams, VLIB_FRAME_SIZE);
       vec_validate_aligned (worker->nested_matches, VLIB_FRAME_SIZE - 1, CLIB_CACHE_LINE_BYTES);
       vec_validate_aligned (worker->heads, DNS_MAX_CAPACITY - 1, CLIB_CACHE_LINE_BYTES);
     }
+}
+
+/* Called once on the SFDP owner while reserving a packet stream.
+   The client tuple still holds the synthetic destination for replies. */
+__clib_export ip4_address_t
+mihomo_fakeip_udp_target (u32 index, ip4_address_t dst)
+{
+  return mihomo_fakeip_bound (index) ? mihomo_fakeip_bindings[index].real : dst;
 }
 
 __clib_export int
@@ -211,6 +229,41 @@ mihomo_fakeip_slots_flush (u8 changed)
     }
 }
 
+/* Splice two lists without touching payloads. The first packet takes
+   the normal rule DPO, later packets use its pinned outbound directly. */
+static inline void
+append_packets (worker_t *w, u16 *tail, u16 last)
+{
+  if (*tail)
+    {
+      u16 first = w->datagrams[*tail - 1].next;
+      w->datagrams[*tail - 1].next = w->datagrams[last - 1].next;
+      w->datagrams[last - 1].next = first;
+    }
+  *tail = last;
+}
+
+static inline u32
+pop_packet (worker_t *w, u16 *tail)
+{
+  datagram_t *last = w->datagrams + *tail - 1;
+  datagram_t *first = w->datagrams + last->next - 1;
+  u32 buffer = first->buffer;
+  if (first == last)
+    *tail = 0;
+  else
+    last->next = first->next;
+  pool_put (w->datagrams, first);
+  return buffer;
+}
+
+static inline void
+discard_packets (worker_t *w, mihomo_fakeip_binding_t *binding)
+{
+  while (binding->udp_tail)
+    vlib_buffer_free_one (vlib_get_main (), pop_packet (w, &binding->udp_tail));
+}
+
 void
 mihomo_fakeip_cleanup (u32 index, clib_thread_index_t owner)
 {
@@ -228,6 +281,7 @@ mihomo_fakeip_cleanup (u32 index, clib_thread_index_t owner)
       pool_put (worker->requests, p);
       binding->pending = 0;
     }
+  discard_packets (&workers[owner], binding);
   mihomo_main.fakeip_release (binding->handle);
   binding->handle = 0;
   binding->retry = false;
@@ -314,9 +368,10 @@ bind_outbound (u32 index, index_t outbound, ip4_address_t real)
 	return false;
       break;
     case MIHOMO_ACTION_SESSION:
-      /* Only the TCP session adapter consumes a domain. Never send a
-	 synthetic destination through a numeric UDP adapter. */
-      if (session->proto != IP_PROTOCOL_TCP)
+      /* Recheck after DNS: the selected group member may have changed. */
+      if (session->proto == IP_PROTOCOL_UDP &&
+	  (!real.as_u32 || !mihomo_main.session_mapped_udp ||
+	   !mihomo_main.session_mapped_udp (mihomo_outbound_get (outbound)->dpo.dpoi_index)))
 	return false;
       break;
     case MIHOMO_ACTION_REJECT:
@@ -411,6 +466,8 @@ lookup_result (u32 index, u16 next)
     {
       mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
       mihomo_flow_binding_t *flow = &mihomo_main.bindings[index];
+      if (binding->udp_tail)
+	discard_packets (&workers[vlib_get_thread_index ()], binding);
       if (binding->handle && !binding->pending && !binding->published && !flow->sniff_slot &&
 	  flow->outbound == INDEX_INVALID)
 	binding->retry = true;
@@ -425,10 +482,24 @@ last_stage (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
   index_t outbound = mihomo_buffer (b)->selected;
   ip4_address_t real = mihomo_fakeip_bindings[index].real;
   if (bind_outbound (index, outbound, real))
-    return forward (vm, node, b, index);
-  if (outbound != INDEX_INVALID && mihomo_outbound_get (outbound)->action == MIHOMO_ACTION_DIRECT)
-    return lookup_result (index, MIHOMO_NEXT_DROP);
-  return MIHOMO_NEXT_DROP;
+    {
+      mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
+      if (binding->udp_tail)
+	{
+	  worker_t *w = &workers[vm->thread_index];
+	  /* Only packet streams replay a pending burst. DIRECT keeps its
+	     existing single-packet retry and return-key semantics. */
+	  if (mihomo_outbound_get (outbound)->action == MIHOMO_ACTION_SESSION)
+	    {
+	      append_packets (w, &w->dispatch, binding->udp_tail);
+	      binding->udp_tail = 0;
+	    }
+	  else
+	    discard_packets (w, binding);
+	}
+      return forward (vm, node, b, index);
+    }
+  return lookup_result (index, MIHOMO_NEXT_DROP);
 }
 
 #include <vnet/pipeline.h>
@@ -436,7 +507,23 @@ last_stage (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
 VLIB_NODE_FN (mihomo_fakeip_resume_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return dispatch_pipeline (vm, node, frame);
+  uword n = dispatch_pipeline (vm, node, frame);
+  worker_t *w = &workers[vm->thread_index];
+  if (w->dispatch)
+    {
+      /* Enqueue behind the primary frame, including when it was full. */
+      u32 buffers[VLIB_FRAME_SIZE];
+      u16 nexts[VLIB_FRAME_SIZE];
+      u32 count = 0;
+      while (w->dispatch)
+	{
+	  buffers[count] = pop_packet (w, &w->dispatch);
+	  vlib_buffer_t *b = vlib_get_buffer (vm, buffers[count]);
+	  nexts[count++] = forward (vm, node, b, sfdp_session_from_flow_index (b->flow_id));
+	}
+      vlib_buffer_enqueue_to_next (vm, node, buffers, nexts, count);
+    }
+  return n;
 }
 
 VLIB_REGISTER_NODE (mihomo_fakeip_resume_node) = {
@@ -607,10 +694,23 @@ resolve_mapping (vlib_main_t *vm, vlib_buffer_t *b, u32 index, mihomo_fakeip_res
 	  index_t rule = domain_rule (policy, decision);
 	  if (rule == INDEX_INVALID)
 	    return MIHOMO_NEXT_DROP;
-	  if (decision < policy->first_ip &&
-	      mihomo_outbound_get (mihomo_rule_pick (rule, binding->fake, false))->action !=
-		MIHOMO_ACTION_DIRECT)
-	    return resume_rule (b, index, rule, (ip4_address_t){ 0 });
+	  if (decision < policy->first_ip)
+	    {
+	      index_t selected = mihomo_rule_pick (rule, binding->fake, false);
+	      if (selected == INDEX_INVALID)
+		return MIHOMO_NEXT_DROP;
+	      mihomo_outbound_t *ob = mihomo_outbound_get (selected);
+	      /* Reject immediately. TCP can send the original name, but
+		 a packet stream needs a real address after rule selection. */
+	      if (ob->action == MIHOMO_ACTION_REJECT ||
+		  (ob->action == MIHOMO_ACTION_SESSION &&
+		   sfdp_session_at_index (index)->proto == IP_PROTOCOL_TCP))
+		return resume_rule (b, index, rule, (ip4_address_t){ 0 });
+	      if (ob->action == MIHOMO_ACTION_SESSION &&
+		  (!mihomo_main.session_mapped_udp ||
+		   !mihomo_main.session_mapped_udp (ob->dpo.dpoi_index)))
+		return MIHOMO_NEXT_DROP;
+	    }
 	}
     }
   mihomo_dns_result_t result = { 0 };
@@ -644,7 +744,20 @@ mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t 
       mihomo_main.config_by_fib[fib].mode != MIHOMO_STATEFUL)
     return MIHOMO_NEXT_DROP;
   if (binding->handle && !binding->retry)
-    return forward (vm, node, b, index);
+    {
+      if (session->proto != IP_PROTOCOL_UDP ||
+	  mihomo_main.bindings[index].outbound != INDEX_INVALID)
+	return forward (vm, node, b, index);
+      worker_t *w = &workers[vm->thread_index];
+      if ((b->flow_id & 1) || pool_elts (w->datagrams) == VLIB_FRAME_SIZE)
+	return MIHOMO_NEXT_DROP;
+      datagram_t *d;
+      pool_get (w->datagrams, d);
+      d->buffer = vlib_get_buffer_index (vm, b);
+      d->next = 1 + (d - w->datagrams);
+      append_packets (w, &binding->udp_tail, d->next);
+      return MIHOMO_HELD;
+    }
 
   ip4_header_t *ip = vlib_buffer_get_current (b);
   mihomo_fakeip_result_t *mapping = batch->mappings + batch->count;

@@ -93,7 +93,11 @@ typedef struct
      the connect thread, which consumes it before publishing a new route. */
   union
   {
-    mihomo_tuple_t pending;
+    struct
+    {
+      mihomo_tuple_t pending;
+      ip4_address_t udp_target;
+    };
     pair_progress_t progress[2];
   };
   u32 length[2];
@@ -368,6 +372,10 @@ pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index)
   p->pending.sport = ports->src_port;
   p->pending.dport = ports->dst_port;
   p->udp = ip->protocol == IP_PROTOCOL_UDP;
+  if (p->udp)
+    p->udp_target = mihomo_session_main.udp_target ?
+		      mihomo_session_main.udp_target (index, ip->dst_address) :
+		      ip->dst_address;
   p->client = SESSION_INVALID_HANDLE;
   clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
   p->state = PAIR_RESERVED;
@@ -809,7 +817,7 @@ connect_upstream (u32 id)
   /* UP_REQUEST publishes the pinned DPO index. The owner cannot recycle
      this slot until the connect thread and both endpoints have finished. */
   mihomo_tuple_t client = p->pending;
-  ip4_address_t dst = client.dst;
+  ip4_address_t dst = p->udp ? p->udp_target : client.dst;
   u16 dport = client.dport;
   clib_memset (p->progress, 0, sizeof (p->progress));
   const session_outbound_t *ob = &mihomo_session_main.outbounds[p->outbound_index - 1];

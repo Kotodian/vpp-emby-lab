@@ -17,6 +17,8 @@ mihomo_init (vlib_main_t *vm)
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_sniff_enabled");
   mihomo_main.session_get_dpo =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_get_dpo_by_name");
+  mihomo_main.session_mapped_udp =
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_mapped_udp");
   mihomo_main.session_decided =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_decided");
   mihomo_main.fakeip_reserved =

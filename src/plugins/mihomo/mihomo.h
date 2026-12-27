@@ -128,6 +128,7 @@ typedef struct
   dpo_type_t group_type;
   dpo_type_t rule_type;
   int (*session_get_dpo) (dpo_id_t *parent, const u8 *name);
+  bool (*session_mapped_udp) (u32 outbound);
   void (*session_decided) (u32 index, int result, ip4_address_t dst);
   typeof (mihomo_fakeip_reserved) *fakeip_reserved;
   typeof (mihomo_fakeip_hold) *fakeip_hold;

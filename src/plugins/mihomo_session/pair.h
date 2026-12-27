@@ -164,6 +164,7 @@ typedef struct
   int (*local_accept) (u32 index);
   int (*sniff_prepare) (void);
   int (*flow_decide) (u32 index, const char *host, const char *destination, ip4_address_t *dst);
+  ip4_address_t (*udp_target) (u32 index, ip4_address_t dst);
   int (*flow_domain) (u32 flow_index, char *name);
 } mihomo_session_main_t;
 

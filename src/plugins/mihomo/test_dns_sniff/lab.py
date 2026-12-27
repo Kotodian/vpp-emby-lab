@@ -85,6 +85,10 @@ class Lab:
         self.cli("set int ip address pg2 203.0.113.1/24 del")
         self.cli("set int ip table pg2 0")
         self.configure(EMPTY)
+        if hasattr(self.api, "mihomo_ruleset_get"):
+            snapshot = self.api.mihomo_ruleset_get(table_id=101)
+            assert not snapshot.retval
+            assert not (snapshot.domain_count or snapshot.policy_count or snapshot.fib_count)
         for dump in (
             self.api.mihomo_rule_dump,
             self.api.mihomo_domain_policy_dump,
@@ -147,6 +151,10 @@ tcp {{ timewait-time 1 }}
                     or lab.daemon.poll() is not None
                 )
                 assert lab.daemon.poll() is None
+                if hasattr(lab.api, "mihomo_ruleset_get"):
+                    snapshot = lab.api.mihomo_ruleset_get(table_id=101)
+                    assert not snapshot.retval
+                    assert snapshot.fib_count or list(lab.api.mihomo_rule_dump())
                 yield lab
                 lab.release()
         except Exception:

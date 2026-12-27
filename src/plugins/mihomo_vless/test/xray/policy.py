@@ -25,6 +25,15 @@ def check(reply):
     assert reply.retval == 0, reply.retval
 
 
+def has_rules(api):
+    if hasattr(api, "mihomo_ruleset_get"):
+        snapshot = api.mihomo_ruleset_get(table_id=101)
+        check(snapshot)
+        if snapshot.fib_count or snapshot.policy_count or snapshot.domain_count:
+            return True
+    return bool(list(api.mihomo_rule_dump()))
+
+
 def node(path, user):
     return dict(
         name="local",
@@ -116,14 +125,14 @@ def policy(api, cli, root, daemon, log, user):
             )
 
         try:
-            wait_for(lambda: list(api.mihomo_rule_dump()))
+            wait_for(lambda: has_rules(api))
             yield busy
             reload("proxies: []\nproxy-groups: []\nrules: []\n")
             wait_for(
                 lambda: not list(api.mihomo_vless_dump())
                 and not list(api.sfdp_tenant_dump())
             )
-            assert not list(api.mihomo_rule_dump())
+            assert not has_rules(api)
             assert not list(api.mihomo_session_outbound_dump())
             assert re.search(r"rules=1 .*writes=1 ", log.read_text())
             assert str(USER) not in log.read_text()

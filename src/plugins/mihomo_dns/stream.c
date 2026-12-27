@@ -745,9 +745,9 @@ VLIB_NODE_FN (idle_node)
       processed++;
     }
   if (next != CLIB_F64_MAX)
-    /* SCHED rounds to the nearest tick. Rearm past the extended deadline
-       to avoid another dispatch a fraction of a tick before expiry. */
-    vlib_node_schedule (vm, node->node_index, next - now + 1 / VLIB_TW_TICKS_PER_SECOND);
+    /* The wheel advances at the loop boundary, before this node runs.
+       Coalesce sub-millisecond drift on a 30 s idle close. */
+    vlib_node_schedule (vm, node->node_index, next - now + .001);
   return processed;
 }
 

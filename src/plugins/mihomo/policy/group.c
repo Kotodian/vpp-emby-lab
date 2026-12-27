@@ -208,13 +208,21 @@ stack_children (mihomo_group_t *g)
     }
 }
 
-static index_t
-named_group (const u8 *s)
+index_t
+mihomo_group_by_name (const u8 *s)
 {
-  u8 *key = 0;
-  vec_add (key, s, strlen ((const char *) s));
-  uword *match = hash_get_mem (mihomo_main.group_by_name, key);
-  vec_free (key);
+  /* group_by_name uses vector lengths for hashing and equality. */
+  struct
+  {
+    vec_header_t header;
+    u8 data[128];
+  } key;
+  u32 len = strnlen ((const char *) s, sizeof (key.data));
+  if (len == sizeof (key.data))
+    return INDEX_INVALID;
+  key.header.len = len;
+  clib_memcpy_fast (key.data, s, len);
+  uword *match = hash_get_mem (mihomo_main.group_by_name, key.data);
   return match ? *match : INDEX_INVALID;
 }
 
@@ -223,7 +231,7 @@ named_group (const u8 *s)
 __clib_export int
 mihomo_dialer_group_lock (const char *name, u32 *index)
 {
-  index_t id = named_group ((const u8 *) name);
+  index_t id = mihomo_group_by_name ((const u8 *) name);
   if (id == INDEX_INVALID)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   mihomo_group_t *g = mihomo_group_get (id);
@@ -265,7 +273,7 @@ mihomo_dialer_group_pick (u32 index, ip4_address_t dst)
 int
 mihomo_group_update (vl_api_mihomo_group_lb_update_t *mp)
 {
-  index_t id = named_group (mp->group);
+  index_t id = mihomo_group_by_name (mp->group);
   if (id == INDEX_INVALID)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   mihomo_group_t *g = mihomo_group_get (id);
@@ -283,7 +291,7 @@ mihomo_group_update (vl_api_mihomo_group_lb_update_t *mp)
       mihomo_child_t child = { .is_group = m->is_group, .active = m->active };
       if (m->is_group)
 	{
-	  child.index = named_group (m->name);
+	  child.index = mihomo_group_by_name (m->name);
 	  if (child.index == INDEX_INVALID ||
 	      mihomo_group_get (child.index)->selected == INDEX_INVALID)
 	    goto missing;

@@ -215,7 +215,14 @@ define mihomo_domain_policy_details
 };
 
 /** Ordered streams: 1 domain keys, 2 policy entries, 3 projected IPv4
-    prefixes (kind 5). Fields unused by the corresponding type are zero. */
+    prefixes (kind 5). Policy also supports prefix-order expressions.
+    Kinds 8 NETWORK (6/17), 9 DST-PORT and 10 SRC-PORT (inclusive first
+    in upper 16 bits, last in lower 16) use domain_index as operand.
+    11 AND, 12 OR, 13 NOT and 14 IPv4 set use domain_index as arity.
+    NOT has one child. Set children are all kind 5 or all kind 6.
+    Only roots carry group names, except domain references which use
+    the key's group. Limits are 16 logical levels and 64 nested domain
+    references. Fields unused by the corresponding type are zero. */
 typedef mihomo_ruleset_entry
 {
   u8 kind;

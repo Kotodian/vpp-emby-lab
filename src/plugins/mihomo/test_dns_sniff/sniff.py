@@ -73,15 +73,15 @@ def check_sniff(build, root, workers, daemon, xray):
     trace = root / "trace.log"
     original = endpoint.config
 
-    def routes(root, port, target_port):
-        config = original(root, port, target_port)
+    def routes(root, port, target_port, network):
+        config = original(root, port, target_port, network)
         rules = config["routing"]["rules"]
         rules.insert(
             0,
             dict(
                 domain=["full:" + DOMAIN],
                 port=str(target_port),
-                network="tcp",
+                network=network,
                 outboundTag="echo",
             ),
         )

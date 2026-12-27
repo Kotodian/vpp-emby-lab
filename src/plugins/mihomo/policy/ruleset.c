@@ -189,7 +189,7 @@ unpin (upload_t *u)
     mihomo_group_get (*group)->locks--;
   domain_slot_t *e;
   vec_foreach (e, u->policy.entries)
-    if (e->kind > DOMAIN_REGEX)
+    if (e->group != INDEX_INVALID)
       mihomo_group_get (e->group)->locks--;
   vec_foreach (e, u->prefixes)
     mihomo_group_get (e->group)->locks--;
@@ -333,14 +333,14 @@ int
 ruleset_begin (vl_api_mihomo_ruleset_begin_t *mp, u64 *handle)
 {
   if (!mp->table_id || mp->table_id == ~0 || mp->domain_table_id == ~0 ||
-      !!mp->domain_count != !!mp->policy_count || !!mp->domain_count != !!mp->domain_table_id ||
+      (mp->domain_count && !mp->policy_count) || !!mp->policy_count != !!mp->domain_table_id ||
       mp->domain_count > RULESET_MAX || mp->policy_count > RULESET_MAX ||
       mp->fib_count > RULESET_MAX)
     return VNET_API_ERROR_INVALID_VALUE;
   ruleset_t *old = lookup (mp->table_id);
   uword *table = hash_get (readers, mp->client_index);
   if (!table || *table != mp->table_id ||
-      (old && old->domain_id && mp->domain_count && old->domain_id != mp->domain_table_id))
+      (old && old->domain_id && mp->policy_count && old->domain_id != mp->domain_table_id))
     return VNET_API_ERROR_RSRC_IN_USE;
   upload_t *u;
   pool_foreach (u, uploads)
@@ -360,7 +360,7 @@ ruleset_begin (vl_api_mihomo_ruleset_begin_t *mp, u64 *handle)
   u64 temp = 1024 + 96ULL * mp->domain_count + 32ULL * mp->policy_count + 80ULL * mp->fib_count;
   /* Reserve both publication bitmaps, including a full withdrawal. */
   temp += (mp->fib_count + (old ? vec_len (old->prefixes) : 0) + 7) / 8;
-  if (mp->domain_count)
+  if (mp->policy_count)
     {
       charge += RULESET_INDEX_BYTES;
       temp += RULESET_INDEX_BYTES;
@@ -371,11 +371,14 @@ ruleset_begin (vl_api_mihomo_ruleset_begin_t *mp, u64 *handle)
       release (u, false);
       return rv;
     }
-  if (mp->domain_count)
+  if (mp->policy_count)
     {
-      u->table.index = domain_fib_index_alloc (mp->domain_count);
-      vec_alloc (u->table.groups, mp->domain_count);
-      vec_alloc (u->table.index->keys, mp->domain_count);
+      u->table.index = domain_fib_index_alloc (clib_max (1u, mp->domain_count));
+      if (mp->domain_count)
+	{
+	  vec_alloc (u->table.groups, mp->domain_count);
+	  vec_alloc (u->table.index->keys, mp->domain_count);
+	}
       vec_alloc (u->policy.entries, mp->policy_count);
     }
   if (mp->fib_count)
@@ -445,14 +448,14 @@ append_row (upload_t *u, u8 stream, vl_api_mihomo_ruleset_entry_t *row, ruleset_
   if (stream == PREFIXES)
     {
       u64 prefix = ((u64) slot.len << 32) | slot.address.as_u32;
-      if (slot.kind != DOMAIN_IP || hash_get (u->seen, prefix))
+      if (slot.kind != DOMAIN_IP || slot.group == INDEX_INVALID || hash_get (u->seen, prefix))
 	return VNET_API_ERROR_INVALID_VALUE;
       hash_set (u->seen, prefix, vec_len (u->prefixes));
       vec_add1 (u->prefixes, slot);
     }
   else
     vec_add1 (u->policy.entries, slot);
-  if (slot.kind > DOMAIN_REGEX)
+  if (slot.group != INDEX_INVALID)
     mihomo_group_get (slot.group)->locks++;
   return 0;
 }
@@ -487,8 +490,8 @@ ruleset_append (vl_api_mihomo_ruleset_append_t *mp)
       rv = append_row (u, stream, row, old, p, mp->copy_offset + i, mp->domain_index_delta);
       if (rv)
 	goto fail;
-      if (stream == POLICY && vec_end (u->policy.entries)[-1].kind > DOMAIN_REGEX)
-	extra += RULESET_ACTION_BYTES;
+      if (stream == POLICY)
+	extra += domain_slot_charge (vec_end (u->policy.entries) - 1);
       if (stream == KEYS && (i & 255) == 255)
 	{
 	  u64 used = vec_max_len (u->table.index->strings);
@@ -526,6 +529,8 @@ unchanged (upload_t *u, ruleset_t *old)
     return !p && !u->table.index;
   domain_table_t *t = domain_tables + p->table_index;
   domain_fib_index_t *a = t->index, *b = u->table.index;
+  if (!t->groups || !u->table.groups)
+    return !t->groups && !u->table.groups && same_rows (p->entries, u->policy.entries);
   return same_rows (p->entries, u->policy.entries) &&
 	 vec_len (t->groups) == vec_len (u->table.groups) &&
 	 !memcmp (t->groups, u->table.groups, vec_bytes (t->groups)) &&

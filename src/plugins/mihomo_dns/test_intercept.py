@@ -43,7 +43,8 @@ def check_intercept(client, root, workers, probe):
 
     assert pool(base="192.0.2.0", prefix_len=24) < 0
     assert pool(base="198.18.0.1") < 0
-    assert pool(patterns=["bad..test"]) < 0
+    for invalid in ("bad..test", "bad*.test", "*bad", "time.**.com"):
+        assert pool(patterns=[invalid]) < 0
     assert pool(base="198.19.0.0") == pool() == 0
     assert api.mihomo_fakeip_dump()[0].filter.pattern == "+.real.test"
     assert intercept() == 0
@@ -184,6 +185,19 @@ def check_intercept(client, root, workers, probe):
     assert gauge("full") == 4 and gauge("filtered") == 3
     time.sleep(1.1)
     assert cli("test mihomo mapping 101 198.18.0.4") == "allowed.test"
+    wait_for(lambda: gauge("in_use") == 0)
+    patterns = ("*", "time.*.com", "+.*.lab")
+    assert pool(whitelist=True, patterns=patterns, capacity=8) == intercept() == 0
+    for seq, domain in enumerate(("local", "TiMe.ntp.com", "a.b.lab"), 16):
+        request(seq, domain)
+        reply(seq, address=f"198.18.0.{seq - 12}")
+    for seq, domain in enumerate(("local.test", "time.a.b.com", "time.com"), 19):
+        request(seq, domain)
+    wait_for(lambda: sum(probe.values("waiting")) == 3)
+    resolver(950)
+    for seq in range(19, 22):
+        reply(seq, rcode=2)
+    assert pool(enable=False) == 0
     wait_for(lambda: gauge("in_use") == 0)
     assert pool(prefix_len=15, capacity=131067, patterns=()) == intercept() == 0
     cold = gauge("slot_bytes")

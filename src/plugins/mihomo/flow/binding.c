@@ -187,19 +187,26 @@ VLIB_NODE_FN (mihomo_output_node)
 	      pool_is_free_index (mihomo_main.groups, metadata->selected))
 	    goto invalid;
 	  ip4_header_t *ip = vlib_buffer_get_current (b);
-	  domain_policy_t *policy = 0;
-	  if (ip->protocol == IP_PROTOCOL_TCP && dpo_id_is_valid (&mihomo_main.sniff_dpo))
-	    {
-	      u32 table = session->keys[SFDP_SESSION_KEY_PRIMARY].key4.context_id;
-	      policy = domain_policy_get (fib_table_find (FIB_PROTOCOL_IP4, table));
-	    }
-	  if (policy && mihomo_should_sniff (policy, ip, false))
+	  u32 table = session->keys[SFDP_SESSION_KEY_PRIMARY].key4.context_id;
+	  domain_policy_t *policy = domain_policy_get (fib_table_find (FIB_PROTOCOL_IP4, table));
+	  if (policy && dpo_id_is_valid (&mihomo_main.sniff_dpo) &&
+	      mihomo_should_sniff (policy, index, ip, false))
 	    {
 	      mihomo_sniff_wait (index, policy->fib);
 	      nexts[i] = mihomo_forward_outbound (vm, node, b, index, INDEX_INVALID);
 	      continue;
 	    }
-	  *slot = mihomo_group_pick (metadata->selected, ip->dst_address, true, false);
+	  if (policy && policy->ends)
+	    {
+	      u32 rank =
+		domain_evaluate (policy, index, policy->fallback, 0, ip->dst_address, false, true);
+	      index_t rule = domain_rule (policy, rank);
+	      if (rule == INDEX_INVALID)
+		goto invalid;
+	      *slot = mihomo_rule_pick (rule, ip->dst_address, true);
+	    }
+	  else
+	    *slot = mihomo_group_pick (metadata->selected, ip->dst_address, true, false);
 	  vlib_increment_simple_counter (&mihomo_main.flow_refs, session->owning_thread_index,
 					 *slot, 1);
 	}

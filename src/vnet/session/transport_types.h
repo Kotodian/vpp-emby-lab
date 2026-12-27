@@ -186,6 +186,7 @@ typedef enum _transport_proto
 #define _(sym, str, sstr) TRANSPORT_PROTO_ ## sym,
   foreach_transport_proto
 #undef _
+    TRANSPORT_PROTO_FIRST_DYNAMIC,
 } transport_proto_t;
 
 #define TRANSPORT_PROTO_NONE TRANSPORT_PROTO_CT
@@ -306,6 +307,8 @@ typedef enum transport_endpt_ext_cfg_type_
   TRANSPORT_ENDPT_EXT_CFG_TCP_AO,
   /* Absolute vlib time in milliseconds (u32), shared by stacked transports. */
   TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE,
+  /* Registered byte-stream transport under TLS. */
+  TRANSPORT_ENDPT_EXT_CFG_STREAM,
 } transport_endpt_ext_cfg_type_t;
 
 /* A master key tuple of TCP-AO, RFC 5925, with the algorithms of RFC 5926 */
@@ -507,6 +510,12 @@ typedef struct tls_profile_info_
   u8 *signature_algo; /**< negotiated signature algorithm */
 } tls_profile_info_t;
 
+typedef struct
+{
+  u32 protocol;
+  u32 context; /**< Private connect parameter for this transport */
+} transport_endpt_stream_cfg_t;
+
 typedef struct transport_endpt_ext_cfg_
 {
   u16 type;
@@ -515,6 +524,7 @@ typedef struct transport_endpt_ext_cfg_
   {
     transport_endpt_crypto_cfg_t crypto;
     transport_endpt_tcp_ao_cfg_t tcp_ao;
+    transport_endpt_stream_cfg_t stream;
     u32 opaque; /**< For general use */
     u8 data[0];
   };

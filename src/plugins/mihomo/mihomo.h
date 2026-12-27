@@ -157,6 +157,7 @@ mihomo_outbound_get (index_t index)
   return pool_elt_at_index (mihomo_main.outbounds, index);
 }
 
+index_t mihomo_group_by_name (const u8 *name);
 int mihomo_group_add_del (bool is_add, const u8 *name);
 int mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action);
 int mihomo_group_member_add_del (bool is_add, const u8 *name, const u8 *outbound);

@@ -22,7 +22,8 @@ typedef mihomo_fakeip_filter
 
 /** Replace one pool. Delete by table_id. Use network base /15..29,
     1..(address count - 5) slots, TTL 1..86400 seconds, grace 0..86400.
-    Up to 64 exact, +.suffix, .suffix or *.suffix patterns. */
+    Up to 64 exact, +.suffix or .suffix patterns. A whole label '*'
+    matches exactly one label at any position. */
 autoreply define mihomo_fakeip_config
 {
   u32 client_index;

@@ -66,6 +66,8 @@ enum
   PAIR_CLOSING, /* Pending cleanup before successful accept. */
   PAIR_ACCEPTED,
   PAIR_RELEASED,
+  PAIR_DIALING,
+  PAIR_LOCAL,
 };
 
 #define UP_IDLE		  SESSION_INVALID_HANDLE
@@ -138,6 +140,19 @@ hop_io (const dial_path_t *path, u32 i, mihomo_io_t *terminal)
 }
 
 static session_pair_t *pairs;
+
+/* Builtin Session clients (e.g. TLS) dial the same proxy adapters as
+   transparent ingress. The connect thread owns the client FIFO and slot.
+   Only the existing pair interrupt crosses to a remote XHTTP worker. */
+static transport_connection_t *local_streams;
+static transport_proto_t stream_proto;
+
+__clib_export u32
+mihomo_session_stream_proto (void)
+{
+  return stream_proto;
+}
+
 static u32 *pair_by_flow;
 static vlib_node_registration_t pair_node;
 
@@ -268,6 +283,7 @@ pair_init (void)
     vlib_validate_simple_counter (&pair_counters[i], 0);
   vec_validate_aligned (sm->workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (local_streams, PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (paths, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pipes, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
   for (u32 side = 0; side < 2; side++)
@@ -1460,6 +1476,231 @@ service_side (u32 id, session_handle_t sh, bool active)
   write_block (s, id, active);
 }
 
+static transport_connection_t *
+local_stream (u32 id)
+{
+  ASSERT (mihomo_pair_owner (id) == transport_cl_thread ());
+  return local_streams + (id - 1) % PAIRS_PER_WORKER;
+}
+
+static transport_connection_t *
+stream_get (u32 id, clib_thread_index_t thread)
+{
+  return local_stream (id);
+}
+
+static transport_connection_t *
+stream_get_ho (u32 id)
+{
+  return stream_get (id, transport_cl_thread ());
+}
+
+static int
+stream_connect (transport_endpoint_cfg_t *tep)
+{
+  session_endpoint_cfg_t *sep = (session_endpoint_cfg_t *) tep;
+  transport_endpt_ext_cfg_t *ext =
+    session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_STREAM);
+  mihomo_session_main_t *sm = &mihomo_session_main;
+  if (!sep->is_ip4 || !ext || ext->len != sizeof (ext->stream) ||
+      ext->stream.protocol != stream_proto || !sm->workers)
+    return SESSION_E_INVALID;
+  u32 index = ext->stream.context;
+  if (!index || pool_is_free_index (sm->outbounds, index - 1))
+    return SESSION_E_INVALID;
+  session_outbound_t *ob = sm->outbounds + index - 1;
+  if (!ob->stream || (!ob->stream->open && !ob->stream->tcp))
+    return SESSION_E_REFUSED;
+  u32 thread = transport_cl_thread ();
+  ingress_worker_t *w = sm->workers + thread;
+  if (!vec_len (w->free_slots))
+    return SESSION_E_ALLOC;
+  u32 id = vec_pop (w->free_slots);
+  session_pair_t *p = pairs + id;
+  p->flow_index = ~0;
+  p->state = PAIR_DIALING;
+  p->outbound_index = index;
+  w->outbound_refs[index - 1]++;
+  p->client = SESSION_INVALID_HANDLE;
+  p->half_open = SESSION_INVALID_HANDLE;
+  p->pending = (mihomo_tuple_t){ .dst = sep->ip.ip4, .dport = sep->port };
+  transport_connection_t *tc = local_stream (id);
+  *tc = (transport_connection_t){};
+  tc->c_index = id;
+  tc->thread_index = thread;
+  tc->is_ip4 = 1;
+  tc->proto = stream_proto;
+  tc->rmt_ip = sep->ip;
+  tc->rmt_port = sep->port;
+  tc->flags = TRANSPORT_CONNECTION_F_NO_LOOKUP;
+  wake (thread, id);
+  return id;
+}
+
+static void
+stream_release (u32 id)
+{
+  session_pair_t *p = pairs + id;
+  p->state = PAIR_RELEASED;
+  p->client = SESSION_INVALID_HANDLE;
+  cancel_pair (id);
+}
+
+static void
+stream_cleanup (u32 id, clib_thread_index_t thread)
+{
+  stream_release (id);
+}
+
+static void
+stream_closed (transport_connection_t *tc)
+{
+  stream_release (tc->c_index);
+}
+
+static void
+stream_close (u32 id, clib_thread_index_t thread)
+{
+  transport_connection_t *tc = stream_get (id, thread);
+  session_transport_closed_notify (tc);
+  session_transport_delete_request (tc, stream_closed);
+}
+
+static void
+stream_half_close (u32 id, clib_thread_index_t thread, u8 is_rx)
+{
+  if (!is_rx)
+    {
+      pairs[id].sides[0].rx_state = RX_FIN;
+      wake (thread, id);
+    }
+}
+
+static int
+stream_tx (void *session, transport_send_params_t *sp)
+{
+  session_t *s = session;
+  sp->flags |= TRANSPORT_SND_F_DESCHED;
+  wake (s->thread_index, s->connection_index);
+  return 0;
+}
+
+static int
+stream_rx (transport_connection_t *tc)
+{
+  wake (tc->thread_index, tc->c_index);
+  return 0;
+}
+
+static u8 *
+format_stream (u8 *s, va_list *args)
+{
+  return format (s, "mihomo stream %u", va_arg (*args, u32));
+}
+
+static clib_error_t *
+stream_init (vlib_main_t *vm)
+{
+  static const transport_proto_vft_t vft = {
+    .connect = stream_connect,
+    .get_connection = stream_get,
+    .get_half_open = stream_get_ho,
+    .close = stream_close,
+    .reset = stream_close,
+    .half_close = stream_half_close,
+    .cleanup = stream_cleanup,
+    .cleanup_ho = stream_release,
+    .custom_tx = stream_tx,
+    .app_rx_evt = stream_rx,
+    .format_connection = format_stream,
+    .format_half_open = format_stream,
+    .transport_options = {
+      .name = "mihomo-stream", .short_name = "M",
+      .tx_type = TRANSPORT_TX_INTERNAL, .service_type = TRANSPORT_SERVICE_VC,
+    },
+  };
+  stream_proto = transport_register_new_protocol (&vft, FIB_PROTOCOL_IP4, ~0);
+  return 0;
+}
+
+VLIB_INIT_FUNCTION (stream_init) = { .runs_after = VLIB_INITS ("session_main_init") };
+
+static void
+stream_ready (u32 id)
+{
+  session_pair_t *p = pairs + id;
+  transport_connection_t *tc = local_stream (id);
+  /* The connect notification replaces s_index with the established
+     session. Retire the original half-open after queuing CONNECTED. */
+  u32 half_open = tc->s_index;
+  int rv = session_stream_connect_notify (tc, SESSION_E_NONE);
+  u32 established = tc->s_index;
+  tc->s_index = half_open;
+  session_half_open_delete_notify (tc);
+  if (rv)
+    {
+      stream_release (id);
+      return;
+    }
+  tc->s_index = established;
+  p->client = session_make_handle (established, tc->thread_index);
+  p->state = PAIR_LOCAL;
+  request_upstream (id);
+}
+
+static void
+service_local (u32 id, session_handle_t up)
+{
+  session_pair_t *p = pairs + id;
+  transport_connection_t *tc = local_stream (id);
+  session_t *s = session_get_from_handle (p->client);
+  if (s->session_state != SESSION_STATE_READY)
+    return;
+  if (clib_atomic_load_acq_n (&p->cancelled))
+    {
+      session_transport_reset_notify (tc);
+      return;
+    }
+  if (up > UP_DONE)
+    return;
+  /* From the transport side the application TX FIFO is the source. */
+  if (up < UP_DONE && !clib_atomic_load_acq_n (&p->length[0]))
+    {
+      svm_fifo_unset_event (s->tx_fifo);
+      u32 n = clib_min (svm_fifo_max_dequeue_cons (s->tx_fifo), MIHOMO_PAIR_BLOCK_SIZE);
+      if (n)
+	{
+	  u8 *data = ensure_payload (id, false, n);
+	  int read = svm_fifo_dequeue (s->tx_fifo, n, data);
+	  ASSERT (read == n);
+	  if (svm_fifo_needs_deq_ntf (s->tx_fifo, n))
+	    session_dequeue_notify (s);
+	  clib_atomic_store_rel_n (&p->length[0], n);
+	  wake_upstream (id);
+	}
+      else if (p->sides[0].rx_state == RX_FIN)
+	{
+	  clib_atomic_store_rel_n (&p->sides[0].rx_state, RX_EOF);
+	  wake_upstream (id);
+	}
+    }
+  u32 length = clib_atomic_load_acq_n (&p->length[1]);
+  if (length)
+    {
+      u32 off = p->progress[1].offset;
+      int written = svm_fifo_enqueue (s->rx_fifo, length - off, payloads[1][id - 1] + off);
+      if (written <= 0 || (u32) written < length - off)
+	svm_fifo_add_want_deq_ntf (s->rx_fifo, SVM_FIFO_WANT_DEQ_NOTIF);
+      if (written > 0)
+	{
+	  advance_block (id, false, length, written);
+	  session_enqueue_notify (s);
+	}
+    }
+  else if (up == UP_DONE)
+    session_transport_closing_notify (tc);
+}
+
 static void
 service_owner (u32 id)
 {
@@ -1467,6 +1708,16 @@ service_owner (u32 id)
   if (p->state == PAIR_FREE)
     return;
   session_handle_t up = clib_atomic_load_acq_n (&p->upstream);
+  if (p->state == PAIR_DIALING)
+    {
+      stream_ready (id);
+      return;
+    }
+  if (p->state == PAIR_LOCAL)
+    {
+      service_local (id, up);
+      return;
+    }
   if (p->state == PAIR_ACCEPTED)
     {
       if (p->udp && clib_atomic_swap_acq_n (&paths[id].activity, false))

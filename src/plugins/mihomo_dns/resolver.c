@@ -11,6 +11,9 @@ static clib_error_t *
 mihomo_dns_init (vlib_main_t *vm)
 {
   dns_main_t *dm = &mihomo_dns_main;
+  dm->route = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_dns_route");
+  dm->stream_proto =
+    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_stream_proto");
   dm->slot_done = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_slot_done");
   dm->slots_flush = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_slots_flush");
   dm->fakeip_route = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_route");
@@ -145,7 +148,9 @@ int
 dns_configure (dns_resolver_t *resolvers, u32 capacity)
 {
   dns_policy_t empty = {};
-  return dns_configure_policy (resolvers, capacity, &empty);
+  int rv = dns_configure_policy (resolvers, capacity, &empty);
+  dns_policy_free (&empty);
+  return rv;
 }
 
 int
@@ -161,6 +166,17 @@ dns_configure_policy (dns_resolver_t *resolvers, u32 capacity, dns_policy_t *pol
       dns_resolver_t *next = &resolvers[i], *old = &dm->resolvers[i];
       if (next->endpoints && (!capacity || !validate_resolver (next, &datagrams)))
 	return VNET_API_ERROR_INVALID_VALUE;
+      dns_endpoint_t *ep;
+      vec_foreach (ep, next->endpoints)
+	if (ep->table_id || ep->group[0])
+	  {
+	    if (!dm->route || !dm->stream_proto || ep->transport < DNS_UPSTREAM_TCP ||
+		ep->transport > DNS_UPSTREAM_DOH)
+	      return VNET_API_ERROR_UNSUPPORTED;
+	    int rv = dm->route (ep->table_id, ep->group, ep->server, ep->port, ep->hostname, 0);
+	    if (rv)
+	      return rv;
+	  }
       if (old->timeout_ms != next->timeout_ms || !vec_is_equal (old->endpoints, next->endpoints))
 	changed |= 1 << i;
     }
@@ -175,12 +191,16 @@ dns_configure_policy (dns_resolver_t *resolvers, u32 capacity, dns_policy_t *pol
   if (!changed && !changed_policy)
     return 0;
 
+  bool sync = !vlib_thread_is_main_w_barrier ();
+  vlib_main_t *vm = vlib_get_main ();
+  if (sync)
+    vlib_worker_thread_barrier_sync (vm);
   if (!dm->workers)
     vec_validate_aligned (dm->workers, vlib_num_workers (), CLIB_CACHE_LINE_BYTES);
   u32 owners = clib_min (capacity, clib_max (1u, vlib_num_workers ()));
   int rv = dns_channels_configure (owners, resolvers, datagrams, changed);
   if (rv)
-    return rv;
+    goto done;
   dns_intercept_flush (changed);
   for (u32 i = 0; i < clib_max (dm->owners, owners); i++)
     {
@@ -205,14 +225,14 @@ dns_configure_policy (dns_resolver_t *resolvers, u32 capacity, dns_policy_t *pol
 	dm->resolvers[i] = resolvers[i];
 	resolvers[i].endpoints = 0;
       }
-  dns_policy_free (&dns_policy);
-  dns_policy = *policy;
-  *policy = (dns_policy_t){};
-  dns_policy_published ();
+  dns_policy_publish (policy);
   dm->owners = owners;
   dm->capacity = capacity;
   dm->datagrams = datagrams;
-  return 0;
+done:
+  if (sync)
+    vlib_worker_thread_barrier_release (vm);
+  return rv;
 }
 
 VLIB_PLUGIN_REGISTER () = {

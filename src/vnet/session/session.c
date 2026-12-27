@@ -1009,7 +1009,9 @@ session_stream_connect_notify (transport_connection_t * tc,
   /*
    * Cleanup half-open table
    */
-  session_lookup_del_half_open (tc);
+  bool lookup = !(tc->flags & TRANSPORT_CONNECTION_F_NO_LOOKUP);
+  if (lookup)
+    session_lookup_del_half_open (tc);
 
   ho = ho_session_get (tc->s_index);
   session_set_state (ho, SESSION_STATE_TRANSPORT_CLOSED);
@@ -1048,11 +1050,13 @@ session_stream_connect_notify (transport_connection_t * tc,
 
   s = session_get (new_si, new_ti);
   session_set_state (s, SESSION_STATE_READY);
-  session_lookup_add_connection (tc, session_handle (s));
+  if (lookup)
+    session_lookup_add_connection (tc, session_handle (s));
 
   if (app_worker_connect_notify (app_wrk, s, SESSION_E_NONE, opaque))
     {
-      session_lookup_del_connection (tc);
+      if (lookup)
+	session_lookup_del_connection (tc);
       /* Avoid notifying app about rejected session cleanup */
       s = session_get (new_si, new_ti);
       segment_manager_dealloc_fifos (s->rx_fifo, s->tx_fifo);
@@ -2587,7 +2591,7 @@ session_main_init (vlib_main_t * vm)
   smm->no_adaptive = 0;
   smm->max_app_events = 128;
   smm->cl_closes.by_listener = hash_create (0, sizeof (uword));
-  smm->last_transport_proto_type = TRANSPORT_PROTO_HTTP;
+  smm->last_transport_proto_type = TRANSPORT_PROTO_FIRST_DYNAMIC - 1;
   smm->port_allocator_min_src_port = 1024;
   smm->port_allocator_max_src_port = 65535;
 

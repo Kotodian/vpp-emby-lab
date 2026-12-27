@@ -240,9 +240,9 @@ __clib_export void transport_fifos_init_ooo (transport_connection_t *tc);
 __clib_export void transport_register_protocol (transport_proto_t transport_proto,
 						const transport_proto_vft_t *vft,
 						fib_protocol_t fib_proto, u32 output_node);
-transport_proto_t
-transport_register_new_protocol (const transport_proto_vft_t * vft,
-				 fib_protocol_t fib_proto, u32 output_node);
+__clib_export transport_proto_t transport_register_new_protocol (const transport_proto_vft_t *vft,
+								 fib_protocol_t fib_proto,
+								 u32 output_node);
 const transport_proto_vft_t *transport_protocol_get_vft (transport_proto_t tp);
 void transport_update_time (clib_time_type_t time_now, u8 thread_index);
 

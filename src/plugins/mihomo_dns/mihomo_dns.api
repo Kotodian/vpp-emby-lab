@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-option version = "0.3.0";
+option version = "0.4.0";
 import "vnet/ip/ip_types.api";
 
 /** Enable VPP Session first. Configure a unicast IPv4 server (UDP/53, table 0), 1..4096 names
@@ -46,6 +46,8 @@ autoreply define mihomo_dns_upstream
   u32 timeout_ms;
 };
 
+/** TCP, DoT and DoH can select an existing IPv4 policy table or a
+    named group. Zero table and empty group use the default direct path. */
 typedef mihomo_dns_endpoint
 {
   vl_api_mihomo_dns_transport_t transport;
@@ -53,6 +55,8 @@ typedef mihomo_dns_endpoint
   u16 port;
   string hostname[254];
   string path[256];
+  u32 table_id;
+  string group[128];
 };
 
 /** Atomically replace the upstream list with 1..8 distinct endpoints.
@@ -110,7 +114,7 @@ define mihomo_dns_resolver_details
 };
 
 /** Kinds 1 exact, 2 suffix including apex, 3 subdomains, 4 one child
-    label, 5 IPv4 fallback filter. Patterns omit wildcard prefixes.
+    label, 5 IPv4 fallback filter, 6 keyword, 7 regex. Patterns omit wildcard prefixes.
     First matching policy wins. Filters apply only to unmatched normal
     queries. A domain filter routes straight to the fallback group. */
 typedef mihomo_dns_policy_rule
@@ -133,7 +137,35 @@ autoreply define mihomo_dns_geo_append
   vl_api_ip4_prefix_t prefixes[count];
 };
 
-/** Atomic resolver and policy replacement. Up to 96 rules. Zero
+/** Stage after geo_append. Pages contain up to 96 rules, 131072 total.
+    Offset zero restarts rules. An empty first page cancels the upload. */
+autoreply define mihomo_dns_rules_append
+{
+  u32 client_index;
+  u32 context;
+  u32 offset;
+  u16 count;
+  vl_api_mihomo_dns_policy_rule_t rules[count];
+};
+
+/** Page the snapshot opened by policy_get. Publication invalidates reads. */
+define mihomo_dns_rules_get
+{
+  u32 client_index;
+  u32 context;
+  u32 offset;
+};
+
+define mihomo_dns_rules_get_reply
+{
+  u32 context;
+  i32 retval;
+  u16 count;
+  vl_api_mihomo_dns_policy_rule_t rules[count];
+};
+
+/** Atomic resolver and policy replacement. Up to 96 inline rules or
+    staged_count paged rules with zero inline count. Zero
     direct_id or fallback_id disables that role. Nonzero geo_count
     consumes this client's staged prefixes and selects fallback when
     any primary A answer is outside that set. Zero clears the set. */
@@ -149,6 +181,7 @@ autoreply define mihomo_dns_policy_replace
   u32 geo_count;
   u8 endpoint_count;
   vl_api_mihomo_dns_resolver_endpoint_t endpoints[64];
+  u32 staged_count;
   u16 count;
   vl_api_mihomo_dns_policy_rule_t rules[count];
 };
@@ -171,6 +204,7 @@ define mihomo_dns_policy_get_reply
   u32 geo_count;
   u8 endpoint_count;
   vl_api_mihomo_dns_resolver_endpoint_t endpoints[64];
+  u32 staged_count;
   u16 count;
   vl_api_mihomo_dns_policy_rule_t rules[count];
 };

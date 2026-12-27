@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo/mihomo.h>
+#include <mihomo/policy/domain.h>
+#include <mihomo/dpo/forward.h>
+#include <vnet/fib/ip4_fib.h>
+#include <arpa/inet.h>
 #include <vnet/dpo/drop_dpo.h>
 #include <vnet/dpo/lookup_dpo.h>
 
@@ -65,5 +69,55 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action)
   ob->action = action;
   dpo_stack (mm->group_type, DPO_PROTO_IP4, &ob->dpo, &parent);
   dpo_reset (&parent);
+  return 0;
+}
+
+/* Resolve on the connect thread, after any intervening group replacement.
+   Configuration checks never advance a load-balancer cursor. A zero
+   outbound on success selects the native Session TCP path. */
+__clib_export int
+mihomo_dns_route (u32 table_id, const u8 *name, ip4_address_t address, u16 port,
+		  const char *hostname, u32 *outbound)
+{
+  index_t group;
+  if (table_id)
+    {
+      u32 fib = fib_table_find (FIB_PROTOCOL_IP4, table_id);
+      if (fib == INDEX_INVALID)
+	return VNET_API_ERROR_NO_SUCH_FIB;
+      domain_policy_t *policy = domain_policy_get (fib);
+      index_t rule;
+      if (policy)
+	{
+	  ip4_address_t literal;
+	  const char *host =
+	    hostname[0] && inet_pton (AF_INET, hostname, &literal) != 1 ? hostname : 0;
+	  rule = domain_rule (policy, domain_evaluate_tcp (policy, address, port, host));
+	}
+      else
+	{
+	  u32 lb = ip4_fib_forwarding_lookup (fib, &address);
+	  const dpo_id_t *dpo = load_balance_get_bucket (lb, 0);
+	  rule = dpo->dpoi_type == mihomo_main.rule_type ? dpo->dpoi_index : INDEX_INVALID;
+	}
+      if (rule == INDEX_INVALID)
+	return VNET_API_ERROR_NO_SUCH_ENTRY;
+      group = mihomo_rule_next (rule)->dpoi_index;
+    }
+  else
+    {
+      int rv = domain_target_group (name, &group);
+      if (rv)
+	return rv;
+    }
+  if (!outbound)
+    return 0;
+  index_t selected = mihomo_group_pick (group, address, true, false);
+  if (selected == INDEX_INVALID)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  mihomo_outbound_t *ob = mihomo_outbound_get (selected);
+  if (ob->action == MIHOMO_ACTION_REJECT)
+    return VNET_API_ERROR_INVALID_VALUE;
+  *outbound = ob->action == MIHOMO_ACTION_DIRECT ? 0 : ob->dpo.dpoi_index;
   return 0;
 }

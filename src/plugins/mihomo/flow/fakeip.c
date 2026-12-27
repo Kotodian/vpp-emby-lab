@@ -28,6 +28,7 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
   pending_t *requests;
+  u64 *nested_matches;
   sniff_waiter_t *sniffers;
   u16 *heads;
   u16 ready;
@@ -88,6 +89,7 @@ mihomo_fakeip_prepare (void)
     {
       _pool_init_fixed ((void **) &worker->requests, sizeof (pending_t), VLIB_FRAME_SIZE,
 			CLIB_CACHE_LINE_BYTES);
+      vec_validate_aligned (worker->nested_matches, VLIB_FRAME_SIZE - 1, CLIB_CACHE_LINE_BYTES);
       vec_validate_aligned (worker->heads, DNS_MAX_CAPACITY - 1, CLIB_CACHE_LINE_BYTES);
     }
 }
@@ -485,7 +487,7 @@ finish_lookup (vlib_buffer_t *b, u32 index, domain_policy_t *policy, u32 rank, i
 
 static bool
 queue_resolution (vlib_main_t *vm, u32 index, mihomo_fakeip_binding_t *binding, u32 rank,
-		  u8 resolver_id, mihomo_dns_result_t *result, u32 slot, u32 buffer)
+		  u8 resolver_id, mihomo_dns_result_t *result, u32 slot, u32 buffer, u64 matches)
 {
   worker_t *worker = &workers[vm->thread_index];
   if (pool_elts (worker->requests) >= VLIB_FRAME_SIZE)
@@ -501,6 +503,7 @@ queue_resolution (vlib_main_t *vm, u32 index, mihomo_fakeip_binding_t *binding, 
   p->buffer = buffer;
   p->resolver = resolver_id;
   p->rank = rank;
+  worker->nested_matches[p - worker->requests] = matches;
   p->cancelled = false;
   link_waiter (worker, p, slot);
   return true;
@@ -511,7 +514,7 @@ finish_sniff (u32 index, domain_policy_t *policy, u32 rank, ip4_address_t real, 
 {
   if (real.as_u32 && mihomo_fakeip_conflict (policy->fib, real, 32))
     return -1;
-  if (real.as_u32 && (!mapped || policy->first_ip < rank))
+  if (!policy->ends && real.as_u32 && (!mapped || policy->first_ip < rank))
     {
       u32 ip = domain_ip_rank (policy, real, mapped);
       rank = clib_min (rank, ip);
@@ -544,9 +547,13 @@ mihomo_sniff_decide (u32 index, const char *host, const char *destination, ip4_a
     return -1;
   mihomo_sniff_unlink (index, session->owning_thread_index);
   bool mapped = mihomo_fakeip_bound (index);
-  u32 rank = domain_lookup (policy, host && host[0] ? host : destination);
+  const char *name = host && host[0] ? host : destination;
+  u32 best = domain_lookup (policy, name);
+  u64 matches = domain_nested_matches (policy, name);
+  u32 rank =
+    policy->ends ? domain_evaluate (policy, index, best, matches, *dst, mapped, !mapped) : best;
   index_t rule = domain_rule (policy, rank);
-  if (rule == INDEX_INVALID)
+  if (rank != ~0 && rule == INDEX_INVALID)
     return -1;
   if (!mapped)
     return finish_sniff (index, policy, rank, *dst, false);
@@ -554,7 +561,7 @@ mihomo_sniff_decide (u32 index, const char *host, const char *destination, ip4_a
   if (!destination || !mihomo_main.session_decided || !mihomo_fakeip_enabled (policy->fib))
     return -1;
   dst->as_u32 = 0;
-  if (policy->first_ip < rank ||
+  if (rank == ~0 || policy->first_ip < rank ||
       mihomo_outbound_get (mihomo_rule_pick (rule, binding->fake, false))->action ==
 	MIHOMO_ACTION_DIRECT)
     {
@@ -564,14 +571,16 @@ mihomo_sniff_decide (u32 index, const char *host, const char *destination, ip4_a
       if (!mihomo_main.dns_resolve_slot (vm, binding->resolver_id, destination, &result, &slot))
 	{
 	  if (result.state == MIHOMO_DNS_STATE_PENDING)
-	    return queue_resolution (vm, index, binding, rank, binding->resolver_id, &result, slot,
-				     ~0) ?
+	    return queue_resolution (vm, index, binding, best, binding->resolver_id, &result, slot,
+				     ~0, matches) ?
 		     -2 :
 		     -1;
 	  if (result.state == MIHOMO_DNS_STATE_READY)
 	    *dst = result.address;
 	}
     }
+  if (rank == ~0 && policy->ends)
+    rank = domain_evaluate (policy, index, best, matches, *dst, true, true);
   return finish_sniff (index, policy, rank, *dst, true);
 }
 
@@ -580,15 +589,26 @@ resolve_mapping (vlib_main_t *vm, vlib_buffer_t *b, u32 index, mihomo_fakeip_res
 		 domain_policy_t *policy, u32 rank)
 {
   mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
+  u64 matches = 0;
   if (policy)
     {
-      index_t rule = domain_rule (policy, rank);
-      if (rule == INDEX_INVALID)
-	return MIHOMO_NEXT_DROP;
-      if (rank < policy->first_ip &&
-	  mihomo_outbound_get (mihomo_rule_pick (rule, binding->fake, false))->action !=
-	    MIHOMO_ACTION_DIRECT)
-	return resume_rule (b, index, rule, (ip4_address_t){ 0 });
+      u32 decision = rank;
+      if (policy->ends)
+	{
+	  matches = domain_nested_matches (policy, mapping->name);
+	  decision =
+	    domain_evaluate (policy, index, rank, matches, (ip4_address_t){ 0 }, true, false);
+	}
+      if (decision != ~0)
+	{
+	  index_t rule = domain_rule (policy, decision);
+	  if (rule == INDEX_INVALID)
+	    return MIHOMO_NEXT_DROP;
+	  if (decision < policy->first_ip &&
+	      mihomo_outbound_get (mihomo_rule_pick (rule, binding->fake, false))->action !=
+		MIHOMO_ACTION_DIRECT)
+	    return resume_rule (b, index, rule, (ip4_address_t){ 0 });
+	}
     }
   mihomo_dns_result_t result = { 0 };
   u32 slot;
@@ -597,11 +617,13 @@ resolve_mapping (vlib_main_t *vm, vlib_buffer_t *b, u32 index, mihomo_fakeip_res
     {
       ip4_address_t real =
 	!rv && result.state == MIHOMO_DNS_STATE_READY ? result.address : (ip4_address_t){ 0 };
+      if (policy && policy->ends)
+	rank = domain_evaluate (policy, index, rank, matches, real, true, true);
       return finish_lookup (b, index, policy, rank, real);
     }
 
   return queue_resolution (vm, index, binding, rank, mapping->resolver_id, &result, slot,
-			   vlib_get_buffer_index (vm, b)) ?
+			   vlib_get_buffer_index (vm, b), matches) ?
 	   MIHOMO_HELD :
 	   MIHOMO_NEXT_DROP;
 }
@@ -647,7 +669,7 @@ mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t 
   domain_policy_t *policy = domain_policy_get (fib);
   if (policy)
     {
-      if (mihomo_should_sniff (policy, ip, true))
+      if (mihomo_should_sniff (policy, index, ip, true))
 	{
 	  mihomo_sniff_wait (index, fib);
 	  return forward (vm, node, b, index);
@@ -722,6 +744,9 @@ VLIB_NODE_FN (mihomo_fakeip_sched_node)
       domain_policy_t *policy = domain_policy_get (fib);
       u32 rank = p->rank;
       ip4_address_t real = (i32) (p->deadline_ms - now_ms) > 0 ? p->address : (ip4_address_t){ 0 };
+      if (!p->cancelled && policy && policy->ends)
+	rank = domain_evaluate (policy, index, rank, worker->nested_matches[p - worker->requests],
+				real, true, true);
       if (p->buffer == ~0)
 	{
 	  int result = -1;

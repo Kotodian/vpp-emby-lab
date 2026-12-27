@@ -23,6 +23,8 @@ typedef struct
   dns_transport_t transport;
   u16 port;
   char hostname[254], path[256];
+  u32 table_id;
+  u8 group[128];
 } dns_endpoint_t;
 
 typedef struct
@@ -127,6 +129,9 @@ typedef struct
   u16 msg_id_base, fakeip_msg_id_base;
   bool datagrams;
   u32 capacity, owners;
+  int (*route) (u32 table_id, const u8 *group, ip4_address_t address, u16 port,
+		const char *hostname, u32 *outbound);
+  u32 (*stream_proto) (void);
   mihomo_dns_slot_done_fn *slot_done;
   mihomo_dns_slots_flush_fn *slots_flush;
   int (*fakeip_route) (bool add, u32 table, ip4_address_t base, u8 len);

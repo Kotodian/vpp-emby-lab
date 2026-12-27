@@ -24,6 +24,7 @@ add_vpp_plugin(mihomo
   policy/outbound.c
   policy/fib.c
   policy/domain.c
+  policy/logic.c
   policy/ruleset.c
   dpo/group.c
   dpo/rule.c

@@ -14,7 +14,14 @@ enum
   DOMAIN_REGEX,
   DOMAIN_IP,
   DOMAIN_NO_RESOLVE,
-  DOMAIN_MATCH
+  DOMAIN_MATCH,
+  DOMAIN_NETWORK,
+  DOMAIN_DST_PORT,
+  DOMAIN_SRC_PORT,
+  DOMAIN_AND,
+  DOMAIN_OR,
+  DOMAIN_NOT,
+  DOMAIN_IP_SET,
 };
 
 typedef vl_api_mihomo_domain_key_t domain_key_t;
@@ -57,6 +64,11 @@ STATIC_ASSERT_SIZEOF (domain_slot_t, 16);
 
 typedef struct
 {
+  u32 first, last;
+} domain_ip_range_t;
+
+typedef struct
+{
   CLIB_CACHE_LINE_ALIGN_MARK (cache0);
   u32 *rank;
   dpo_id_t *rules;
@@ -67,6 +79,8 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cache1);
   uword *ip_ranks;
   u64 charge;
+  u32 *ends, *roots, *nested;
+  domain_ip_range_t *ranges;
 } domain_policy_t;
 
 STATIC_ASSERT_SIZEOF (domain_table_t, CLIB_CACHE_LINE_BYTES);
@@ -85,6 +99,11 @@ domain_policy_get (u32 fib)
   return pool_elt_at_index (domain_policies, domain_by_fib[fib] - 1);
 }
 
+int domain_prepare_logic (domain_policy_t *p, domain_table_t *t);
+u64 domain_nested_matches (domain_policy_t *p, const char *name);
+u32 domain_evaluate (domain_policy_t *p, u32 index, u32 best, u64 matches, ip4_address_t address,
+		     bool mapped, bool resolved);
+u32 domain_evaluate_tcp (domain_policy_t *p, ip4_address_t address, u16 dst_port, const char *name);
 int domain_table_replace (u32 id, domain_key_t *keys, u32 count);
 int domain_policy_replace (u32 id, u32 table_id, domain_entry_t *entries, u32 count);
 static_always_inline u32
@@ -106,7 +125,7 @@ domain_rule (domain_policy_t *p, u32 rank)
 }
 
 static_always_inline bool
-mihomo_should_sniff (domain_policy_t *p, ip4_header_t *ip, bool mapped)
+mihomo_should_sniff (domain_policy_t *p, u32 index, ip4_header_t *ip, bool mapped)
 {
   if (ip->protocol != IP_PROTOCOL_TCP || !mihomo_main.sniff_enabled ||
       p->first_domain >= p->fallback)
@@ -114,6 +133,12 @@ mihomo_should_sniff (domain_policy_t *p, ip4_header_t *ip, bool mapped)
   tcp_header_t *tcp = ip4_next_header (ip);
   if (!mihomo_main.sniff_enabled (clib_net_to_host_u16 (tcp->dst_port), mapped))
     return false;
+  /* A terminal rule before the first domain predicate can decide the
+     SYN without accepting a stream. Pending DNS still needs the name. */
+  if (p->ends)
+    return !vec_len (p->roots) || p->roots[0] >= p->first_domain ||
+	   domain_evaluate (p, index, p->first_domain, 0, ip->dst_address, mapped, !mapped) >=
+	     p->first_domain;
   return mapped || p->first_domain < domain_ip_rank (p, ip->dst_address, false);
 }
 
@@ -142,7 +167,20 @@ int ruleset_get (vl_api_mihomo_ruleset_get_t *mp, vl_api_mihomo_ruleset_get_repl
 #define RULESET_DOMAIN_BYTES (400ULL + 2 * sizeof (vlib_counter_t) * vlib_num_workers ())
 #define RULESET_POLICY_BYTES 32ULL
 #define RULESET_ACTION_BYTES 128ULL
-#define RULESET_FIB_BYTES    768ULL
+
+/* Nested predicates have no forwarding DPO. Reserve space for a range
+   and vector growth for IP set members. */
+static_always_inline u64
+domain_slot_charge (const domain_slot_t *slot)
+{
+  if (slot->group != INDEX_INVALID)
+    return RULESET_ACTION_BYTES;
+  if (slot->kind == DOMAIN_IP || slot->kind == DOMAIN_NO_RESOLVE)
+    return 2 * sizeof (domain_ip_range_t);
+  return 0;
+}
+
+#define RULESET_FIB_BYTES 768ULL
 int ruleset_check_budget (u64 replaced, u64 next, u64 temporary);
 int ruleset_check_publish (u64 replaced, u64 next, u64 temporary, domain_table_t *old,
 			   domain_table_t *table);

@@ -624,7 +624,7 @@ tls_session_connected_callback (u32 tls_app_index, u32 ho_ctx_index,
       return reject ? -1 : 0;
     }
 
-  if (session_get_transport_proto (tls_session) == TRANSPORT_PROTO_TCP)
+  if (session_get_transport_proto (tls_session) != TRANSPORT_PROTO_UDP)
     return tls_session_connected_cb (tls_app_index, ho_ctx_index, tls_session,
 				     err);
   else
@@ -822,8 +822,22 @@ tls_connect (transport_endpoint_cfg_t * tep)
 
   clib_memcpy_fast (&cargs->sep, sep, sizeof (session_endpoint_t));
   cargs->sep.transport_proto = TRANSPORT_PROTO_TCP;
-  /* Borrow the endpoint extensions only for the synchronous TCP open. */
-  if (ctx->connect_deadline)
+  /* Borrow endpoint extensions only for the synchronous lower-layer open. */
+  transport_endpt_ext_cfg_t *lower =
+    session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_STREAM);
+  if (lower)
+    {
+      u32 proto = lower->len == sizeof (lower->stream) ? lower->stream.protocol : ~0u;
+      if (proto < TRANSPORT_PROTO_FIRST_DYNAMIC || proto >= vec_len (tp_vfts) ||
+	  !tp_vfts[proto].connect ||
+	  tp_vfts[proto].transport_options.service_type != TRANSPORT_SERVICE_VC)
+	{
+	  tls_ctx_half_open_free (ctx_index);
+	  return SESSION_E_INVALID;
+	}
+      cargs->sep.transport_proto = proto;
+    }
+  if (lower || ctx->connect_deadline)
     cargs->sep_ext.ext_cfgs = sep->ext_cfgs;
   cargs->app_index = tm->app_index;
   cargs->api_context = ctx_index;
@@ -834,7 +848,7 @@ tls_connect (transport_endpoint_cfg_t * tep)
       return rv;
     }
 
-  /* Track half-open tcp session in case we need to clean it up */
+  /* Track the lower half-open session for cancellation */
   ctx->tls_session_handle = cargs->sh;
 
   TLS_DBG (1, "New connect request %u engine %d", ctx_index, engine_type);

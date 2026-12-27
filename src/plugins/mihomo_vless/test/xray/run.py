@@ -49,7 +49,7 @@ api-segment {{ prefix {root.name} }}
 socksvr {{ socket-name {sock} }}
 statseg {{ socket-name {root}/stats.sock }}
 buffers {{ page-size 4K }}
-plugins {{ path {plugins} plugin default {{ disable }} {enabled} }}
+plugins {{ path {plugins}:{build}/dns-test-plugins plugin default {{ disable }} {enabled} }}
 dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {root.name} }}
 sfdp {{ sessions-log2 10 tenants-log2 4 sessions-per-thread-cache-log2 1
        eviction-sessions-margin 0 timer-interval 0.02 }}

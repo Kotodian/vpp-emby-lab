@@ -43,7 +43,8 @@ add_endpoint (dns_resolver_t *resolver, const vl_api_mihomo_dns_endpoint_t *src,
   if (vec_len (resolver->endpoints) == DNS_MAX_UPSTREAMS ||
       (resolver->endpoints && resolver->timeout_ms != timeout) ||
       !valid_string (src->hostname, sizeof (src->hostname)) ||
-      !valid_string (src->path, sizeof (src->path)))
+      !valid_string (src->path, sizeof (src->path)) ||
+      !valid_string (src->group, sizeof (src->group)) || (src->table_id && src->group[0]))
     return false;
   dns_endpoint_t *ep;
   vec_add2 (resolver->endpoints, ep, 1);
@@ -51,6 +52,8 @@ add_endpoint (dns_resolver_t *resolver, const vl_api_mihomo_dns_endpoint_t *src,
   ip4_address_decode (src->server, &ep->server);
   ep->transport = (dns_transport_t) src->transport;
   ep->port = src->port;
+  ep->table_id = src->table_id;
+  clib_memcpy (ep->group, src->group, sizeof (ep->group));
   clib_memcpy (ep->hostname, src->hostname, sizeof (ep->hostname));
   clib_memcpy (ep->path, src->path, sizeof (ep->path));
   return true;
@@ -61,6 +64,8 @@ encode_endpoint (const dns_endpoint_t *ep, vl_api_mihomo_dns_endpoint_t *dst)
 {
   dst->transport = (vl_api_mihomo_dns_transport_t) ep->transport;
   dst->port = ep->port;
+  dst->table_id = ep->table_id;
+  clib_memcpy (dst->group, ep->group, sizeof (ep->group));
   ip4_address_encode (&ep->server, dst->server);
   clib_memcpy (dst->hostname, ep->hostname, sizeof (ep->hostname));
   clib_memcpy (dst->path, ep->path, sizeof (ep->path));
@@ -123,6 +128,31 @@ vl_api_mihomo_dns_policy_replace_t_handler (vl_api_mihomo_dns_policy_replace_t *
 }
 
 static void
+vl_api_mihomo_dns_rules_append_t_handler (vl_api_mihomo_dns_rules_append_t *mp)
+{
+  vl_api_mihomo_dns_rules_append_reply_t *rmp;
+  int rv = dns_rules_append (mp);
+  REPLY_MACRO_END (VL_API_MIHOMO_DNS_RULES_APPEND_REPLY);
+}
+
+static void
+vl_api_mihomo_dns_rules_get_t_handler (vl_api_mihomo_dns_rules_get_t *mp)
+{
+  vl_api_mihomo_dns_rules_get_reply_t *rmp;
+  u32 total = vec_len (dns_policy.rules);
+  int rv = !hash_get (dns_geo_readers, mp->client_index) || mp->offset > total ?
+	     VNET_API_ERROR_INVALID_VALUE :
+	     0;
+  u32 count = rv ? 0 : clib_min (total - mp->offset, DNS_POLICY_PAGE);
+  u32 bytes = count * sizeof (rmp->rules[0]);
+  REPLY_MACRO3_END (VL_API_MIHOMO_DNS_RULES_GET_REPLY, bytes, ({
+		      rmp->count = count;
+		      if (bytes)
+			clib_memcpy_fast (rmp->rules, dns_policy.rules + mp->offset, bytes);
+		    }));
+}
+
+static void
 vl_api_mihomo_dns_geo_append_t_handler (vl_api_mihomo_dns_geo_append_t *mp)
 {
   vl_api_mihomo_dns_geo_append_reply_t *rmp;
@@ -170,7 +200,9 @@ encode_policy (vl_api_mihomo_dns_policy_get_reply_t *rmp)
 	  encode_endpoint (ep, &item->endpoint);
 	}
     }
-  rmp->count = vec_len (dns_policy.rules);
+  u32 count = vec_len (dns_policy.rules);
+  rmp->staged_count = count > DNS_POLICY_PAGE ? count : 0;
+  rmp->count = rmp->staged_count ? 0 : count;
   if (rmp->count)
     clib_memcpy_fast (rmp->rules, dns_policy.rules, vec_bytes (dns_policy.rules));
 }
@@ -179,10 +211,11 @@ static void
 vl_api_mihomo_dns_policy_get_t_handler (vl_api_mihomo_dns_policy_get_t *mp)
 {
   vl_api_mihomo_dns_policy_get_reply_t *rmp;
-  if (vec_len (dns_policy.geo))
+  bool paged = vec_len (dns_policy.rules) > DNS_POLICY_PAGE;
+  if (paged || vec_len (dns_policy.geo))
     hash_set (dns_geo_readers, mp->client_index, 1);
   int rv = 0;
-  REPLY_MACRO3_END (VL_API_MIHOMO_DNS_POLICY_GET_REPLY, vec_bytes (dns_policy.rules),
+  REPLY_MACRO3_END (VL_API_MIHOMO_DNS_POLICY_GET_REPLY, paged ? 0 : vec_bytes (dns_policy.rules),
 		    ({ encode_policy (rmp); }));
 }
 
@@ -263,8 +296,9 @@ mihomo_dns_api_init (vlib_main_t *vm)
 {
   mihomo_dns_main.msg_id_base = setup_message_id_table ();
   const u16 messages[] = { VL_API_MIHOMO_DNS_RESOLVER_DUMP, VL_API_MIHOMO_DNS_INTERCEPT_DUMP,
-			   VL_API_MIHOMO_DNS_POLICY_GET, VL_API_MIHOMO_DNS_GEO_GET,
-			   VL_API_MIHOMO_DNS_GEO_APPEND };
+			   VL_API_MIHOMO_DNS_POLICY_GET,    VL_API_MIHOMO_DNS_POLICY_REPLACE,
+			   VL_API_MIHOMO_DNS_GEO_GET,	    VL_API_MIHOMO_DNS_GEO_APPEND,
+			   VL_API_MIHOMO_DNS_RULES_APPEND,  VL_API_MIHOMO_DNS_RULES_GET };
   for (u32 i = 0; i < ARRAY_LEN (messages); i++)
     vl_api_set_msg_thread_safe (vlibapi_get_main (), mihomo_dns_main.msg_id_base + messages[i], 1);
   return 0;

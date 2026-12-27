@@ -252,17 +252,30 @@ mihomo_fakeip_lookup (u32 table_id, ip4_address_t address, mihomo_fakeip_result_
 static bool
 matches (const char *name, const char *pattern)
 {
-  bool plus = pattern[0] == '+';
-  bool wildcard = pattern[0] == '*';
-  if (plus || wildcard)
-    pattern++;
-  if (*pattern != '.')
-    return !strcasecmp (name, pattern);
-  if (plus && !strcasecmp (name, pattern + 1))
-    return true;
-  int offset = (int) strlen (name) - (int) strlen (pattern);
-  return offset > 0 && !strcasecmp (name + offset, pattern) &&
-	 (!wildcard || !memchr (name, '.', offset));
+  bool inclusive = pattern[0] == '+';
+  bool suffix = inclusive || pattern[0] == '.';
+  pattern += inclusive ? 2 : suffix;
+  const char *end = name + strlen (name);
+  const char *last = pattern + strlen (pattern);
+  /* Match right to left so each '*' consumes exactly one nonempty label. */
+  while (true)
+    {
+      const char *label = end;
+      const char *part = last;
+      while (label > name && label[-1] != '.')
+	label--;
+      while (part > pattern && part[-1] != '.')
+	part--;
+      if (end == label ||
+	  (*part != '*' && (end - label != last - part || strncasecmp (label, part, last - part))))
+	return false;
+      if (part == pattern)
+	return label == name ? inclusive || !suffix : suffix;
+      if (label == name)
+	return false;
+      end = label - 1;
+      last = part - 1;
+    }
 }
 
 static bool
@@ -497,7 +510,7 @@ valid_filter (const u8 *pattern)
     if (pattern[i])
       return false;
   u32 start = 0;
-  if (*pattern == '+' || *pattern == '*')
+  if (*pattern == '+')
     {
       if (pattern[1] != '.')
 	return false;
@@ -516,6 +529,8 @@ valid_filter (const u8 *pattern)
 	    return false;
 	  start = i + 1;
 	}
+      else if (c == '*' && i == start && (!pattern[i + 1] || pattern[i + 1] == '.'))
+	continue;
       else if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') &&
 	       c != '-')
 	return false;

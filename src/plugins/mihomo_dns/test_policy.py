@@ -142,7 +142,55 @@ def check_policy(client, root, workers, probe):
     respond(4)
     wait_for(lambda: lookup("outside.test", poll=True).state == 2)
     assert sum(probe.values("fallback_queries")) == 7
+    page = [dict(kind=1, resolver_id=3, pattern=f"host{i}.test") for i in range(96)]
+    tail = [
+        dict(kind=6, resolver_id=5, pattern="a.b"),
+        dict(kind=7, resolver_id=3, pattern=r"^node[0-9]+\.test$"),
+        dict(kind=2, resolver_id=4, pattern="test"),
+    ]
+
+    def publish():
+        return api.mihomo_dns_policy_replace(
+            capacity=64,
+            normal_id=1,
+            direct_id=2,
+            direct_follow=True,
+            endpoint_count=6,
+            endpoints=endpoints,
+            staged_count=99,
+            count=0,
+            rules=[],
+        ).retval
+
+    def stage():
+        assert not api.mihomo_dns_rules_append(offset=0, count=96, rules=page).retval
+        assert not api.mihomo_dns_rules_append(offset=96, count=3, rules=tail).retval
+
+    stage()
+    result = publish()
+    patterns = result != -126  # VNET_API_ERROR_UNSUPPORTED without Hyperscan
+    if not patterns:
+        assert api.mihomo_dns_policy_get().count == len(rules)
+        tail[0] = dict(kind=1, resolver_id=5, pattern="a.b.test")
+        tail[1] = dict(kind=1, resolver_id=3, pattern="node42.test")
+        stage()
+        result = publish()
+    assert result == 0, result
+    assert api.mihomo_dns_rules_get(offset=0).retval < 0
+    snap = api.mihomo_dns_policy_get()
+    assert snap.staged_count == 99 and snap.count == 0
+    assert api.mihomo_dns_rules_get(offset=96).count == 3
+    verify("host95.test", 1, 3)
+    verify("a.b.test", 2, 5)
+    verify("axb.test", 1, 4)
+    verify("node42.test", 1, 3)
+    previous = tail[1]["pattern"]
+    tail[1] = dict(kind=7, resolver_id=3, pattern="[")
+    stage()
+    assert publish() < 0
+    assert api.mihomo_dns_rules_get(offset=96).rules[1].pattern == previous
     assert not api.mihomo_dns_config(enable=False).retval
+    assert api.mihomo_dns_rules_get(offset=0).retval < 0
     assert gauge("geo-prefixes") == 0
     assert api.mihomo_dns_policy_get().count == 0
     assert probe.stats().pending == probe.stats().in_use == 0

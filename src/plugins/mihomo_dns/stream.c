@@ -443,6 +443,27 @@ dial (exchange_t *x)
       if (ep->transport == DNS_UPSTREAM_DOH)
 	c->alpn_protos[1] = TLS_ALPN_PROTO_HTTP_1_1;
     }
+  if (ep->table_id || ep->group[0])
+    {
+      u32 outbound = 0;
+      if (mihomo_dns_main.route (ep->table_id, ep->group, ep->server, ep->port, ep->hostname,
+				 &outbound))
+	{
+	  session_endpoint_free_ext_cfgs (&a.sep_ext);
+	  finish (x, false);
+	  return;
+	}
+      if (outbound)
+	{
+	  u32 proto = mihomo_dns_main.stream_proto ();
+	  ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_STREAM,
+					      sizeof (transport_endpt_stream_cfg_t));
+	  ext->stream.protocol = proto;
+	  ext->stream.context = outbound;
+	  if (x->protocol == TRANSPORT_PROTO_TCP)
+	    a.sep.transport_proto = proto;
+	}
+    }
   ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE,
 				      sizeof (u32));
   ext->opaque = (u32) (u64) (x->deadline * 1000);

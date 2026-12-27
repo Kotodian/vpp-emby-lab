@@ -330,7 +330,9 @@ def exercise(api, root, mode, worker, fault, probe):
         settings["hostname"] = "wrong.example" if fault == "hostname" else HOST
     if fault == "failover":
         cli("set ip neighbor pg0 192.0.2.3 02:00:00:00:02:03 static")
-        primary = dict(server="192.0.2.3", transport=4, hostname=HOST)
+        # Keep failover covered on builds with only the TCP/TLS transports.
+        quic = any(root.parent.glob("lib*/**/vpp_plugins/quic_quicly_plugin.so"))
+        primary = dict(server="192.0.2.3", transport=4 if quic else 2, hostname=HOST)
         backup = dict(server=SERVER, transport=3, hostname=HOST)
 
         def grouped(port, count=1):
@@ -351,6 +353,7 @@ def exercise(api, root, mode, worker, fault, probe):
             )
 
         result = grouped(53)
+        assert result.retval == 0, result
         cfg = api.mihomo_dns_resolver_dump()[2]
         assert (
             cfg.item.endpoint.path == "/dns-query"

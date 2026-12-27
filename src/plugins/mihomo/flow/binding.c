@@ -159,7 +159,7 @@ VLIB_NODE_FN (mihomo_output_node)
 	  /* Never dereference a selection carried across a worker queue.
 	     Handed-off packets use only the owner's existing binding. */
 	  if (metadata->ingress_thread != vm->thread_index ||
-	      pool_is_free_index (mihomo_main.outbounds, metadata->selected))
+	      pool_is_free_index (mihomo_main.groups, metadata->selected))
 	    goto invalid;
 	  ip4_header_t *ip = vlib_buffer_get_current (b);
 	  domain_policy_t *policy = 0;
@@ -174,7 +174,7 @@ VLIB_NODE_FN (mihomo_output_node)
 	      nexts[i] = mihomo_forward_outbound (vm, node, b, index, INDEX_INVALID);
 	      continue;
 	    }
-	  *slot = metadata->selected;
+	  *slot = mihomo_group_pick (metadata->selected, ip->dst_address, true);
 	  vlib_increment_simple_counter (&mihomo_main.flow_refs, session->owning_thread_index,
 					 *slot, 1);
 	}

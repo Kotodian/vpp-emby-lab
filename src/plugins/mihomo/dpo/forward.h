@@ -5,6 +5,7 @@
 
 #include <mihomo/mihomo.h>
 #include <vnet/sfdp/common.h>
+#include <vnet/ip/ip4_inlines.h>
 #include <vnet/tcp/tcp_packet.h>
 #include <vnet/udp/udp_packet.h>
 
@@ -64,6 +65,50 @@ mihomo_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b, u32 
       trace->index = index;
       trace->target = target;
     }
+}
+
+/* Only new sessions consume a position. The SFDP owner keeps the leaf
+   outbound, so later packets never chase a mutable group hierarchy. */
+static_always_inline index_t
+mihomo_group_pick (index_t id, ip4_address_t dst, bool advance)
+{
+  for (u32 level = 0; level < MIHOMO_GROUP_DEPTH; level++)
+    {
+      mihomo_group_t *g = mihomo_group_get (id);
+      if (!g->mode)
+	return g->selected;
+      const dpo_id_t *next = &g->next;
+      u32 pos = g->selected;
+      if (g->mode >= MIHOMO_ROUND_ROBIN)
+	{
+	  load_balance_t *lb = load_balance_get (next->dpoi_index);
+	  u32 bucket;
+	  if (g->mode == MIHOMO_CONSISTENT_HASH)
+	    {
+	      ip4_header_t key = { .dst_address = dst };
+	      bucket = ip4_compute_flow_hash (&key, lb->lb_hash_config) & lb->lb_n_buckets_minus_1;
+	    }
+	  else
+	    {
+	      mihomo_cursor_t *cursor = g->cursors + vlib_get_thread_index ();
+	      bucket = cursor->position;
+	      if (advance)
+		cursor->position = bucket + 1 == vec_len (g->eligible) ? 0 : bucket + 1;
+	    }
+	  next = load_balance_get_bucket_i (lb, bucket);
+	  pos = g->eligible[bucket];
+	}
+      if (next->dpoi_type != mihomo_main.group_type)
+	return g->children[pos].index;
+      id = next->dpoi_index;
+    }
+  return INDEX_INVALID;
+}
+
+static_always_inline index_t
+mihomo_rule_pick (index_t rule, ip4_address_t dst, bool advance)
+{
+  return mihomo_group_pick (mihomo_rule_next (rule)->dpoi_index, dst, advance);
 }
 
 static inline u16

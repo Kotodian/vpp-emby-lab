@@ -335,8 +335,7 @@ static_always_inline u16
 last_stage (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
 {
   u32 index = sfdp_session_from_flow_index (b->flow_id);
-  index_t group = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-  index_t outbound = mihomo_group_get (group)->selected;
+  index_t outbound = mihomo_buffer (b)->selected;
   ip4_address_t real = mihomo_fakeip_bindings[index].real;
   return bind_outbound (index, outbound, real) ? forward (vm, node, b, index) : MIHOMO_NEXT_DROP;
 }
@@ -364,6 +363,7 @@ resume_rule (vlib_buffer_t *b, u32 index, index_t rule, ip4_address_t real)
     return MIHOMO_NEXT_DROP;
   ASSERT (!(rule & MIHOMO_RULE_RESUME));
   mihomo_fakeip_bindings[index].real = real;
+  mihomo_buffer (b)->selected = mihomo_rule_pick (rule, mihomo_fakeip_bindings[index].fake, true);
   vnet_buffer (b)->ip.adj_index[VLIB_TX] = rule | MIHOMO_RULE_RESUME;
   return MIHOMO_NEXT_RULE;
 }
@@ -434,7 +434,8 @@ finish_sniff (u32 index, domain_policy_t *policy, u32 rank, ip4_address_t real, 
   index_t rule = domain_rule (policy, rank);
   if (rule == INDEX_INVALID)
     return -1;
-  index_t selected = mihomo_rule_select (rule);
+  index_t selected =
+    mihomo_rule_pick (rule, mapped ? mihomo_fakeip_bindings[index].fake : real, true);
   mihomo_outbound_t *ob = mihomo_outbound_get (selected);
   if (ob->action == MIHOMO_ACTION_REJECT || (ob->action == MIHOMO_ACTION_DIRECT && !real.as_u32))
     return -1;
@@ -467,7 +468,8 @@ mihomo_sniff_decide (u32 index, const char *host, const char *destination, ip4_a
     return -1;
   dst->as_u32 = 0;
   if (policy->first_ip < rank ||
-      mihomo_outbound_get (mihomo_rule_select (rule))->action == MIHOMO_ACTION_DIRECT)
+      mihomo_outbound_get (mihomo_rule_pick (rule, binding->fake, false))->action ==
+	MIHOMO_ACTION_DIRECT)
     {
       vlib_main_t *vm = vlib_get_main ();
       mihomo_dns_result_t result = { 0 };
@@ -497,7 +499,8 @@ resolve_mapping (vlib_main_t *vm, vlib_buffer_t *b, u32 index, mihomo_fakeip_res
       if (rule == INDEX_INVALID)
 	return MIHOMO_NEXT_DROP;
       if (rank < policy->first_ip &&
-	  mihomo_outbound_get (mihomo_rule_select (rule))->action != MIHOMO_ACTION_DIRECT)
+	  mihomo_outbound_get (mihomo_rule_pick (rule, binding->fake, false))->action !=
+	    MIHOMO_ACTION_DIRECT)
 	return resume_rule (b, index, rule, (ip4_address_t){ 0 });
     }
   mihomo_dns_result_t result = { 0 };

@@ -306,7 +306,7 @@ autoreply define mihomo_ruleset_abort
 };
 
 /** The ordered child list refers to existing outbounds or configured groups.
-    Active marks eligible round-robin candidates. Empty health sets use child 0. */
+    Active marks eligible load-balance candidates. Empty health sets use child 0. */
 typedef mihomo_group_child
 {
   string name[128];
@@ -315,8 +315,8 @@ typedef mihomo_group_child
 };
 
 /** Replace the children of an existing group under the worker barrier.
-    Mode 1 select, 2 url-test, 3 fallback, 4 round-robin. Selected is a
-    zero-based child position, zero for round-robin. Up to 256 children
+    Mode 1 select, 2 url-test, 3 fallback, 4 round-robin, 5 destination
+    IP consistent hashing. Selected is a zero-based child position, zero for LB. Up to 256 children
     and eight group levels. Count zero clears unreferenced groups. */
 autoreply define mihomo_group_lb_update
 {

@@ -182,6 +182,58 @@ vl_api_mihomo_group_member_dump_t_handler (vl_api_mihomo_group_member_dump_t *mp
 }
 
 static void
+vl_api_mihomo_group_lb_update_t_handler (vl_api_mihomo_group_lb_update_t *mp)
+{
+  vl_api_mihomo_group_lb_update_reply_t *rmp;
+  int rv = VNET_API_ERROR_INVALID_VALUE;
+  if (mp->count > MIHOMO_CHILD_LIMIT ||
+      vl_msg_api_get_msg_length (mp) != sizeof (*mp) + mp->count * sizeof (*mp->members) ||
+      !valid_outbound (mp->group, sizeof (mp->group)))
+    goto done;
+  for (u32 i = 0; i < mp->count; i++)
+    if (!valid_outbound (mp->members[i].name, sizeof (mp->members[i].name)))
+      goto done;
+  rv = mihomo_group_update (mp);
+done:
+  REPLY_MACRO_END (VL_API_MIHOMO_GROUP_LB_UPDATE_REPLY);
+}
+
+static void
+vl_api_mihomo_group_lb_dump_t_handler (vl_api_mihomo_group_lb_dump_t *mp)
+{
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  vl_api_mihomo_group_lb_details_t *rmp;
+  mihomo_group_t *g;
+  u32 context = mp->context;
+  if (!rp)
+    return;
+  pool_foreach (g, mihomo_main.groups)
+    {
+      if (!g->mode)
+	continue;
+      u32 bytes = vec_len (g->children) * sizeof (*rmp->members);
+      REPLY_MACRO_DETAILS5_END (VL_API_MIHOMO_GROUP_LB_DETAILS, bytes, rp, context, ({
+				  clib_memset (rmp->group, 0, sizeof (rmp->group));
+				  clib_memcpy_fast (rmp->group, g->name, vec_len (g->name));
+				  rmp->mode = g->mode;
+				  rmp->selected = g->selected;
+				  rmp->count = vec_len (g->children);
+				  for (u32 i = 0; i < rmp->count; i++)
+				    {
+				      mihomo_child_t *c = g->children + i;
+				      vl_api_mihomo_group_child_t *m = rmp->members + i;
+				      u8 *name = c->is_group ? mihomo_group_get (c->index)->name :
+							       mihomo_outbound_get (c->index)->name;
+				      clib_memset (m->name, 0, sizeof (m->name));
+				      clib_memcpy_fast (m->name, name, vec_len (name));
+				      m->is_group = c->is_group;
+				      m->active = c->active;
+				    }
+				}));
+    }
+}
+
+static void
 vl_api_mihomo_fib_rule_add_del_t_handler (vl_api_mihomo_fib_rule_add_del_t *mp)
 {
   vl_api_mihomo_fib_rule_add_del_reply_t *rmp;

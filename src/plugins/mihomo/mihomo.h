@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <vnet/vnet.h>
 #include <vnet/fib/fib_table.h>
+#include <vnet/dpo/load_balance.h>
 #include <vlibapi/api_types.h>
 #include <mihomo/mihomo.api_types.h>
 #include <mihomo_dns/fakeip/fakeip.h>
@@ -22,14 +23,46 @@ typedef struct
   u8 *name;
 } mihomo_outbound_t;
 
+enum
+{
+  MIHOMO_SELECT = 1,
+  MIHOMO_URL_TEST,
+  MIHOMO_FALLBACK,
+  MIHOMO_ROUND_ROBIN,
+  MIHOMO_CONSISTENT_HASH,
+  MIHOMO_GROUP_DEPTH = 8,
+  MIHOMO_CHILD_LIMIT = 256,
+};
+
 typedef struct
 {
+  index_t index;
+  bool is_group;
+  bool active;
+  u16 reserved;
+} mihomo_child_t;
+
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cache0);
+  u32 position;
+} mihomo_cursor_t;
+STATIC_ASSERT_SIZEOF (mihomo_cursor_t, CLIB_CACHE_LINE_BYTES);
+
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cache0);
   dpo_id_t next;
   index_t selected;
   u32 locks;
   u8 *name;
   index_t *members;
+  mihomo_child_t *children;
+  index_t *eligible;
+  mihomo_cursor_t *cursors;
+  u8 mode;
 } mihomo_group_t;
+STATIC_ASSERT_SIZEOF (mihomo_group_t, CLIB_CACHE_LINE_BYTES);
 
 typedef struct
 {
@@ -126,6 +159,7 @@ mihomo_outbound_get (index_t index)
 int mihomo_group_add_del (bool is_add, const u8 *name);
 int mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action);
 int mihomo_group_member_add_del (bool is_add, const u8 *name, const u8 *outbound);
+int mihomo_group_update (vl_api_mihomo_group_lb_update_t *mp);
 int mihomo_group_select (const u8 *name, const u8 *outbound);
 int mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name);
 #define MIHOMO_DOMAIN_RULE ((u32) ~0)
@@ -135,12 +169,6 @@ static_always_inline const dpo_id_t *
 mihomo_rule_next (index_t id)
 {
   return &mihomo_rule_get (id)->next;
-}
-
-static_always_inline index_t
-mihomo_rule_select (index_t id)
-{
-  return mihomo_group_get (mihomo_rule_next (id)->dpoi_index)->selected;
 }
 
 void mihomo_group_dpo_init (void);

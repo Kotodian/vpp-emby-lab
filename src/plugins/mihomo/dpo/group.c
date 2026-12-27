@@ -41,8 +41,7 @@ static char *mihomo_errors[] = {
 };
 
 static_always_inline u16
-mihomo_group_next (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
-		   mihomo_group_t *group)
+mihomo_group_next (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b, index_t id)
 {
   ip4_header_t *ip = vlib_buffer_get_current (b);
   if (PREDICT_FALSE (b->current_length < sizeof (*ip)))
@@ -71,22 +70,26 @@ mihomo_group_next (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
   b->flow_id = config->context_id;
   *mihomo_buffer (b) = (mihomo_buffer_opaque_t){
     .sfdp.tenant_index = config->tenant_index,
-    .selected = group->selected,
+    .selected = id,
     .ingress_thread = vm->thread_index,
     .source_type = mihomo_main.group_type,
   };
   return MIHOMO_NEXT_SFDP;
 
 stateless:
-  /* Transparent delivery requires an SFDP owner and a pinned selection. */
-  if (group->selected == INDEX_INVALID ||
-      mihomo_outbound_get (group->selected)->action == MIHOMO_ACTION_SESSION)
-    {
-      b->error = node->errors[MIHOMO_ERROR_SERVICES];
-      return MIHOMO_NEXT_DROP;
-    }
-  vnet_buffer (b)->ip.adj_index[VLIB_TX] = group->next.dpoi_index;
-  return group->next.dpoi_next_node;
+  {
+    /* Transparent delivery requires an SFDP owner and a pinned selection. */
+    index_t selected = mihomo_group_pick (id, ip->dst_address, true);
+    if (selected == INDEX_INVALID ||
+	mihomo_outbound_get (selected)->action == MIHOMO_ACTION_SESSION)
+      {
+	b->error = node->errors[MIHOMO_ERROR_SERVICES];
+	return MIHOMO_NEXT_DROP;
+      }
+    const dpo_id_t *next = &mihomo_outbound_get (selected)->dpo;
+    vnet_buffer (b)->ip.adj_index[VLIB_TX] = next->dpoi_index;
+    return next->dpoi_next_node;
+  }
 
 malformed:
   b->error = node->errors[MIHOMO_ERROR_MALFORMED];
@@ -106,7 +109,7 @@ VLIB_NODE_FN (mihomo_group_node)
       index_t index = vnet_buffer (b)->ip.adj_index[VLIB_TX];
       mihomo_group_t *group = mihomo_group_get (index);
       mihomo_trace (vm, node, b, index, group->selected);
-      nexts[i] = mihomo_group_next (vm, node, b, group);
+      nexts[i] = mihomo_group_next (vm, node, b, index);
     }
   vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
   return frame->n_vectors;

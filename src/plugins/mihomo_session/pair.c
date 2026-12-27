@@ -94,43 +94,62 @@ typedef struct
 {
   mihomo_sniff_t sniff;
   u32 timer_plus_one;
-  char *name;
+  u32 domain_plus_one;
 } pair_target_t;
 
 typedef struct
 {
+  char name[256];
+} pair_domain_t;
+
+typedef struct
+{
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  pair_domain_t *domains;
   u32 active;
   bool registered;
   tw_timer_wheel_2t_2w_512sl_t wheel;
-} sniff_timers_t;
+} target_worker_t;
 
 STATIC_ASSERT_SIZEOF (ingress_worker_t, CLIB_CACHE_LINE_BYTES);
 STATIC_ASSERT_SIZEOF (session_pair_t, CLIB_CACHE_LINE_BYTES);
-STATIC_ASSERT_SIZEOF (pair_target_t, 32);
+STATIC_ASSERT_SIZEOF (pair_target_t, 24);
 STATIC_ASSERT_OFFSET_OF (pair_target_t, timer_plus_one, 16);
-STATIC_ASSERT_OFFSET_OF (pair_target_t, name, 24);
+STATIC_ASSERT_OFFSET_OF (pair_target_t, domain_plus_one, 20);
 STATIC_ASSERT (sizeof (pair_target_t) * PAIRS_PER_WORKER % CLIB_CACHE_LINE_BYTES == 0,
 	       "owner targets must start on a cache line");
-STATIC_ASSERT (sizeof (sniff_timers_t) % CLIB_CACHE_LINE_BYTES == 0, "timer alignment");
+STATIC_ASSERT (sizeof (target_worker_t) % CLIB_CACHE_LINE_BYTES == 0, "timer alignment");
 
 static pair_target_t *targets;
-static sniff_timers_t *timers;
+static target_worker_t *target_workers;
 static int (*flow_domain) (u32 flow_index, char *name);
 
 static void
-set_domain (pair_target_t *target, const char *name)
+set_domain (u32 id, const char *name)
 {
-  if (!target->name)
-    target->name = clib_mem_alloc_aligned (254, CLIB_CACHE_LINE_BYTES);
-  ASSERT (pointer_is_aligned (target->name, CLIB_CACHE_LINE_BYTES));
-  clib_memcpy_fast (target->name, name, strlen (name) + 1);
+  pair_target_t *target = &targets[id - 1];
+  target_worker_t *owner = &target_workers[mihomo_pair_owner (id)];
+  /* A request writer can run on another worker. Its pinned domain must
+     stay at the same address while the ingress owner admits other pairs. */
+  if (!owner->domains)
+    _pool_init_fixed ((void **) &owner->domains, sizeof (pair_domain_t), PAIRS_PER_WORKER,
+		      CLIB_CACHE_LINE_BYTES);
+  if (!target->domain_plus_one)
+    {
+      pair_domain_t *domain;
+      pool_get (owner->domains, domain);
+      target->domain_plus_one = 1 + (domain - owner->domains);
+    }
+  clib_memcpy_fast (owner->domains[target->domain_plus_one - 1].name, name, strlen (name) + 1);
 }
 
 __clib_export const char *
 mihomo_session_target_domain (u32 id)
 {
-  return id && id <= vec_len (targets) ? targets[id - 1].name : 0;
+  if (!id || id > vec_len (targets))
+    return 0;
+  u32 slot = targets[id - 1].domain_plus_one;
+  return slot ? target_workers[mihomo_pair_owner (id)].domains[slot - 1].name : 0;
 }
 
 /* Control plane only, with workers stopped. Includes pending opens and
@@ -138,9 +157,9 @@ mihomo_session_target_domain (u32 id)
 bool
 pair_uses_outbound (u32 index)
 {
-  session_pair_t *p;
-  vec_foreach (p, pairs)
-    if (p->state != PAIR_FREE && p->outbound_index == index)
+  ingress_worker_t *w;
+  vec_foreach (w, workers)
+    if (w->outbound_refs[index - 1])
       return true;
   return false;
 }
@@ -188,14 +207,17 @@ pair_init (void)
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
   flow_domain = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_flow_domain");
   vec_validate_aligned (targets, n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
-  vec_validate_aligned (timers, n - 1, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (target_workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate (pair_by_flow, sfdp_num_sessions () - 1);
   for (u32 i = 0; i < n; i++)
     {
       ASSERT (pointer_is_aligned (&workers[i], CLIB_CACHE_LINE_BYTES));
       ASSERT (pointer_is_aligned (&pairs[i * PAIRS_PER_WORKER + 1], CLIB_CACHE_LINE_BYTES));
       ASSERT (pointer_is_aligned (&targets[i * PAIRS_PER_WORKER], CLIB_CACHE_LINE_BYTES));
-      ASSERT (pointer_is_aligned (&timers[i], CLIB_CACHE_LINE_BYTES));
+      ASSERT (pointer_is_aligned (&target_workers[i], CLIB_CACHE_LINE_BYTES));
+      if (vec_len (outbounds))
+	vec_validate_aligned (workers[i].outbound_refs, vec_len (outbounds) - 1,
+			      CLIB_CACHE_LINE_BYTES);
       clib_interrupt_init (&workers[i].pending, vec_len (pairs));
       for (u32 j = 1; j <= PAIRS_PER_WORKER; j++)
 	{
@@ -249,6 +271,8 @@ pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index)
   udp_header_t *ports = ip4_next_header (ip);
   p->flow_index = index;
   p->outbound_index = outbound_index;
+  if (outbound_index)
+    w->outbound_refs[outbound_index - 1]++;
   p->pending.src = ip->src_address;
   p->pending.dst = ip->dst_address;
   p->pending.sport = ports->src_port;
@@ -261,12 +285,27 @@ pair_reserve (u32 index, ip4_header_t *ip, u32 outbound_index)
   return id;
 }
 
+/* One reference per reservation, including incomplete and cancelled opens.
+   Only the pair owner writes its row. The control plane reads under barrier. */
+static_always_inline void
+release_outbound (u32 id)
+{
+  u32 index = pairs[id].outbound_index;
+  if (index)
+    {
+      u16 *refs = workers[mihomo_pair_owner (id)].outbound_refs;
+      ASSERT (refs[index - 1]);
+      refs[index - 1]--;
+    }
+}
+
 void
 pair_unreserve (u32 index)
 {
   u32 id = pair_by_flow[index];
   ASSERT (id && mihomo_pair_owner (id) == vlib_get_thread_index () &&
 	  pairs[id].state == PAIR_RESERVED);
+  release_outbound (id);
   pairs[id].outbound_index = 0;
   pairs[id].state = PAIR_FREE;
   pair_by_flow[index] = 0;
@@ -385,7 +424,7 @@ request_upstream (u32 id)
 static void
 sniff_update_time (f64 now, u8 thread)
 {
-  sniff_timers_t *t = &timers[thread];
+  target_worker_t *t = &target_workers[thread];
   if (!t->active)
     {
       session_register_update_time_fn_w_thread (sniff_update_time, 0, thread);
@@ -407,7 +446,7 @@ static void
 sniff_arm (u32 id)
 {
   u32 thread = mihomo_pair_owner (id);
-  sniff_timers_t *t = &timers[thread];
+  target_worker_t *t = &target_workers[thread];
   pair_target_t *target = &targets[id - 1];
   if (!t->registered)
     {
@@ -429,7 +468,7 @@ sniff_stop (u32 id)
   pair_target_t *target = &targets[id - 1];
   if (!target->timer_plus_one)
     return;
-  sniff_timers_t *t = &timers[mihomo_pair_owner (id)];
+  target_worker_t *t = &target_workers[mihomo_pair_owner (id)];
   tw_timer_stop_2t_2w_512sl (&t->wheel, target->timer_plus_one - 1);
   target->timer_plus_one = 0;
   t->active--;
@@ -466,9 +505,9 @@ accept_session (session_t *s)
       char mapped[254];
       if (flow_domain &&
 	  !flow_domain (sfdp_mk_flow_index (p->flow_index, SFDP_FLOW_FORWARD), mapped))
-	set_domain (target, mapped);
+	set_domain (id, mapped);
       if (mihomo_sniff_start (&target->sniff, clib_net_to_host_u16 (p->pending.dport),
-			      target->name != 0))
+			      target->domain_plus_one != 0))
 	{
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
 	  sniff_arm (id);
@@ -990,7 +1029,7 @@ service_owner (u32 id)
 		{
 		  sniff_stop (id);
 		  if (meta.override_destination)
-		    set_domain (&targets[id - 1], meta.host);
+		    set_domain (id, meta.host);
 		  sniff->deadline = 0;
 		  request_upstream (id);
 		}
@@ -1026,12 +1065,14 @@ service_owner (u32 id)
     {
       sniff_stop (id);
       pair_target_t *target = &targets[id - 1];
-      if (target->name)
-	clib_mem_free (target->name);
+      if (target->domain_plus_one)
+	pool_put_index (target_workers[mihomo_pair_owner (id)].domains,
+			target->domain_plus_one - 1);
       *target = (pair_target_t){ 0 };
     }
   clib_atomic_store_rel_n (&p->upstream, UP_IDLE);
   clib_atomic_store_rel_n (&p->cancelled, false);
+  release_outbound (id);
   clib_memset (&p->client, 0,
 	       STRUCT_OFFSET_OF (session_pair_t, cancelled) -
 		 STRUCT_OFFSET_OF (session_pair_t, client));

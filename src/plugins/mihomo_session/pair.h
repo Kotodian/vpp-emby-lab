@@ -87,6 +87,7 @@ typedef struct
   u64 full;
   u32 *free_slots;
   void *pending;
+  u16 *outbound_refs;
 } ingress_worker_t;
 
 extern ingress_worker_t *workers;

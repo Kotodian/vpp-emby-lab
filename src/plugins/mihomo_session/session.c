@@ -66,23 +66,35 @@ ingress_attach (void)
    cannot silently change their meaning. */
 session_outbound_t *outbounds;
 
+static uword *outbound_by_name;
+
 static session_outbound_t *
 lookup_outbound (const char *name, bool create)
 {
-  session_outbound_t *ob, *slot = 0;
-  vec_foreach (ob, outbounds)
-    {
-      if (!ob->name)
-	slot = ob;
-      else if (!strcmp (name, ob->name))
-	return ob;
-    }
+  uword *index = hash_get_mem (outbound_by_name, name);
+  if (index)
+    return pool_elt_at_index (outbounds, *index);
   if (!create)
     return 0;
-  if (!slot)
-    vec_add2 (outbounds, slot, 1);
-  *slot = (session_outbound_t){ .name = (char *) format (0, "%s%c", name, 0) };
-  return slot;
+
+  if (!outbound_by_name)
+    outbound_by_name = hash_create_string (0, sizeof (uword));
+  session_outbound_t *ob;
+  pool_get_aligned_zero (outbounds, ob, CLIB_CACHE_LINE_BYTES);
+  ob->name = (char *) format (0, "%s%c", name, 0);
+  hash_set_mem (outbound_by_name, ob->name, ob - outbounds);
+  ingress_worker_t *w;
+  vec_foreach (w, workers)
+    vec_validate_aligned (w->outbound_refs, ob - outbounds, CLIB_CACHE_LINE_BYTES);
+  return ob;
+}
+
+static void
+free_outbound (session_outbound_t *ob)
+{
+  hash_unset_mem (outbound_by_name, ob->name);
+  vec_free (ob->name);
+  pool_put (outbounds, ob);
 }
 
 __clib_export int
@@ -111,7 +123,7 @@ mihomo_session_set_stream (const char *name, const mihomo_stream_vft_t *vft, u32
   ob->stream = vft;
   ob->config = config;
   if (!vft)
-    vec_free (ob->name);
+    free_outbound (ob);
   return 0;
 }
 
@@ -126,7 +138,7 @@ ingress_unlock (dpo_id_t *dpo)
 {
   session_outbound_t *ob = &outbounds[dpo->dpoi_index - 1];
   if (!--ob->locks && !ob->stream && !ob->connect_fn)
-    vec_free (ob->name);
+    free_outbound (ob);
 }
 
 static u8 *
@@ -204,7 +216,7 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
 
   /* TCP lookup reuses the buffer opaque union containing the DPO index. */
   u32 outbound = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-  if (PREDICT_FALSE (!outbound || outbound > vec_len (outbounds)))
+  if (PREDICT_FALSE (!outbound || pool_is_free_index (outbounds, outbound - 1)))
     return NEXT_DROP;
   session_outbound_t *ob = &outbounds[outbound - 1];
   if (ob->stream && ip->protocol != (ob->stream->datagram ? IP_PROTOCOL_UDP : IP_PROTOCOL_TCP))

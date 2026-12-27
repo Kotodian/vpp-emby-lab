@@ -9,14 +9,15 @@
 #include <vppinfra/interrupt.h>
 #include <vppinfra/tw_timer_2t_2w_512sl.h>
 
-/* Capacity and partial consumption belong to the lazily allocated block.
-   A release store of length transfers it to the consumer, zero returns it. */
+/* Each direction has a fixed directory indexed by pair id. Only its
+   producer grows the allocation, while the published length is zero. */
+static u8 **payloads[2];
+
 typedef struct
 {
   u32 capacity;
   u32 offset;
-  u8 data[];
-} pair_block_t;
+} pair_progress_t;
 
 enum
 {
@@ -69,7 +70,7 @@ typedef struct
       ip4_address_t src, dst;
       u16 sport, dport;
     } pending;
-    pair_block_t *blocks[2];
+    pair_progress_t progress[2];
   };
   u32 length[2];
   pair_side_t sides[2];
@@ -79,8 +80,8 @@ typedef struct
   bool cancelled;
 } session_pair_t;
 
-STATIC_ASSERT_SIZEOF (pair_block_t, 8);
-STATIC_ASSERT_OFFSET_OF (session_pair_t, blocks, 32);
+STATIC_ASSERT_SIZEOF (pair_progress_t, 8);
+STATIC_ASSERT_OFFSET_OF (session_pair_t, progress, 32);
 STATIC_ASSERT_OFFSET_OF (session_pair_t, length, 48);
 STATIC_ASSERT_OFFSET_OF (session_pair_t, cancelled, 63);
 
@@ -206,6 +207,8 @@ pair_init (void)
   vec_validate_aligned (workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (pairs, n * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
   flow_domain = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_flow_domain");
+  for (u32 side = 0; side < 2; side++)
+    vec_validate_aligned (payloads[side], n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (targets, n * PAIRS_PER_WORKER - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (target_workers, n - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate (pair_by_flow, sfdp_num_sessions () - 1);
@@ -570,7 +573,7 @@ connect_upstream (u32 id)
   u16 sport = p->pending.sport;
   ip4_address_t dst = p->pending.dst;
   u16 dport = p->pending.dport;
-  p->blocks[0] = p->blocks[1] = 0;
+  clib_memset (p->progress, 0, sizeof (p->progress));
   session_outbound_t *ob = &outbounds[p->outbound_index - 1];
   if (clib_atomic_load_acq_n (&p->cancelled))
     {
@@ -735,21 +738,19 @@ wake_peer (u32 id, bool active)
     wake_upstream (id);
 }
 
-static pair_block_t *
-ensure_block (session_pair_t *p, bool active, u32 n)
+static_always_inline u8 *
+ensure_payload (u32 id, bool active, u32 n)
 {
-  pair_block_t *block = p->blocks[active];
-  if (!block || n > block->capacity)
+  pair_progress_t *progress = &pairs[id].progress[active];
+  u8 **data = &payloads[active][id - 1];
+  if (PREDICT_FALSE (n > progress->capacity))
     {
-      if (block)
-	clib_mem_free (block);
-      u32 capacity = max_pow2 (n);
-      block = clib_mem_alloc (sizeof (*block) + capacity);
-      block->capacity = capacity;
-      block->offset = 0;
-      p->blocks[active] = block;
+      if (*data)
+	clib_mem_free (*data);
+      progress->capacity = max_pow2 (n);
+      *data = clib_mem_alloc_aligned (progress->capacity, CLIB_CACHE_LINE_BYTES);
     }
-  return block;
+  return *data;
 }
 
 static void
@@ -788,8 +789,8 @@ read_block (session_t *s, u32 id, bool active)
       cancel_pair (id);
       return;
     }
-  pair_block_t *block = ensure_block (p, active, n);
-  if (svm_fifo_dequeue (rx, n, block->data) != n)
+  u8 *data = ensure_payload (id, active, n);
+  if (svm_fifo_dequeue (rx, n, data) != n)
     {
       cancel_pair (id);
       return;
@@ -818,8 +819,8 @@ write_block (session_t *s, u32 id, bool active)
   u32 length = clib_atomic_load_acq_n (&p->length[!active]);
   if (length)
     {
-      pair_block_t *block = p->blocks[!active];
-      u32 remaining = length - block->offset;
+      pair_progress_t *progress = &p->progress[!active];
+      u32 remaining = length - progress->offset;
       u32 space = svm_fifo_max_enqueue_prod (tx);
       if (!space || (p->udp && space < remaining))
 	{
@@ -828,13 +829,13 @@ write_block (session_t *s, u32 id, bool active)
 	  return;
 	}
       u32 n = clib_min (space, remaining);
-      svm_fifo_seg_t seg = { .data = block->data + block->offset, .len = n };
+      svm_fifo_seg_t seg = { .data = payloads[!active][id - 1] + progress->offset, .len = n };
       if (svm_fifo_enqueue_segments (tx, &seg, 1, 0) != n)
 	{
 	  cancel_pair (id);
 	  return;
 	}
-      block->offset += n;
+      progress->offset += n;
       w->forwarded += n - (p->udp ? sizeof (session_dgram_hdr_t) : 0);
       if (!active)
 	set_timeout (p, p->udp ? SFDP_TIMEOUT_INDEX (ESTABLISHED) :
@@ -845,13 +846,13 @@ write_block (session_t *s, u32 id, bool active)
 	  cancel_pair (id);
 	  return;
 	}
-      if (block->offset < length)
+      if (progress->offset < length)
 	{
 	  w->blocked++;
 	  svm_fifo_add_want_deq_ntf (tx, SVM_FIFO_WANT_DEQ_NOTIF);
 	  return;
 	}
-      block->offset = 0;
+      progress->offset = 0;
       clib_atomic_store_rel_n (&p->length[!active], 0);
       wake_peer (id, active);
     }
@@ -891,16 +892,16 @@ service_stream (u32 id)
   u32 length = clib_atomic_load_acq_n (&p->length[0]);
   if (length)
     {
-      pair_block_t *b = p->blocks[0];
-      int n = vft->write (id, b->data + b->offset, length - b->offset);
+      pair_progress_t *progress = &p->progress[0];
+      int n = vft->write (id, payloads[0][id - 1] + progress->offset, length - progress->offset);
       if (n < 0)
 	goto close;
-      b->offset += n;
+      progress->offset += n;
       ingress_worker_t *w = &workers[vlib_get_thread_index ()];
       w->forwarded += n;
-      if (b->offset == length)
+      if (progress->offset == length)
 	{
-	  b->offset = 0;
+	  progress->offset = 0;
 	  clib_atomic_store_rel_n (&p->length[0], 0);
 	  wake (mihomo_pair_owner (id), id);
 	}
@@ -909,8 +910,8 @@ service_stream (u32 id)
     }
   if (!clib_atomic_load_acq_n (&p->length[1]))
     {
-      pair_block_t *b = ensure_block (p, true, 16384);
-      int n = vft->read (id, b->data, b->capacity);
+      u8 *data = ensure_payload (id, true, 16384);
+      int n = vft->read (id, data, p->progress[1].capacity);
       if (n < 0)
 	goto close;
       if (n)
@@ -968,7 +969,7 @@ service_side (u32 id, session_handle_t sh, bool active)
     {
       u32 length = clib_atomic_load_acq_n (&p->length[0]);
       u32 header = sizeof (session_dgram_hdr_t);
-      const u8 *data = length ? p->blocks[0]->data + header : 0;
+      const u8 *data = length ? payloads[0][id - 1] + header : 0;
       bool activity = false;
       int rv = adapter->service (id, s, data, length ? length - header : 0, &activity);
       if (activity)
@@ -1052,15 +1053,17 @@ service_owner (u32 id)
       (up != UP_IDLE && up != UP_DONE) ||
       clib_atomic_load_acq_n (&p->half_open) != SESSION_INVALID_HANDLE)
     return;
-  /* UP_IDLE never left the tuple phase. Even a cancelled request clears
-     both block pointers before publishing UP_DONE. */
+  /* UP_IDLE never left the tuple phase. UP_DONE has no remaining consumer. */
   const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
   if (up == UP_DONE && adapter && !adapter->release (id))
     return;
   if (up == UP_DONE)
     for (int i = 0; i < 2; i++)
-      if (p->blocks[i])
-	clib_mem_free (p->blocks[i]);
+      if (payloads[i][id - 1])
+	{
+	  clib_mem_free (payloads[i][id - 1]);
+	  payloads[i][id - 1] = 0;
+	}
   if (!p->udp && p->outbound_index)
     {
       sniff_stop (id);

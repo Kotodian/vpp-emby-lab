@@ -31,21 +31,27 @@ typedef struct
 STATIC_ASSERT_SIZEOF (slot_t, 16);
 STATIC_ASSERT_OFFSET_OF (slot_t, until_ms, 8);
 
-/* Split the slot index into page and offset. The directory never moves.
-   Only the owner updates occupancy. A name is immutable while pinned. */
+/* A slot index selects the owning vector and its element. Only the DNS
+   owner allocates a vector, at full length on the first lease. No resize
+   is possible until the last reference to every record has drained. */
 #define PAGE_NAMES 64
 typedef struct
 {
+  u32 next_released;
+  char name[254];
+} name_record_t;
+
+typedef struct
+{
+  name_record_t *records;
   u32 live;
-  u32 next_released[PAGE_NAMES];
-  char names[PAGE_NAMES][254];
 } name_page_t;
 
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (readers);
   slot_t *slots;
-  name_page_t **pages;
+  name_page_t *pages;
   u32 base, used;
   bool enabled;
   config_t cfg;
@@ -62,13 +68,37 @@ static tw_timer_wheel_1t_3w_1024sl_ov_t wheel;
 static u32 n_timers;
 static f64 wakeup;
 
-static char *
-domain (mapping_t *m, u32 index)
+static mapping_t mappings[64];
+
+static name_record_t *
+record (mapping_t *m, u32 index)
 {
-  return m->pages[index / PAGE_NAMES]->names[index % PAGE_NAMES];
+  return &m->pages[index / PAGE_NAMES].records[index % PAGE_NAMES];
 }
 
-static mapping_t mappings[64];
+/* Only the DNS owner probes or changes these hashes. The probe index
+   is never inserted. A stored key is also the reverse lookup index. */
+static char probe_name[254];
+
+static char *
+domain (hash_t *h, uword index)
+{
+  return index == ~0u ? probe_name : record (&mappings[h->user], index)->name;
+}
+
+static uword
+domain_sum (hash_t *h, uword index)
+{
+  char *name = domain (h, index);
+  return hash_memory (name, strlen (name), 0);
+}
+
+static uword
+domain_equal (hash_t *h, uword a, uword b)
+{
+  return !strcmp (domain (h, a), domain (h, b));
+}
+
 static uword *by_table;
 static u32 generation;
 static vlib_node_registration_t expiry_node, release_node;
@@ -135,7 +165,7 @@ mihomo_fakeip_held_name (u64 handle, char *name)
   u64 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
   if ((state >> 32) != (handle >> 32) || !(state & REF_MASK))
     return VNET_API_ERROR_NO_SUCH_ENTRY;
-  clib_memcpy (name, domain (m, index), 254);
+  clib_memcpy (name, record (m, index)->name, 254);
   return 0;
 }
 
@@ -159,7 +189,7 @@ mihomo_fakeip_release (u64 handle)
       if (notify)
 	{
 	  /* The owner cannot retire this index until it consumes the link. */
-	  u32 *link = &m->pages[index / PAGE_NAMES]->next_released[index % PAGE_NAMES];
+	  u32 *link = &record (m, index)->next_released;
 	  u32 head = __atomic_load_n (&released_head, __ATOMIC_RELAXED);
 	  do
 	    *link = head;
@@ -199,7 +229,7 @@ mihomo_fakeip_hold (u32 table_id, ip4_address_t address, mihomo_fakeip_result_t 
 	}
       out->handle = handle;
       out->resolver_id = m->cfg.resolver_id;
-      clib_memcpy (out->name, domain (m, index), sizeof (out->name));
+      clib_memcpy (out->name, record (m, index)->name, sizeof (out->name));
       return 0;
     }
   return VNET_API_ERROR_NO_SUCH_ENTRY;
@@ -268,13 +298,12 @@ retire (mapping_t *m, slot_t *s)
 	}
     }
   u32 index = s - m->slots;
-  hash_unset_mem (m->by_name, domain (m, index));
-  name_page_t **page = &m->pages[index / PAGE_NAMES];
-  if (!--(*page)->live)
+  hash_unset (m->by_name, index);
+  name_page_t *page = &m->pages[index / PAGE_NAMES];
+  if (!--page->live)
     {
-      m->page_bytes -= clib_mem_size (*page);
-      clib_mem_free (*page);
-      *page = 0;
+      m->page_bytes -= vec_mem_size (page->records);
+      vec_free (page->records);
       vlib_set_simple_counter (&name_bytes, owner (), m - mappings, m->page_bytes);
     }
   s->next_free = m->free_head;
@@ -338,7 +367,7 @@ VLIB_NODE_FN (release_node)
     {
       mapping_t *m = &mappings[pending >> 24];
       u32 index = pending & 0xffffff;
-      pending = m->pages[index / PAGE_NAMES]->next_released[index % PAGE_NAMES];
+      pending = record (m, index)->next_released;
       expire_one (m, index, ms);
     }
   if (pending != ~0u || __atomic_load_n (&released_head, __ATOMIC_ACQUIRE) != ~0u)
@@ -404,11 +433,12 @@ mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, 
     }
   u64 now = now_ms ();
   u64 deadline = now + 1000ULL * (m->cfg.ttl + m->cfg.grace);
-  uword *hit = hash_get_mem (m->by_name, name);
+  clib_memcpy (probe_name, name, strlen (name) + 1);
+  hash_pair_t *hit = hash_get_pair (m->by_name, ~0u);
   u32 index;
   if (hit)
     {
-      index = *hit;
+      index = hit->key;
       slot_t *s = &m->slots[index];
       deadline = clib_max (deadline, __atomic_load_n (&s->until_ms, __ATOMIC_RELAXED));
       __atomic_store_n (&s->until_ms, deadline, __ATOMIC_RELEASE);
@@ -433,19 +463,18 @@ mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, 
       if (!generation)
 	generation = 2;
       __atomic_store_n (&s->state, (u64) (generation - 1) << 32, __ATOMIC_RELEASE);
-      name_page_t **page = &m->pages[index / PAGE_NAMES];
-      if (!*page)
+      name_page_t *page = &m->pages[index / PAGE_NAMES];
+      if (!page->live++)
 	{
-	  *page = clib_mem_alloc (sizeof (name_page_t));
-	  (*page)->live = 0;
-	  m->page_bytes += clib_mem_size (*page);
+	  u32 count = clib_min (PAGE_NAMES, m->cfg.capacity - (index / PAGE_NAMES) * PAGE_NAMES);
+	  vec_validate_aligned (page->records, count - 1, CLIB_CACHE_LINE_BYTES);
+	  m->page_bytes += vec_mem_size (page->records);
 	  vlib_set_simple_counter (&name_bytes, owner (), m - mappings, m->page_bytes);
 	}
-      (*page)->live++;
-      char *key = domain (m, index);
+      char *key = record (m, index)->name;
       clib_memset (key, 0, 254);
       clib_memcpy (key, name, strlen (name));
-      hash_set_mem (m->by_name, key, index);
+      hash_set1 (m->by_name, index);
       arm (m, index, deadline);
       __atomic_store_n (&s->until_ms, deadline, __ATOMIC_RELAXED);
       __atomic_store_n (&s->state, (u64) generation << 32, __ATOMIC_RELEASE);
@@ -601,12 +630,12 @@ configure (vl_api_mihomo_fakeip_config_t *mp)
   if (!m->slots)
     {
       vec_validate_aligned (m->slots, cfg->capacity - 1, CLIB_CACHE_LINE_BYTES);
-      vec_validate (m->pages, (cfg->capacity - 1) / PAGE_NAMES);
+      vec_validate_aligned (m->pages, (cfg->capacity - 1) / PAGE_NAMES, CLIB_CACHE_LINE_BYTES);
       vlib_set_simple_counter (&slot_bytes, owner (), m - mappings,
 			       vec_mem_size (m->slots) + vec_mem_size (m->pages));
       m->base = base;
       m->free_head = ~0u;
-      m->by_name = hash_create_string (0, sizeof (uword));
+      m->by_name = hash_create2 (0, m - mappings, 0, domain_sum, domain_equal, 0, 0);
       hash_set (by_table, cfg->table_id, m - mappings);
     }
   m->cfg = *cfg;

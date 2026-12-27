@@ -20,6 +20,21 @@ dns_stats_init (vlib_main_t *vm)
 
 VLIB_MAIN_LOOP_ENTER_FUNCTION (dns_stats_init);
 
+/* Slot capacity is a lookup-only scratch key. Stored keys are always live
+   entry indices. Rehashing resolves them relative to the owner. */
+static uword
+resolver_key_sum (hash_t *h, uword index)
+{
+  return hash_memory (&mihomo_dns_main.workers[h->user].keys[index], sizeof (dns_key_t), 0);
+}
+
+static uword
+resolver_key_equal (hash_t *h, uword a, uword b)
+{
+  dns_key_t *keys = mihomo_dns_main.workers[h->user].keys;
+  return !memcmp (&keys[a], &keys[b], sizeof (dns_key_t));
+}
+
 static void
 reset_worker (u32 thread, u32 capacity, bool datagrams)
 {
@@ -45,8 +60,9 @@ reset_worker (u32 thread, u32 capacity, bool datagrams)
     {
       _pool_init_fixed ((void **) &worker->entries, sizeof (*worker->entries), capacity,
 			CLIB_CACHE_LINE_BYTES);
-      vec_validate_aligned (worker->keys, capacity - 1, CLIB_CACHE_LINE_BYTES);
-      worker->by_name = hash_create_mem (capacity, sizeof (dns_key_t), sizeof (uword));
+      vec_validate_aligned (worker->keys, capacity, CLIB_CACHE_LINE_BYTES);
+      worker->by_name =
+	hash_create2 (capacity, thread, 0, resolver_key_sum, resolver_key_equal, 0, 0);
       if (datagrams)
 	worker->by_id = hash_create (capacity, sizeof (uword));
       vec_validate (worker->groups, (capacity - 1) / uword_bits);

@@ -10,8 +10,7 @@
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
-  session_handle_t listener;
-  svm_fifo_t *rx, *tx;
+  session_handle_t listener, datagram;
   u16 port;
   bool retry;
   f64 retry_at;
@@ -115,8 +114,7 @@ listen_channel (u32 thread)
       s->opaque = thread;
       channel->listener = args.handle;
       channel->port = args.sep.port;
-      channel->rx = s->rx_fifo;
-      channel->tx = s->tx_fifo;
+      channel->datagram = session_handle (s);
       return 0;
     }
   return VNET_API_ERROR_ADDRESS_IN_USE;
@@ -130,9 +128,9 @@ unlisten_channel (u32 thread)
   /* A failed nonblocking notification left no event in the Session
      queue. Let Session schedule its own close drain in that case. */
   if (channel->retry)
-    svm_fifo_unset_event (channel->tx);
+    svm_fifo_unset_event (session_get_from_handle_safe (channel->datagram)->tx_fifo);
   vnet_unlisten (&args);
-  channel->rx = channel->tx = 0;
+  channel->datagram = SESSION_INVALID_HANDLE;
   channel->retry = false;
 }
 
@@ -221,7 +219,7 @@ static void
 notify_tx (vlib_main_t *vm, dns_channel_t *channel)
 {
   svm_msg_q_t *mq = session_main_get_vpp_event_queue (transport_cl_thread ());
-  channel->retry = app_send_io_evt_to_vpp (mq, channel->tx->vpp_session_index,
+  channel->retry = app_send_io_evt_to_vpp (mq, session_index_from_handle (channel->datagram),
 					   SESSION_IO_EVT_TX_MAIN, SVM_Q_NOWAIT) != 0;
   if (channel->retry)
     {
@@ -247,9 +245,10 @@ dns_send (vlib_main_t *vm, dns_entry_t *entry)
   };
   u8 msg[512];
   u32 size = dns_query (&mihomo_dns_main.workers[vm->thread_index], entry, msg);
-  if (app_send_dgram_raw (channel->tx, &peer, 0, msg, size, SESSION_IO_EVT_TX_MAIN, 0, 1) != size)
+  svm_fifo_t *tx = session_get_from_handle_safe (channel->datagram)->tx_fifo;
+  if (app_send_dgram_raw (tx, &peer, 0, msg, size, SESSION_IO_EVT_TX_MAIN, 0, 1) != size)
     return VNET_API_ERROR_NO_MEMORY;
-  if (svm_fifo_set_event (channel->tx))
+  if (svm_fifo_set_event (tx))
     notify_tx (vm, channel);
   return 0;
 }
@@ -259,7 +258,7 @@ VLIB_NODE_FN (dns_rx_node)
 {
   dns_channel_t *channel = &channels[vm->thread_index];
   dns_worker_t *worker = &mihomo_dns_main.workers[vm->thread_index];
-  if (!channel->rx)
+  if (channel->datagram == SESSION_INVALID_HANDLE)
     return 0;
   if (channel->retry)
     {
@@ -270,7 +269,7 @@ VLIB_NODE_FN (dns_rx_node)
 	notify_tx (vm, channel);
     }
 
-  svm_fifo_t *rx = channel->rx;
+  svm_fifo_t *rx = session_get_from_handle_safe (channel->datagram)->rx_fifo;
   u32 n = 0;
   while (n < VLIB_FRAME_SIZE && svm_fifo_max_dequeue_cons (rx) >= sizeof (session_dgram_hdr_t))
     {

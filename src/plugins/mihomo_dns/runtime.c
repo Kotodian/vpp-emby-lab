@@ -134,7 +134,7 @@ static void
 release_entry (dns_worker_t *worker, dns_entry_t *entry)
 {
   set_deadline (worker, entry, 0);
-  hash_unset_mem (worker->by_name, dns_entry_key (worker, entry));
+  hash_unset (worker->by_name, entry - worker->entries);
   pool_put (worker->entries, entry);
   dns_set (worker, in_use, pool_elts (worker->entries));
 }
@@ -262,8 +262,9 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
     }
 
   f64 now = vlib_time_now (vm);
-  uword *index = hash_get_mem (worker->by_name, key);
-  dns_entry_t *entry = index ? pool_elt_at_index (worker->entries, *index) : 0;
+  worker->keys[worker->capacity] = *key;
+  hash_pair_t *hit = hash_get_pair (worker->by_name, worker->capacity);
+  dns_entry_t *entry = hit ? pool_elt_at_index (worker->entries, hit->key) : 0;
   /* Polling must not advance an intermediate attempt or send a packet. */
   if (entry && entry->expires <= now)
     {
@@ -307,7 +308,7 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
 	  pool_put (worker->entries, entry);
 	  return rv;
 	}
-      hash_set_mem (worker->by_name, dns_entry_key (worker, entry), entry - worker->entries);
+      hash_set1 (worker->by_name, entry - worker->entries);
       dns_count (worker, queries);
       dns_count (worker, pending);
       dns_set (worker, in_use, pool_elts (worker->entries));

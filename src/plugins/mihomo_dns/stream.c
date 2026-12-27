@@ -29,7 +29,7 @@ typedef struct
   u8 query[272];
   u32 size, expected, age;
   bool streaming, timed_out, multiplexed;
-  u8 *reply;
+  u32 reply_head, reply_tail, received;
 } exchange_t;
 
 STATIC_ASSERT (STRUCT_OFFSET_OF (exchange_t, query) <= CLIB_CACHE_LINE_BYTES,
@@ -139,6 +139,17 @@ close_connection (exchange_t *x)
   clib_atomic_store_rel_n (&x->parent, SESSION_INVALID_HANDLE);
 }
 
+/* The Session callback publishes only VLIB buffer indices to the owner.
+   After DONE, either the owner or barrier teardown consumes the chain. */
+static void
+free_reply (exchange_t *x)
+{
+  if (x->reply_head != ~0u)
+    vlib_buffer_free_one (vlib_get_main (), x->reply_head);
+  x->reply_head = x->reply_tail = ~0u;
+  x->received = 0;
+}
+
 static void
 reset_exchange (exchange_t *x)
 {
@@ -152,7 +163,7 @@ reset_exchange (exchange_t *x)
 	session_cleanup_half_open (x->half_open);
     }
   close_connection (x);
-  vec_free (x->reply);
+  free_reply (x);
 }
 
 static void
@@ -242,6 +253,8 @@ dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed
 		.parent = SESSION_INVALID_HANDLE,
 		.child = SESSION_INVALID_HANDLE,
 		.half_open = SESSION_INVALID_HANDLE,
+		.reply_head = ~0u,
+		.reply_tail = ~0u,
 	      };
 	      exchange_by_slot[slot] = x - exchanges;
 	    }
@@ -310,7 +323,7 @@ finish (exchange_t *x, bool success)
 {
   if (!success)
     {
-      vec_reset_length (x->reply);
+      free_reply (x);
       close_connection (x);
     }
   else
@@ -464,17 +477,41 @@ read_reply (exchange_t *x, svm_fifo_t *rx, bool eof)
 	}
     }
   u32 n = svm_fifo_max_dequeue_cons (rx);
-  if (n > x->expected - vec_len (x->reply))
+  if (n > x->expected - x->received)
     return -1;
-  if (n)
+  vlib_main_t *vm = vlib_get_main ();
+  while (n)
     {
-      u8 *data;
-      vec_add2 (x->reply, data, n);
-      svm_fifo_dequeue (rx, n, data);
+      vlib_buffer_t *tail;
+      if (x->reply_head == ~0u)
+	{
+	  u32 bi;
+	  if (!vlib_buffer_alloc (vm, &bi, 1))
+	    return -1;
+	  x->reply_head = x->reply_tail = bi;
+	  tail = vlib_get_buffer (vm, bi);
+	  vlib_buffer_chain_init (tail);
+	}
+      else
+	tail = vlib_get_buffer (vm, x->reply_tail);
+      if (!vlib_buffer_space_left_at_end (vm, tail))
+	{
+	  u32 bi;
+	  if (!vlib_buffer_alloc (vm, &bi, 1))
+	    return -1;
+	  tail = vlib_buffer_chain_buffer (vm, tail, bi);
+	  x->reply_tail = bi;
+	}
+      u32 take = clib_min (n, vlib_buffer_space_left_at_end (vm, tail));
+      if (svm_fifo_dequeue (rx, take, vlib_buffer_get_tail (tail)) != take)
+	return -1;
+      vlib_buffer_chain_increase_length (vlib_get_buffer (vm, x->reply_head), tail, take);
+      x->received += take;
+      n -= take;
     }
   if (x->streaming)
-    return eof ? (vec_len (x->reply) >= 12 ? 1 : -1) : 0;
-  if (vec_len (x->reply) != x->expected)
+    return eof ? (x->received >= 12 ? 1 : -1) : 0;
+  if (x->received != x->expected)
     return eof ? -1 : 0;
   return x->protocol != TRANSPORT_PROTO_QUIC || eof;
 }
@@ -591,12 +628,23 @@ run_owner (exchange_t *x, vlib_main_t *vm)
 	  dns_entry_t *entry = pool_elt_at_index (w->entries, head - 1);
 	  if (x->timed_out || entry->deadline <= vlib_time_now (vm))
 	    dns_expire_entry (w, entry);
-	  else if (vec_len (x->reply))
-	    dns_receive (vm, w, entry->source, x->reply, vec_len (x->reply), entry, 0, x->age);
+	  else if (x->received)
+	    {
+	      vlib_buffer_t *first = vlib_get_buffer (vm, x->reply_head);
+	      u8 *msg = vlib_buffer_get_current (first);
+	      if (first->flags & VLIB_BUFFER_NEXT_PRESENT)
+		{
+		  msg = clib_mem_alloc (x->received);
+		  vlib_buffer_contents (vm, x->reply_head, msg);
+		}
+	      dns_receive (vm, w, entry->source, msg, x->received, entry, 0, x->age);
+	      if (first->flags & VLIB_BUFFER_NEXT_PRESENT)
+		clib_mem_free (msg);
+	    }
 	  if (x->head == head)
 	    dns_complete (vm, w, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE, true);
 	}
-      vec_free (x->reply);
+      free_reply (x);
       clib_atomic_store_rel_n (&x->state, IDLE);
     }
   else if (state != IDLE)

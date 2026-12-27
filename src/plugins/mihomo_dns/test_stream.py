@@ -82,10 +82,10 @@ class Peer:
             query = b"\x00\x01" + query[2:]
         answer = query[:2] + pack("!5H", 0x8180, 1, 1, 0, 1) + query[12:]
         answer += b"\xc0\x0c" + pack("!HHIH4B", 1, 1, 60, 4, 203, 0, 113, 7)
-        # Force an answer larger than a traditional UDP datagram.
-        return (
-            answer + b"\0" + pack("!HHIH", 16, 1, 60, 512) + (b"\xff" + bytes(255)) * 2
-        )
+        # Exercise both single-buffer and chained replies on one exchange.
+        chunks = 12 if self.mode == "tcp" and len(self.queries) == 1 else 2
+        padding = (b"\xff" + bytes(255)) * chunks
+        return answer + b"\0" + pack("!HHIH", 16, 1, 60, len(padding)) + padding
 
     def http(self, event):
         from h2.events import RequestReceived, DataReceived, StreamEnded

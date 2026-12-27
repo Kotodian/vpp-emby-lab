@@ -69,7 +69,7 @@ typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   dns_entry_t *entries;
-  dns_key_t *keys; /* Stable hash keys for the lifetime of the pool. */
+  dns_key_t *keys; /* Entry indices plus one owner-local lookup key. */
   uword *by_name, *by_id;
   dns_group_t *groups;
   f64 wakeup;

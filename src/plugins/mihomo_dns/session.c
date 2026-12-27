@@ -244,7 +244,7 @@ dns_send (vlib_main_t *vm, dns_entry_t *entry)
     .rmt_port = clib_host_to_net_u16 (ep->port),
   };
   u8 msg[512];
-  u32 size = dns_query (entry, msg);
+  u32 size = dns_query (&mihomo_dns_main.workers[vm->thread_index], entry, msg);
   if (app_send_dgram_raw (channel->tx, &peer, 0, msg, size, SESSION_IO_EVT_TX_MAIN, 0, 1) != size)
     return VNET_API_ERROR_NO_MEMORY;
   if (svm_fifo_set_event (channel->tx))

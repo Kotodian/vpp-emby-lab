@@ -44,33 +44,38 @@ typedef struct
   u8 resolver_id;
 } dns_key_t;
 
-typedef struct
+/* The fixed pool and its key vector share indices. Keep owner-only
+   deadlines and list links together without padding each to a cache line. */
+typedef struct __clib_aligned (32)
 {
-  dns_key_t key;
-  bool stream;
-  u16 id, prev, next;
-  u8 state, upstream, attempts;
-  union
-  {
-    ip4_address_t source;  /* Pending request */
-    ip4_address_t address; /* Ready cache entry */
-  };
   f64 deadline; /* Next attempt or cache expiry on the owner wheel */
   f64 expires;	/* Absolute lookup deadline or cache expiry */
-} dns_entry_t;
+  union
+  {
+    ip4_address_t source;
+    ip4_address_t address;
+  };
+  u16 id, prev, next;
+  u8 state, resolver_id, upstream, attempts;
+  bool stream;
+}
+dns_entry_t;
+
+STATIC_ASSERT_SIZEOF (dns_entry_t, 32);
+STATIC_ASSERT_SIZEOF (dns_key_t, 256);
 
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   dns_entry_t *entries;
+  dns_key_t *keys; /* Stable hash keys for the lifetime of the pool. */
   uword *by_name, *by_id;
   dns_group_t *groups;
   f64 wakeup;
-  u32 capacity, peak, stream_base;
+  u32 capacity, peak, stream_base, available;
   u16 recent[256];
   u8 cursor, next_upstream[DNS_MAX_RESOLVERS];
   u16 random_ids[128];
-  u32 available;
 } dns_worker_t;
 
 #define foreach_dns_counter(_)                                                                     \
@@ -122,10 +127,16 @@ dns_peer_index (u8 resolver_id, u8 upstream)
   return resolver_id * DNS_MAX_UPSTREAMS + upstream;
 }
 
+static inline dns_key_t *
+dns_entry_key (const dns_worker_t *worker, const dns_entry_t *entry)
+{
+  return &worker->keys[entry - worker->entries];
+}
+
 static inline dns_endpoint_t *
 dns_entry_endpoint (const dns_entry_t *entry)
 {
-  return &mihomo_dns_main.resolvers[entry->key.resolver_id].endpoints[entry->upstream];
+  return &mihomo_dns_main.resolvers[entry->resolver_id].endpoints[entry->upstream];
 }
 
 bool dns_encode_name (const char *name, u8 *wire);
@@ -135,7 +146,7 @@ void dns_stream_remove (dns_worker_t *worker, dns_entry_t *entry);
 
 void dns_expire_entry (dns_worker_t *worker, dns_entry_t *entry);
 int dns_send (vlib_main_t *vm, dns_entry_t *entry);
-u32 dns_query (const dns_entry_t *entry, u8 *msg);
+u32 dns_query (const dns_worker_t *worker, const dns_entry_t *entry, u8 *msg);
 void dns_receive (vlib_main_t *vm, dns_worker_t *worker, ip4_address_t local, const u8 *msg,
 		  u32 size, dns_entry_t *stream, u64 peers, u32 age);
 void dns_complete (vlib_main_t *vm, dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address,

@@ -333,13 +333,14 @@ def exercise(api, root, mode, worker, fault, probe):
         primary = dict(server="192.0.2.3", transport=4, hostname=HOST)
         backup = dict(server=SERVER, transport=3, hostname=HOST)
 
-        def grouped(port):
+        def grouped(port, count=1):
             peers = [
                 dict(
                     resolver_id=0,
                     timeout_ms=700,
-                    endpoint=dict(server=SERVER, transport=0, port=port),
+                    endpoint=dict(server=SERVER, transport=0, port=port + i),
                 )
+                for i in range(count)
             ]
             peers.extend(
                 dict(resolver_id=7, timeout_ms=2400, endpoint=ep)
@@ -363,7 +364,11 @@ def exercise(api, root, mode, worker, fault, probe):
     for name in names:
         if fault == "failover":
             reply = probe.resolve(resolver_id=7, name=name)
-            assert grouped(5353).retval == 0
+            # Grow the exchange pool, retire slots and reuse them while
+            # the other group's original Session and retry queue stay live.
+            assert grouped(5353, 8).retval == 0
+            assert grouped(53).retval == 0
+            assert grouped(5353, 8).retval == 0
         else:
             reply = probe.resolve(name=name)
         assert reply.retval == 0 and reply.state == 1, reply

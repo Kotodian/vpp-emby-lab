@@ -70,7 +70,7 @@ set_deadline (dns_worker_t *worker, dns_entry_t *entry, f64 deadline)
 static int
 start_attempt (dns_worker_t *worker, dns_entry_t *entry, f64 now)
 {
-  u32 count = vec_len (mihomo_dns_main.resolvers[entry->key.resolver_id].endpoints);
+  u32 count = vec_len (mihomo_dns_main.resolvers[entry->resolver_id].endpoints);
   int rv;
   do
     {
@@ -119,8 +119,7 @@ finish_request (dns_worker_t *worker, dns_entry_t *entry, bool retry)
     }
   if (dns_entry_endpoint (entry)->transport == DNS_UPSTREAM_UDP)
     hash_unset (worker->by_id, entry->id);
-  if (retry &&
-      entry->attempts < vec_len (mihomo_dns_main.resolvers[entry->key.resolver_id].endpoints))
+  if (retry && entry->attempts < vec_len (mihomo_dns_main.resolvers[entry->resolver_id].endpoints))
     {
       f64 now = vlib_time_now (vlib_get_main ());
       if (now < entry->expires && !start_attempt (worker, entry, now))
@@ -134,7 +133,7 @@ static void
 release_entry (dns_worker_t *worker, dns_entry_t *entry)
 {
   set_deadline (worker, entry, 0);
-  hash_unset_mem (worker->by_name, &entry->key);
+  hash_unset_mem (worker->by_name, dns_entry_key (worker, entry));
   pool_put (worker->entries, entry);
   dns_set (worker, in_use, pool_elts (worker->entries));
 }
@@ -150,7 +149,7 @@ dns_flush (dns_worker_t *worker, u8 changed)
       foreach_set_bit_index (slot, occupied)
 	{
 	  dns_entry_t *entry = pool_elt_at_index (worker->entries, i * uword_bits + slot);
-	  if (!(changed & (1 << entry->key.resolver_id)))
+	  if (!(changed & (1 << entry->resolver_id)))
 	    continue;
 	  if (entry->state == MIHOMO_DNS_STATE_PENDING)
 	    {
@@ -285,7 +284,8 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
 	  return VNET_API_ERROR_LIMIT_EXCEEDED;
 	}
       pool_get_zero (worker->entries, entry);
-      entry->key = *key;
+      entry->resolver_id = key->resolver_id;
+      *dns_entry_key (worker, entry) = *key;
       const dns_resolver_t *resolver = &mihomo_dns_main.resolvers[key->resolver_id];
       entry->state = MIHOMO_DNS_STATE_PENDING;
       entry->expires = now + resolver->timeout_ms * 1e-3;
@@ -298,7 +298,7 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
 	  pool_put (worker->entries, entry);
 	  return rv;
 	}
-      hash_set_mem (worker->by_name, &entry->key, entry - worker->entries);
+      hash_set_mem (worker->by_name, dns_entry_key (worker, entry), entry - worker->entries);
       dns_count (worker, queries);
       dns_count (worker, pending);
       dns_set (worker, in_use, pool_elts (worker->entries));

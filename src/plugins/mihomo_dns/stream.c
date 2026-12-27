@@ -31,6 +31,10 @@ typedef struct
   u8 *reply;
 } exchange_t;
 
+STATIC_ASSERT (STRUCT_OFFSET_OF (exchange_t, query) <= CLIB_CACHE_LINE_BYTES,
+	       "exchange control fields must fit in the first cache line");
+STATIC_ASSERT (__alignof__ (exchange_t) == CLIB_CACHE_LINE_BYTES, "exchange pool alignment");
+
 typedef struct
 {
   void *pending;
@@ -49,7 +53,10 @@ STATIC_ASSERT (sizeof (idle_runtime_t) <= VLIB_NODE_RUNTIME_DATA_SIZE, "idle run
    Session contexts and pending interrupts of unchanged resolvers. */
 #define DNS_SLOT_BITS 18
 #define DNS_SLOT_MASK ((1u << DNS_SLOT_BITS) - 1)
-static exchange_t **exchanges;
+/* Only the configuration barrier can move the pool. Session callbacks,
+   runtime bitmaps and owner queues retain logical slots, never pool pointers. */
+static u32 *exchange_by_slot;
+static exchange_t *exchanges;
 static u32 app_index;
 static vlib_node_registration_t stream_node, idle_node;
 
@@ -89,13 +96,19 @@ protocol (dns_transport_t mode)
   return protocols[mode];
 }
 
+static inline exchange_t *
+slot_exchange (u32 slot)
+{
+  if (slot >= vec_len (exchange_by_slot) || exchange_by_slot[slot] == ~0u)
+    return 0;
+  return pool_elt_at_index (exchanges, exchange_by_slot[slot]);
+}
+
 static exchange_t *
 find_exchange (u32 context)
 {
-  u32 index = context & DNS_SLOT_MASK;
-  if (index >= vec_len (exchanges) || !exchanges[index] || exchanges[index]->context != context)
-    return 0;
-  return exchanges[index];
+  exchange_t *x = slot_exchange (context & DNS_SLOT_MASK);
+  return x && x->context == context ? x : 0;
 }
 
 static void
@@ -167,36 +180,42 @@ configure_runtime (u32 slots)
 void
 dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed)
 {
+  ASSERT (!vlib_get_thread_index () &&
+	  (!vlib_num_workers () || vlib_worker_thread_barrier_held ()));
   /* The opaque Session context rejects callbacks from retired dials. */
   static u32 context_tag;
   context_tag += 1u << DNS_SLOT_BITS;
+  if ((context_tag | DNS_SLOT_MASK) == ~0u) /* Detached Session opaque. */
+    context_tag = 0;
   u32 slots = owners * DNS_MAX_PEERS;
-  u32 index;
-  vec_foreach_index (index, exchanges)
+  u32 slot;
+  vec_foreach_index (slot, exchange_by_slot)
     {
-      exchange_t *x = exchanges[index];
+      exchange_t *x = slot_exchange (slot);
       if (!x || !(changed & (1 << x->resolver_id)))
 	continue;
       if (x->parent != SESSION_INVALID_HANDLE)
 	{
 	  vlib_main_t *vm = vlib_get_main_by_index (session_thread_from_handle (x->parent));
 	  idle_runtime_t *rt = vlib_node_get_runtime_data (vm, idle_node.index);
-	  if (clib_bitmap_get_no_check (rt->idle, index))
+	  if (clib_bitmap_get_no_check (rt->idle, slot))
 	    {
-	      clib_bitmap_set_no_check (rt->idle, index, 0);
+	      clib_bitmap_set_no_check (rt->idle, slot, 0);
 	      vlib_node_set_interrupt_pending (vm, idle_node.index);
 	    }
 	}
+      exchange_by_slot[slot] = ~0u;
       reset_exchange (x);
-      clib_mem_free (x);
-      exchanges[index] = 0;
+      pool_put (exchanges, x);
     }
-  if (slots != vec_len (exchanges))
+  if (slots != vec_len (exchange_by_slot))
     {
-      vec_free (exchanges);
+      ASSERT (pool_elts (exchanges) == 0);
+      pool_free (exchanges);
+      vec_free (exchange_by_slot);
       configure_runtime (slots);
       if (slots)
-	vec_validate (exchanges, slots - 1);
+	vec_validate_init_empty (exchange_by_slot, slots - 1, ~0u);
     }
   app_index = app;
   for (u32 i = 0; i < owners; i++)
@@ -210,10 +229,11 @@ dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed
 	  dns_endpoint_t *eps = resolvers[id].endpoints;
 	  for (u32 j = 0; j < vec_len (eps); j++)
 	    {
-	      index = base + dns_peer_index (id, j);
-	      exchange_t *x = clib_mem_alloc_aligned (sizeof (*x), CLIB_CACHE_LINE_BYTES);
+	      slot = base + dns_peer_index (id, j);
+	      exchange_t *x;
+	      pool_get_aligned (exchanges, x, CLIB_CACHE_LINE_BYTES);
 	      *x = (exchange_t){
-		.context = context_tag | index,
+		.context = context_tag | slot,
 		.owner = thread,
 		.resolver_id = id,
 		.upstream = j,
@@ -222,7 +242,7 @@ dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed
 		.child = SESSION_INVALID_HANDLE,
 		.half_open = SESSION_INVALID_HANDLE,
 	      };
-	      exchanges[index] = x;
+	      exchange_by_slot[slot] = x - exchanges;
 	    }
 	}
     }
@@ -231,7 +251,7 @@ dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed
 static exchange_t *
 entry_exchange (dns_worker_t *worker, dns_entry_t *entry)
 {
-  return exchanges[worker->stream_base + dns_peer_index (entry->key.resolver_id, entry->upstream)];
+  return slot_exchange (worker->stream_base + dns_peer_index (entry->resolver_id, entry->upstream));
 }
 
 static const dns_endpoint_t *
@@ -585,7 +605,7 @@ run_owner (exchange_t *x, vlib_main_t *vm)
   dns_entry_t *entry = pool_elt_at_index (w->entries, x->head - 1);
   x->timed_out = false;
   x->deadline = entry->deadline;
-  x->size = dns_query (entry, x->query);
+  x->size = dns_query (w, entry, x->query);
   clib_atomic_store_rel_n (&x->cancelled, 0);
   publish_request (x);
 }
@@ -633,8 +653,9 @@ VLIB_NODE_FN (stream_node)
   while (processed < VLIB_FRAME_SIZE &&
 	 (index = clib_interrupt_get_next_and_clear (w->pending, index)) != -1)
     {
-      if (exchanges[index])
-	dispatch_exchange (vm, exchanges[index]);
+      exchange_t *x = slot_exchange (index);
+      if (x)
+	dispatch_exchange (vm, x);
       processed++;
     }
   w->cursor = index;
@@ -653,7 +674,7 @@ VLIB_NODE_FN (idle_node)
   u32 i, processed = 0;
   clib_bitmap_foreach (i, w->idle)
     {
-      exchange_t *x = exchanges[i];
+      exchange_t *x = slot_exchange (i);
       clib_bitmap_set_no_check (w->idle, i, 0);
       if (!x)
 	continue;
@@ -675,7 +696,9 @@ VLIB_NODE_FN (idle_node)
       processed++;
     }
   if (next != CLIB_F64_MAX)
-    vlib_node_schedule (vm, node->node_index, next - now);
+    /* SCHED rounds to the nearest tick. Rearm past the extended deadline
+       to avoid another dispatch a fraction of a tick before expiry. */
+    vlib_node_schedule (vm, node->node_index, next - now + 1 / VLIB_TW_TICKS_PER_SECOND);
   return processed;
 }
 

@@ -30,6 +30,7 @@ reset_worker (u32 thread, u32 capacity, bool datagrams)
       hash_free (worker->by_id);
       vec_free (worker->groups);
       pool_free (worker->entries);
+      vec_free (worker->keys);
       /* Interrupt dispatch cancels the old timer on its owning VM. */
       vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread),
 				       mihomo_dns_sched_node.index);
@@ -43,6 +44,7 @@ reset_worker (u32 thread, u32 capacity, bool datagrams)
   if (capacity)
     {
       pool_init_fixed (worker->entries, capacity);
+      vec_validate_aligned (worker->keys, capacity - 1, CLIB_CACHE_LINE_BYTES);
       worker->by_name = hash_create_mem (capacity, sizeof (dns_key_t), sizeof (uword));
       if (datagrams)
 	worker->by_id = hash_create (capacity, sizeof (uword));

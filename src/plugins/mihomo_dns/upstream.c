@@ -37,17 +37,18 @@ dns_encode_name (const char *name, u8 *wire)
 }
 
 u32
-dns_query (const dns_entry_t *entry, u8 *msg)
+dns_query (const dns_worker_t *worker, const dns_entry_t *entry, u8 *msg)
 {
   dns_header_t *dns = (void *) msg;
-  u32 len = strlen ((char *) entry->key.name) + 1;
+  const u8 *name = dns_entry_key (worker, entry)->name;
+  u32 len = strlen ((const char *) name) + 1;
   dns_query_t *q = (void *) ((u8 *) (dns + 1) + len);
   *dns = (dns_header_t){
     .id = entry->id,
     .flags = clib_host_to_net_u16 (DNS_RD),
     .qdcount = clib_host_to_net_u16 (1),
   };
-  clib_memcpy (dns + 1, entry->key.name, len);
+  clib_memcpy (dns + 1, name, len);
   q->type = clib_host_to_net_u16 (DNS_TYPE_A);
   q->class = clib_host_to_net_u16 (DNS_CLASS_IN);
   return sizeof (*dns) + len + sizeof (*q);
@@ -160,13 +161,14 @@ dns_receive (vlib_main_t *vm, dns_worker_t *worker, ip4_address_t local, const u
 	goto late;
       entry = pool_elt_at_index (worker->entries, *index);
       if (entry->stream ||
-	  !(peers & (1ULL << dns_peer_index (entry->key.resolver_id, entry->upstream))) ||
+	  !(peers & (1ULL << dns_peer_index (entry->resolver_id, entry->upstream))) ||
 	  entry->source.as_u32 != local.as_u32)
 	goto late;
     }
   else if (entry->id != dns->id)
     goto invalid;
-  if (strcmp ((char *) name, (char *) entry->key.name) || entry->deadline <= vlib_time_now (vm))
+  if (strcmp ((char *) name, (char *) dns_entry_key (worker, entry)->name) ||
+      entry->deadline <= vlib_time_now (vm))
     goto late;
   if (!stream && (flags & DNS_TC) && !(flags & DNS_RCODE_MASK))
     {

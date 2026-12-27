@@ -34,14 +34,16 @@ typedef const char *mihomo_session_target_domain_fn (u32 id);
 
 typedef void mihomo_stream_notify_fn (u32 id, mihomo_stream_event_t event);
 
-/* Datagram adapters run over a native TCP Session. The connect thread
-   prepares the endpoint, then the TCP owner services whole UDP payloads.
+/* Datagram adapters use a connected UDP or TCP Session. The connect thread
+   prepares the endpoint, then the transport owner services whole payloads.
    A null payload only pumps IO. Return 1 on consumption, 0 on backpressure
    or -1 on failure. Set activity after authentication to refresh the SFDP
    timer. Release tolerates cancellation before prepare and failed connects. */
 typedef void mihomo_wake_fn (u32 thread, u32 id);
 typedef struct
 {
+  bool native_udp;
+  bool (*enabled) (u32 config);
   void (*prepare) (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src,
 		   u16 sport, const ip4_address_t *dst, u16 dport);
   int (*service) (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity);
@@ -49,6 +51,17 @@ typedef struct
      wakes the pair owner to retry release. */
   bool (*release) (u32 id);
 } mihomo_dgram_vft_t;
+
+/* Native TCP adapters own framing and FIFO notifications on the transport
+   owner. Negative results abort. A zero read at FIN means framing is complete. */
+typedef struct
+{
+  void (*prepare) (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *target,
+		   u16 port);
+  int (*read) (u32 id, session_t *s, u8 *dst, u32 size, bool eof);
+  int (*write) (u32 id, session_t *s, const u8 *src, u32 size);
+  void (*release) (u32 id);
+} mihomo_tcp_vft_t;
 
 typedef struct
 {
@@ -58,6 +71,7 @@ typedef struct
   int (*write) (u32 id, const u8 *src, u32 size);
   void (*close) (u32 id);
   const mihomo_dgram_vft_t *datagram;
+  const mihomo_tcp_vft_t *tcp;
 } mihomo_stream_vft_t;
 
 /* Main thread under barrier. A null VFT removes the binding. */

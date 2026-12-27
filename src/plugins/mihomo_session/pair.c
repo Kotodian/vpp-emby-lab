@@ -436,7 +436,7 @@ request_upstream (u32 id)
 	}
       /* XHTTP can reuse a parent on the calling worker. Only native
 	 transport connects need to be handed to the connect thread. */
-      if (stream && !stream->datagram)
+      if (!p->udp && stream && stream->open)
 	{
 	  clib_atomic_store_rel_n (&p->upstream, UP_STREAM_REQUEST);
 	  wake (mihomo_pair_owner (id), id);
@@ -517,10 +517,10 @@ mihomo_session_decided (u32 index, int result, ip4_address_t dst)
   if (p->state != PAIR_ACCEPTED || p->flow_index != index || clib_atomic_load_acq_n (&p->cancelled))
     return;
   if (result < 0 ||
-      (result &&
-       (pool_is_free_index (sm->outbounds, result - 1) ||
-	(!sm->outbounds[result - 1].connect_fn && !sm->outbounds[result - 1].stream) ||
-	(sm->outbounds[result - 1].stream && sm->outbounds[result - 1].stream->datagram))))
+      (result && (pool_is_free_index (sm->outbounds, result - 1) ||
+		  (!sm->outbounds[result - 1].connect_fn && !sm->outbounds[result - 1].stream) ||
+		  (sm->outbounds[result - 1].stream && !sm->outbounds[result - 1].stream->open &&
+		   !sm->outbounds[result - 1].stream->tcp))))
     {
       cancel_pair (id);
       return;
@@ -610,6 +610,15 @@ datagram_adapter (session_pair_t *p)
   return stream ? stream->datagram : 0;
 }
 
+static_always_inline const mihomo_tcp_vft_t *
+tcp_adapter (session_pair_t *p)
+{
+  if (p->udp || !p->outbound_index)
+    return 0;
+  const mihomo_stream_vft_t *stream = mihomo_session_main.outbounds[p->outbound_index - 1].stream;
+  return stream ? stream->tcp : 0;
+}
+
 static void
 upstream_done (u32 id)
 {
@@ -660,7 +669,8 @@ connect_upstream (u32 id)
       return;
     }
   const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
-  if (ob->stream && !adapter)
+  const mihomo_tcp_vft_t *tcp = tcp_adapter (p);
+  if (!p->udp && ob->stream && ob->stream->open)
     {
       clib_atomic_store_rel_n (&p->upstream, UP_STREAM_OPENING);
       if (ob->stream->open (ob->config, id, &dst, dport, stream_notify))
@@ -671,13 +681,16 @@ connect_upstream (u32 id)
 			    .api_context = id,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
-  a.sep.transport_proto = p->udp && !adapter ? TRANSPORT_PROTO_UDP : TRANSPORT_PROTO_TCP;
+  a.sep.transport_proto =
+    p->udp && (!adapter || adapter->native_udp) ? TRANSPORT_PROTO_UDP : TRANSPORT_PROTO_TCP;
   clib_atomic_store_rel_n (&p->upstream, UP_CONNECTING);
   if (a.sep.transport_proto == TRANSPORT_PROTO_TCP)
     clib_atomic_store_rel_n (&p->half_open, UP_CONNECTING);
   if (adapter)
     adapter->prepare (ob->config, id, &a.sep_ext, &src, sport, &dst, dport);
-  if (adapter ? vnet_connect (&a) : ob->connect_fn (&a, &dst, dport))
+  else if (tcp)
+    tcp->prepare (ob->config, id, &a.sep_ext, &dst, dport);
+  if (adapter || tcp ? vnet_connect (&a) : ob->connect_fn (&a, &dst, dport))
     {
       clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
       upstream_done (id);
@@ -910,12 +923,27 @@ read_block (session_t *s, u32 id, bool active)
   wake_peer (id, active);
 }
 
+static inline void
+finish_side (session_t *s, session_pair_t *p, bool active)
+{
+  pair_side_t *in = &p->sides[!active];
+  pair_side_t *side = &p->sides[active];
+  /* The producer publishes EOF only after its final block was consumed.
+     TCP sends FIN behind data still queued in the destination TX FIFO. */
+  if (!side->shutdown && clib_atomic_load_acq_n (&in->rx_state) == RX_EOF)
+    {
+      side->shutdown = true;
+      if (side->rx_state == RX_OPEN)
+	session_half_close (s, 0);
+    }
+  if (side->shutdown && side->rx_state == RX_EOF)
+    session_close (s);
+}
+
 static void
 write_block (session_t *s, u32 id, bool active)
 {
   session_pair_t *p = &pairs[id];
-  pair_side_t *in = &p->sides[!active];
-  pair_side_t *side = &p->sides[active];
   svm_fifo_t *tx = s->tx_fifo;
   u32 length = clib_atomic_load_acq_n (&p->length[!active]);
   if (length)
@@ -958,28 +986,20 @@ write_block (session_t *s, u32 id, bool active)
       wake_peer (id, active);
     }
 
-  /* The producer publishes EOF only after its final block was consumed.
-     TCP sends FIN behind data still queued in the destination TX FIFO. */
-  if (!side->shutdown && clib_atomic_load_acq_n (&in->rx_state) == RX_EOF)
-    {
-      side->shutdown = true;
-      if (side->rx_state == RX_OPEN)
-	session_half_close (s, 0);
-    }
-  if (side->shutdown && side->rx_state == RX_EOF)
-    session_close (s);
+  finish_side (s, p, active);
 }
 
 /* As with a Session upstream, each direction has one outstanding block.
    A packet-up client FIN stops uploads. The download remains open for
    the response until the transport reports EOF or times out. */
 static void
-service_stream (u32 id)
+service_stream (u32 id, session_t *s)
 {
   session_pair_t *p = &pairs[id];
   const mihomo_stream_vft_t *vft = mihomo_session_main.outbounds[p->outbound_index - 1].stream;
   bool cancelled = clib_atomic_load_acq_n (&p->cancelled);
-  if (p->sides[1].rx_state == RX_FIN)
+  bool eof = p->sides[1].rx_state == RX_FIN;
+  if (!s && eof)
     {
       if (!cancelled && clib_atomic_load_acq_n (&p->length[1]))
 	return;
@@ -991,10 +1011,14 @@ service_stream (u32 id)
     goto close;
 
   u32 length = clib_atomic_load_acq_n (&p->length[0]);
+  if (s && !length && !p->sides[1].shutdown && vft->tcp->write (id, s, 0, 0) < 0)
+    goto close;
   if (length)
     {
       pair_progress_t *progress = &p->progress[0];
-      int n = vft->write (id, payloads[0][id - 1] + progress->offset, length - progress->offset);
+      const u8 *src = payloads[0][id - 1] + progress->offset;
+      u32 remaining = length - progress->offset;
+      int n = s ? vft->tcp->write (id, s, src, remaining) : vft->write (id, src, remaining);
       if (n < 0)
 	goto close;
       progress->offset += n;
@@ -1008,10 +1032,11 @@ service_stream (u32 id)
       else
 	pair_count (PAIR_BLOCKED, 1);
     }
-  if (!clib_atomic_load_acq_n (&p->length[1]))
+  if (p->sides[1].rx_state != RX_EOF && !clib_atomic_load_acq_n (&p->length[1]))
     {
       u8 *data = ensure_payload (id, true, PAIR_BLOCK_SIZE);
-      int n = vft->read (id, data, PAIR_BLOCK_SIZE);
+      int n = s ? vft->tcp->read (id, s, data, PAIR_BLOCK_SIZE, eof) :
+		  vft->read (id, data, PAIR_BLOCK_SIZE);
       if (n <= 0)
 	{
 	  ingress_worker_t *w = &mihomo_session_main.workers[vlib_get_thread_index ()];
@@ -1026,9 +1051,21 @@ service_stream (u32 id)
 	  clib_atomic_store_rel_n (&p->length[1], n);
 	  wake (mihomo_pair_owner (id), id);
 	}
+      else if (s && eof)
+	{
+	  clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_EOF);
+	  wake_peer (id, true);
+	}
     }
+  if (s)
+    finish_side (s, p, true);
   return;
 close:
+  if (s)
+    {
+      cancel_pair (id);
+      return;
+    }
   vft->close (id);
   clib_atomic_store_rel_n (&p->cancelled, true);
   upstream_done (id);
@@ -1043,7 +1080,8 @@ service_side (u32 id, session_handle_t sh, bool active)
   if (!s || s->opaque != id || (s->flags & SESSION_F_APP_CLOSED))
     return;
   const mihomo_dgram_vft_t *adapter = active ? datagram_adapter (p) : 0;
-  if (active && p->udp && !adapter && s->session_state == SESSION_STATE_OPENED)
+  if (active && p->udp && (!adapter || adapter->native_udp) &&
+      s->session_state == SESSION_STATE_OPENED)
     {
       udp_connection_t *uc = udp_connection_get (s->connection_index, s->thread_index);
       if (!uc || (uc->flags & UDP_CONN_F_MIGRATED))
@@ -1053,7 +1091,7 @@ service_side (u32 id, session_handle_t sh, bool active)
     session_migrate_accept (s);
   if (clib_atomic_load_acq_n (&p->cancelled))
     {
-      if (p->udp && !adapter)
+      if (p->udp && (!adapter || adapter->native_udp))
 	session_close (s);
       else
 	session_reset (s);
@@ -1095,6 +1133,11 @@ service_side (u32 id, session_handle_t sh, bool active)
 	}
       else if (length)
 	pair_count (PAIR_BLOCKED, 1);
+      return;
+    }
+  if (active && tcp_adapter (p))
+    {
+      service_stream (id, s);
       return;
     }
   read_block (s, id, active);
@@ -1166,6 +1209,8 @@ service_owner (u32 id)
   const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
   if (up == UP_DONE && adapter && !adapter->release (id))
     return;
+  if (up == UP_DONE && tcp_adapter (p))
+    tcp_adapter (p)->release (id);
   if (up == UP_DONE)
     for (int i = 0; i < 2; i++)
       if (payloads[i][id - 1])
@@ -1221,7 +1266,7 @@ VLIB_NODE_FN (pair_node)
       else if (sh < UP_DONE && session_thread_from_handle (sh) == vm->thread_index)
 	{
 	  if (session_index_from_handle (sh) == SESSION_INVALID_INDEX)
-	    service_stream (id);
+	    service_stream (id, 0);
 	  else
 	    service_side (id, sh, true);
 	}

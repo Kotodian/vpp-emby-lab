@@ -1,0 +1,59 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+option version = "1.0.0";
+import "vnet/ip/ip_types.api";
+
+/** Cipher 1 = AES-128-GCM, 2 = AES-256-GCM, 3 = ChaCha20-Poly1305.
+    Supply 1..8 raw keys packed in identity order, user key last.
+    Each key is 16 bytes for cipher 1, otherwise 32. Cipher 3 takes one key.
+    Delete by name. */
+dont_trace autoreply define mihomo_ss_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  string name[128];
+  vl_api_ip4_address_t server;
+  u16 port;
+  u8 cipher;
+  bool udp;
+  u8 key_count;
+  u8 keys[256];
+};
+
+/** Compare the full configuration without binding or returning credentials.
+    An absent name is a successful comparison with matches=false. */
+dont_trace define mihomo_ss_matches
+{
+  u32 client_index;
+  u32 context;
+  string name[128];
+  vl_api_ip4_address_t server;
+  u16 port;
+  u8 cipher;
+  bool udp;
+  u8 key_count;
+  u8 keys[256];
+};
+
+define mihomo_ss_matches_reply
+{
+  u32 context;
+  i32 retval;
+  bool matches;
+};
+
+define mihomo_ss_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+define mihomo_ss_details
+{
+  u32 context;
+  string name[128];
+  vl_api_ip4_address_t server;
+  u16 port;
+  u8 cipher;
+  bool udp;
+};

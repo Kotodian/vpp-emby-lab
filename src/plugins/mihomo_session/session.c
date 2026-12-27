@@ -230,8 +230,17 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
   if (PREDICT_FALSE (!outbound || pool_is_free_index (sm->outbounds, outbound - 1)))
     return NEXT_DROP;
   session_outbound_t *ob = &sm->outbounds[outbound - 1];
-  if (ob->stream && ip->protocol != (ob->stream->datagram ? IP_PROTOCOL_UDP : IP_PROTOCOL_TCP))
-    return NEXT_DROP;
+  if (ob->stream)
+    {
+      const mihomo_dgram_vft_t *dgram = ob->stream->datagram;
+      if (ip->protocol == IP_PROTOCOL_UDP)
+	{
+	  if (!dgram || (dgram->enabled && !dgram->enabled (ob->config)))
+	    return NEXT_DROP;
+	}
+      else if (!ob->stream->open && !ob->stream->tcp)
+	return NEXT_DROP;
+    }
   if (!ob->stream && !ob->connect_fn)
     outbound = 0;
   /* The group validated the headers before SFDP. Restore the Session

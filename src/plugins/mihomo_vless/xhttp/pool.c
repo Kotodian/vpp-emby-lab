@@ -1,8 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_xhttp/internal.h>
-#include <vnet/plugin/plugin.h>
-#include <vpp/app/version.h>
+#include <mihomo_vless/xhttp/internal.h>
 #include <vppinfra/interrupt.h>
 #include <vppinfra/random.h>
 
@@ -378,8 +376,8 @@ VLIB_REGISTER_NODE (xh_owner_node, static) = {
   .state = VLIB_NODE_STATE_INTERRUPT,
 };
 
-static int
-xh_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify)
+int
+mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t notify)
 {
   if (!xh_workers || !ep || !notify || !ep->port || !ep->is_ip4 || !ep->ip.ip4.as_u32 ||
       ip4_address_is_multicast (&ep->ip.ip4) || ip4_address_is_global_broadcast (&ep->ip.ip4) ||
@@ -427,8 +425,8 @@ static session_cb_vft_t callbacks = {
   .builtin_app_rx_callback = xh_rx,
 };
 
-static int
-attach (void)
+int
+mihomo_xhttp_attach (void)
 {
   if (xh_workers)
     return 0;
@@ -487,8 +485,8 @@ attach (void)
   return 0;
 }
 
-static void
-xh_close (u64 handle)
+void
+mihomo_xhttp_close (u64 handle)
 {
   xh_flow_t *f = xh_lookup (handle);
   if (f)
@@ -497,24 +495,3 @@ xh_close (u64 handle)
       xh_arm (f, 1);
     }
 }
-
-__clib_export const mihomo_xhttp_vft_t *
-mihomo_xhttp_vft_get (void)
-{
-  static const mihomo_xhttp_vft_t vft = {
-    .version = MIHOMO_XHTTP_ABI,
-    .size = sizeof (vft),
-    .attach = attach,
-    .open = xh_open,
-    .read = xh_read,
-    .write = xh_write,
-    .close = xh_close,
-  };
-  return &vft;
-}
-
-VLIB_PLUGIN_REGISTER () = {
-  .version = VPP_BUILD_VER,
-  .description = "Mihomo XHTTP packet-up transport",
-  .default_disabled = 1,
-};

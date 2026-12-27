@@ -3,7 +3,7 @@
 #define included_mihomo_vless_h
 
 #include <mihomo_session/pair.h>
-#include <mihomo_xhttp/xhttp.h>
+#include <mihomo_vless/xhttp/xhttp.h>
 
 #define VLESS_VERSION	     0
 #define VLESS_CMD_TCP	     1
@@ -44,7 +44,6 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u64 handle;
   mihomo_stream_notify_fn *notify;
-  const char *domain; /* Pinned by the Session pair until finish(). */
   vless_ip4_request_t request;
   vless_response_t response;
   u16 request_sent;
@@ -56,13 +55,14 @@ typedef struct
 } vless_flow_t;
 
 STATIC_ASSERT_SIZEOF (vless_flow_t, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_OFFSET_OF (vless_flow_t, handle, 0);
+STATIC_ASSERT_OFFSET_OF (vless_flow_t, request, sizeof (u64) + sizeof (mihomo_stream_notify_fn *));
 
 static inline void
 vless_init_request (vless_flow_t *f, const u8 uuid[16], const ip4_address_t *target, u16 port,
 		    const char *domain)
 {
   vless_ip4_request_t *req = &f->request;
-  f->domain = domain;
   f->request_size = sizeof (*req);
   req->version = VLESS_VERSION;
   clib_memcpy_fast (req->uuid, uuid, sizeof (req->uuid));
@@ -80,26 +80,31 @@ vless_init_request (vless_flow_t *f, const u8 uuid[16], const ip4_address_t *tar
 }
 
 static inline int
-vless_write_request (vless_flow_t *f, const mihomo_xhttp_vft_t *io)
+vless_write_request (vless_flow_t *f, const char *domain)
 {
+  bool named = f->request.address_type == VLESS_ADDRESS_DOMAIN;
+  if (named && !domain)
+    return -1;
   const u8 *data = (const u8 *) &f->request;
   /* A domain replaces the four address octets with a length and name.
      Complete both spans on the same event unless XHTTP applies backpressure. */
   u32 header =
-    f->domain ? STRUCT_OFFSET_OF (vless_ip4_request_t, dst_address) + 1 : sizeof (f->request);
+    named ? STRUCT_OFFSET_OF (vless_ip4_request_t, dst_address) + 1 : sizeof (f->request);
   if (f->request_sent < header)
     {
-      int written = io->write (f->handle, data + f->request_sent, header - f->request_sent);
+      int written =
+	mihomo_xhttp_write (f->handle, data + f->request_sent, header - f->request_sent);
       if (written < 0)
 	return written;
       f->request_sent += written;
       if (f->request_sent < header)
 	return 0;
     }
-  if (!f->domain)
+  if (!named)
     return 1;
   u32 offset = f->request_sent - header;
-  int n = io->write (f->handle, (const u8 *) f->domain + offset, f->request_size - f->request_sent);
+  int n =
+    mihomo_xhttp_write (f->handle, (const u8 *) domain + offset, f->request_size - f->request_sent);
   if (n < 0)
     return n;
   f->request_sent += n;
@@ -113,15 +118,15 @@ vless_response_complete (const vless_flow_t *f)
 }
 
 static inline int
-vless_read_payload (vless_flow_t *f, const mihomo_xhttp_vft_t *io, u8 *dst, u32 size)
+vless_read_payload (vless_flow_t *f, u8 *dst, u32 size)
 {
   if (!size)
     return 0;
   if (f->response_received < sizeof (f->response))
     {
       u8 *header = (u8 *) &f->response;
-      int n = io->read (f->handle, header + f->response_received,
-			sizeof (f->response) - f->response_received);
+      int n = mihomo_xhttp_read (f->handle, header + f->response_received,
+				 sizeof (f->response) - f->response_received);
       if (n <= 0)
 	return n;
       if (f->response.version != VLESS_VERSION)
@@ -136,12 +141,12 @@ vless_read_payload (vless_flow_t *f, const mihomo_xhttp_vft_t *io, u8 *dst, u32 
      be queued behind them in the same READABLE event. */
   while (f->addons_left)
     {
-      int n = io->read (f->handle, dst, clib_min (size, f->addons_left));
+      int n = mihomo_xhttp_read (f->handle, dst, clib_min (size, f->addons_left));
       if (n <= 0)
 	return n;
       f->addons_left -= n;
     }
-  return io->read (f->handle, dst, size);
+  return mihomo_xhttp_read (f->handle, dst, size);
 }
 
 #endif

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_xhttp/internal.h>
+#include <mihomo_vless/xhttp/internal.h>
 
 static vlib_node_registration_t xh_timer_node;
 

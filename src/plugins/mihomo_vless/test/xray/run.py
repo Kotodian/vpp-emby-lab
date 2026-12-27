@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Use Xray-core cb0b20e, Go, OpenSSL and the dependencies of mihomo_xhttp/test/peer.py.
+"""Use Xray-core cb0b20e, Go, OpenSSL and the dependencies of mihomo_vless/xhttp/test/peer.py.
 Pass --mihomod PATH to exercise YAML reload and automatic retry instead of PAPI.
 Run from the repo root:
 
@@ -28,7 +28,7 @@ from vpp_papi import VPPApiClient
 from endpoint import USER, TARGET, endpoint
 from policy import policy, verify, update, wait_for
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "mihomo_xhttp/test"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "xhttp/test"))
 from xray.run import Bridge, peer
 
 FIRST = b"first fragment"
@@ -39,7 +39,7 @@ BODY = peer.pattern(160003)
 def instance(build, root, workers):
     plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_vless_plugin.so")).parent
     sock = root / "api.sock"
-    names = "acl sfdp_services dpdk http tlsopenssl mihomo mihomo_session mihomo_dns mihomo_xhttp mihomo_vless"
+    names = "acl sfdp_services dpdk http tlsopenssl mihomo mihomo_session mihomo_dns mihomo_vless"
     enabled = " ".join(f"plugin {n}_plugin.so {{ enable }}" for n in names.split())
     config = f"""
 unix {{ nodaemon runtime-dir {root} }}

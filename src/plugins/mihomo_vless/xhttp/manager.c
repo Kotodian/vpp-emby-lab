@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_xhttp/internal.h>
+#include <mihomo_vless/xhttp/internal.h>
 #include <openssl/rand.h>
 
 static vlib_node_registration_t xh_manager_node, xh_signal_node;

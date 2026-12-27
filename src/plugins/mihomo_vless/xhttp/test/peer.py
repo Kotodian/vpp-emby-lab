@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Offline PG peer. Build vpp, dpdk_plugin, http_plugin, tlsopenssl_plugin,
-mihomo_xhttp_plugin and mihomo_xhttp_unittest_plugin. Run with Scapy,
+mihomo_vless_plugin and mihomo_xhttp_unittest_plugin. Run with Scapy,
 libnghttp2 and PYTHONPATH=src/vpp-api/python:<scapy-dir>:
-python3 src/plugins/mihomo_xhttp/test/peer.py build-root/build-m151
+python3 src/plugins/mihomo_vless/xhttp/test/peer.py build-root/build-m151
 """
 
 import argparse
@@ -552,7 +552,7 @@ def drain(peer, cli, result, stats):
 
 
 def run(build, mode, worker):
-    plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_xhttp_plugin.so")).parent
+    plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_vless_plugin.so")).parent
     with tempfile.TemporaryDirectory(dir=build, prefix="xh-") as tmp:
         root = Path(tmp)
         for stem in ("cert", "other"):
@@ -572,7 +572,7 @@ statseg {{ socket-name {root}/stats.sock }}
 buffers {{ page-size 4K }}
 plugins {{ path {plugins} plugin default {{ disable }}
           plugin dpdk_plugin.so {{ enable }} plugin http_plugin.so {{ enable }}
-          plugin tlsopenssl_plugin.so {{ enable }} plugin mihomo_xhttp_plugin.so {{ enable }}
+          plugin tlsopenssl_plugin.so {{ enable }} plugin mihomo_vless_plugin.so {{ enable }}
           plugin mihomo_xhttp_unittest_plugin.so {{ enable }} }}
 dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {root.name} }}
 tls {{ ca-cert-path {ca} }}

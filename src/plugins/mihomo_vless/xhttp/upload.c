@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_xhttp/internal.h>
+#include <mihomo_vless/xhttp/internal.h>
 #include <vppinfra/random.h>
 
 /* One complete request fits the reserved TX FIFO, including the largest
@@ -64,7 +64,7 @@ done:
 }
 
 int
-xh_write (u64 handle, const u8 *src, u32 size)
+mihomo_xhttp_write (u64 handle, const u8 *src, u32 size)
 {
   xh_flow_t *f = xh_lookup (handle);
   if (!f || !f->ready || f->failed || f->get.eof || (!src && size))

@@ -3,7 +3,7 @@
 """Run from the VPP root with peer.py dependencies and Xray-core cb0b20e.
 
 PYTHONPATH=src/vpp-api/python:/home/lqk/build/vpp-emby-lab/deps/python \
-  python3 -B src/plugins/mihomo_xhttp/test/xray/run.py \
+  python3 -B src/plugins/mihomo_vless/xhttp/test/xray/run.py \
   build-root/build-m12m13-check /home/lqk/src/Xray-core \
   /home/lqk/build/vpp-emby-lab/M15.1/xray-peer
 """

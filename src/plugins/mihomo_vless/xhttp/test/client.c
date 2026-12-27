@@ -3,7 +3,7 @@
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 #include <vnet/session/session.h>
-#include <mihomo_xhttp/xhttp.h>
+#include <mihomo_vless/xhttp/xhttp.h>
 
 typedef struct
 {
@@ -14,7 +14,6 @@ typedef struct
   mihomo_xhttp_event_t event;
 } probe_t;
 
-static const mihomo_xhttp_vft_t *api;
 static probe_t probes[128];
 static u32 count;
 static u32 *held;
@@ -31,7 +30,7 @@ notify (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
   p->owner = vlib_get_thread_index ();
   if (p->cancel && event == XHTTP_READY)
     {
-      api->close (handle);
+      mihomo_xhttp_close (handle);
       return;
     }
   u8 block[4096];
@@ -41,7 +40,7 @@ notify (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 	u32 n = clib_min (p->size - p->sent, sizeof (block));
 	for (u32 i = 0; i < n; i++)
 	  block[i] = (p->sent + i) % 251;
-	int rv = api->write (handle, block, n);
+	int rv = mihomo_xhttp_write (handle, block, n);
 	if (rv < 0)
 	  {
 	    p->errors++;
@@ -54,7 +53,7 @@ notify (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
   if (event == XHTTP_READABLE && !p->paused)
     {
       int n;
-      while ((n = api->read (handle, block, sizeof (block))) > 0)
+      while ((n = mihomo_xhttp_read (handle, block, sizeof (block))) > 0)
 	for (int i = 0; i < n; i++)
 	  p->errors += block[i] != (p->received++ % 251);
       p->errors += n < 0;
@@ -65,7 +64,7 @@ static void
 open_on_worker (void *arg)
 {
   u32 id = pointer_to_uword (arg);
-  if (api->open (&probes[id].ep, id, notify))
+  if (mihomo_xhttp_open (&probes[id].ep, id, notify))
     notify (id, ~0ULL, XHTTP_FAILED);
 }
 
@@ -84,15 +83,8 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   u32 port, size, id;
   u8 *name = 0, *path = 0;
 
-  if (!api)
-    {
-      api = mihomo_xhttp_get ();
-      if (!api || api->attach ())
-	{
-	  api = 0;
-	  return clib_error_return (0, "attach failed");
-	}
-    }
+  if (mihomo_xhttp_attach ())
+    return clib_error_return (0, "attach failed");
   /* Hold spare Session slots under the CLI barrier. Leave exactly enough
    * for TLS to complete before HTTP receives the connected callback. */
   u32 thread;
@@ -165,7 +157,7 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       count++;
       return 0;
     }
-  int rv = api->open (&ep, count, notify);
+  int rv = mihomo_xhttp_open (&ep, count, notify);
   if (rv)
     return clib_error_return (0, "open failed %d", rv);
   count++;

@@ -3,9 +3,6 @@
 #define included_mihomo_xhttp_h
 
 #include <vnet/ip/ip46_address.h>
-#include <vlib/unix/plugin.h>
-
-#define MIHOMO_XHTTP_ABI 2
 
 typedef struct
 {
@@ -38,23 +35,11 @@ typedef void (*mihomo_xhttp_notify_t) (u64 cookie, u64 handle, mihomo_xhttp_even
  * A short transfer means retry on READABLE/WRITABLE. Close aborts
  * and suppresses subsequent callbacks.
  */
-typedef struct
-{
-  u32 version, size;
-  int (*attach) (void);
-  int (*open) (const mihomo_xhttp_endpoint_t *, u64 cookie, mihomo_xhttp_notify_t);
-  int (*read) (u64 handle, u8 *dst, u32 size);
-  int (*write) (u64 handle, const u8 *src, u32 size);
-  void (*close) (u64 handle);
-} mihomo_xhttp_vft_t;
-
-static inline const mihomo_xhttp_vft_t *
-mihomo_xhttp_get (void)
-{
-  const mihomo_xhttp_vft_t *(*get) (void) =
-    vlib_get_plugin_symbol ("mihomo_xhttp_plugin.so", "mihomo_xhttp_vft_get");
-  const mihomo_xhttp_vft_t *v = get ? get () : 0;
-  return v && v->version == MIHOMO_XHTTP_ABI && v->size >= sizeof (*v) ? v : 0;
-}
+__clib_export int mihomo_xhttp_attach (void);
+__clib_export int mihomo_xhttp_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie,
+				     mihomo_xhttp_notify_t notify);
+__clib_export int mihomo_xhttp_read (u64 handle, u8 *dst, u32 size);
+__clib_export int mihomo_xhttp_write (u64 handle, const u8 *src, u32 size);
+__clib_export void mihomo_xhttp_close (u64 handle);
 
 #endif

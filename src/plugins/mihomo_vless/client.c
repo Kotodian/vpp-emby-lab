@@ -23,7 +23,6 @@ typedef struct
 
 static vless_config_t *configs;
 static vless_flow_t *flows;
-static const mihomo_xhttp_vft_t *io;
 static mihomo_session_stream_fn *set_stream;
 static mihomo_session_target_domain_fn *target_domain;
 
@@ -66,8 +65,14 @@ finish (u32 id, bool error, bool notify)
 static void
 on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
 {
+  /* Session pins the pair index until finish or close. A READY callback
+   * hands it to the RX owner, which supplies the handle on later events. */
+  if (PREDICT_FALSE (!cookie || cookie >= vec_len (flows)))
+    return;
   u32 id = cookie;
   vless_flow_t *f = &flows[id];
+  if (PREDICT_FALSE (!f->notify || (f->handle != SESSION_INVALID_HANDLE && f->handle != handle)))
+    return;
   switch (event)
     {
     case XHTTP_FAILED:
@@ -90,10 +95,11 @@ on_event (u64 cookie, u64 handle, mihomo_xhttp_event_t event)
     {
       if (event == XHTTP_READABLE)
 	return;
-      int rv = vless_write_request (f, io);
+      const char *domain = f->request.address_type == VLESS_ADDRESS_DOMAIN ? target_domain (id) : 0;
+      int rv = vless_write_request (f, domain);
       if (rv < 0)
 	{
-	  io->close (handle);
+	  mihomo_xhttp_close (handle);
 	  finish (id, true, true);
 	}
       else if (rv)
@@ -109,10 +115,11 @@ open_stream (u32 index, u32 id, const ip4_address_t *target, u16 port,
 {
   vless_config_t *cfg = pool_elt_at_index (configs, index);
   vless_flow_t *f = &flows[id];
+  f->handle = SESSION_INVALID_HANDLE;
   f->notify = notify;
   vless_init_request (f, cfg->uuid, target, port, target_domain ? target_domain (id) : 0);
   count (OPENED, 1);
-  int rv = io->open (&cfg->endpoint, id, on_event);
+  int rv = mihomo_xhttp_open (&cfg->endpoint, id, on_event);
   if (rv)
     finish (id, true, false);
   return rv;
@@ -122,7 +129,7 @@ static int
 read_stream (u32 id, u8 *dst, u32 size)
 {
   vless_flow_t *f = &flows[id];
-  int n = vless_read_payload (f, io, dst, size);
+  int n = vless_read_payload (f, dst, size);
   if (n < 0)
     f->failed = true;
   else if (n)
@@ -136,7 +143,7 @@ write_stream (u32 id, const u8 *src, u32 size)
   vless_flow_t *f = &flows[id];
   if (f->blocked)
     return 0;
-  int n = io->write (f->handle, src, size);
+  int n = mihomo_xhttp_write (f->handle, src, size);
   f->blocked = n >= 0 && (u32) n < size;
   if (n < 0)
     f->failed = true;
@@ -149,7 +156,7 @@ static void
 close_stream (u32 id)
 {
   vless_flow_t *f = &flows[id];
-  io->close (f->handle);
+  mihomo_xhttp_close (f->handle);
   finish (id, f->failed, false);
 }
 
@@ -215,11 +222,11 @@ configure (vl_api_mihomo_vless_add_del_t *mp)
   clib_memcpy_fast (next.uuid, mp->uuid, sizeof (next.uuid));
   if (old && !memcmp (old, &next, sizeof (next)))
     return 0;
-  if (!io || !set_stream || !session_main_is_enabled ())
+  if (!set_stream || !session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
   if (!flows)
     {
-      if (io->attach ())
+      if (mihomo_xhttp_attach ())
 	return VNET_API_ERROR_INIT_FAILED;
       vec_validate_aligned (flows, vlib_get_n_threads () * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
       for (u32 i = 0; i < ARRAY_LEN (counters); i++)
@@ -273,7 +280,6 @@ vl_api_mihomo_vless_dump_t_handler (vl_api_mihomo_vless_dump_t *mp)
 static clib_error_t *
 vless_init (vlib_main_t *vm)
 {
-  io = mihomo_xhttp_get ();
   target_domain =
     vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_target_domain");
   set_stream = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");

@@ -5,7 +5,7 @@
 #include <vnet/session/application.h>
 #include <vnet/session/application_interface.h>
 #include <http/http.h>
-#include <mihomo_xhttp/xhttp.h>
+#include <mihomo_vless/xhttp/xhttp.h>
 
 #define XH_BATCH       16
 #define XH_PARENTS     8
@@ -104,13 +104,21 @@ typedef struct
 
 typedef struct
 {
-  u64 handle, cookie, sequence;
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  u64 handle, cookie;
   mihomo_xhttp_notify_t notify;
   u32 parent_index, base_len;
-  xh_stream_t get, post;
-  u8 *target, *query, *pending;
-  f64 due, activity, post_started, next_post, opened;
+  xh_stream_t get;
   bool ready, readable, writable, failed, cancelled;
+
+  CLIB_CACHE_LINE_ALIGN_MARK (upload);
+  xh_stream_t post;
+  u8 *pending;
+  f64 due, activity, post_started, next_post;
+
+  u64 sequence;
+  u8 *target, *query;
+  f64 opened;
 } xh_flow_t;
 
 typedef struct
@@ -152,6 +160,14 @@ typedef enum
 
 STATIC_ASSERT (XH_FLOWS == STRUCT_BITS_OF (xh_worker_t, free_flows), "one free bit per flow");
 STATIC_ASSERT_SIZEOF (xh_parent_t, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT_OFFSET_OF (xh_parent_t, state, 0);
+STATIC_ASSERT_SIZEOF (xh_stream_t, 24);
+STATIC_ASSERT_OFFSET_OF (xh_stream_t, session, 0);
+STATIC_ASSERT_OFFSET_OF (xh_flow_t, post, CLIB_CACHE_LINE_BYTES);
+STATIC_ASSERT (sizeof (xh_flow_t) % CLIB_CACHE_LINE_BYTES == 0, "flow slots share a cache line");
+STATIC_ASSERT_OFFSET_OF (xh_worker_t, dial_state, 0);
+STATIC_ASSERT (STRUCT_OFFSET_OF (xh_worker_t, flows) % CLIB_CACHE_LINE_BYTES == 0,
+	       "unaligned flow storage");
 STATIC_ASSERT (sizeof (xh_worker_t) % CLIB_CACHE_LINE_BYTES == 0, "workers share a cache line");
 STATIC_ASSERT (sizeof (xh_dial_t) % CLIB_CACHE_LINE_BYTES == 0, "dial payloads share a cache line");
 
@@ -205,8 +221,6 @@ void xh_parent_closed (xh_parent_t *p);
 
 void xh_release (xh_flow_t *f, mihomo_xhttp_event_t event);
 int xh_request (xh_flow_t *f, bool post);
-int xh_write (u64 handle, const u8 *src, u32 size);
-int xh_read (u64 handle, u8 *dst, u32 size);
 int xh_rx (session_t *s);
 void xh_disconnect (session_t *s);
 void xh_reset (session_t *s);

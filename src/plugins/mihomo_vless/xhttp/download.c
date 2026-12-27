@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_xhttp/internal.h>
+#include <mihomo_vless/xhttp/internal.h>
 
 static void
 consumed (session_t *s, u32 n)
@@ -74,7 +74,7 @@ xh_rx (session_t *s)
 }
 
 int
-xh_read (u64 handle, u8 *dst, u32 size)
+mihomo_xhttp_read (u64 handle, u8 *dst, u32 size)
 {
   xh_flow_t *f = xh_lookup (handle);
   if (!f || f->failed || (!dst && size))

@@ -25,6 +25,10 @@ typedef enum
   MIHOMO_STREAM_ERROR,
 } mihomo_stream_event_t;
 
+/* Called synchronously during outbound open. Immutable until close or terminal notification.
+   NULL selects the original IPv4 address. The original port always applies. */
+typedef const char *mihomo_session_target_domain_fn (u32 id);
+
 typedef void mihomo_stream_notify_fn (u32 id, mihomo_stream_event_t event);
 
 /* Datagram adapters run over a native TCP Session. The connect thread

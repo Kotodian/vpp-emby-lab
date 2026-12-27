@@ -5,9 +5,10 @@
 #include <mihomo_session/pair.h>
 #include <mihomo_xhttp/xhttp.h>
 
-#define VLESS_VERSION	  0
-#define VLESS_CMD_TCP	  1
-#define VLESS_ADDRESS_IP4 1
+#define VLESS_VERSION	     0
+#define VLESS_CMD_TCP	     1
+#define VLESS_ADDRESS_IP4    1
+#define VLESS_ADDRESS_DOMAIN 2
 
 /* IPv4 TCP request without addons. Session supplies both destination
    fields in network byte order. */
@@ -18,7 +19,11 @@ typedef CLIB_PACKED (struct {
   u8 command;
   u16 dst_port;
   u8 address_type;
-  ip4_address_t dst_address;
+  union
+  {
+    ip4_address_t dst_address;
+    u8 domain_len;
+  };
 }) vless_ip4_request_t;
 
 typedef struct
@@ -39,9 +44,11 @@ typedef struct
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u64 handle;
   mihomo_stream_notify_fn *notify;
+  const char *domain; /* Pinned by the Session pair until finish(). */
   vless_ip4_request_t request;
   vless_response_t response;
-  u8 request_sent;
+  u16 request_sent;
+  u16 request_size;
   u8 response_received;
   u8 addons_left;
   bool failed;
@@ -51,9 +58,12 @@ typedef struct
 STATIC_ASSERT_SIZEOF (vless_flow_t, CLIB_CACHE_LINE_BYTES);
 
 static inline void
-vless_init_request (vless_ip4_request_t *req, const u8 uuid[16], const ip4_address_t *target,
-		    u16 port)
+vless_init_request (vless_flow_t *f, const u8 uuid[16], const ip4_address_t *target, u16 port,
+		    const char *domain)
 {
+  vless_ip4_request_t *req = &f->request;
+  f->domain = domain;
+  f->request_size = sizeof (*req);
   req->version = VLESS_VERSION;
   clib_memcpy_fast (req->uuid, uuid, sizeof (req->uuid));
   req->addons_len = 0;
@@ -61,17 +71,39 @@ vless_init_request (vless_ip4_request_t *req, const u8 uuid[16], const ip4_addre
   req->dst_port = port;
   req->address_type = VLESS_ADDRESS_IP4;
   req->dst_address = *target;
+  if (domain)
+    {
+      req->address_type = VLESS_ADDRESS_DOMAIN;
+      req->domain_len = strlen (domain);
+      f->request_size = STRUCT_OFFSET_OF (vless_ip4_request_t, dst_address) + 1 + req->domain_len;
+    }
 }
 
 static inline int
 vless_write_request (vless_flow_t *f, const mihomo_xhttp_vft_t *io)
 {
   const u8 *data = (const u8 *) &f->request;
-  int n = io->write (f->handle, data + f->request_sent, sizeof (f->request) - f->request_sent);
+  /* A domain replaces the four address octets with a length and name.
+     Complete both spans on the same event unless XHTTP applies backpressure. */
+  u32 header =
+    f->domain ? STRUCT_OFFSET_OF (vless_ip4_request_t, dst_address) + 1 : sizeof (f->request);
+  if (f->request_sent < header)
+    {
+      int written = io->write (f->handle, data + f->request_sent, header - f->request_sent);
+      if (written < 0)
+	return written;
+      f->request_sent += written;
+      if (f->request_sent < header)
+	return 0;
+    }
+  if (!f->domain)
+    return 1;
+  u32 offset = f->request_sent - header;
+  int n = io->write (f->handle, (const u8 *) f->domain + offset, f->request_size - f->request_sent);
   if (n < 0)
     return n;
   f->request_sent += n;
-  return f->request_sent == sizeof (f->request);
+  return f->request_sent == f->request_size;
 }
 
 static inline bool

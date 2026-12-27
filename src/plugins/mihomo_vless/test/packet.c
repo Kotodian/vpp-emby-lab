@@ -48,7 +48,7 @@ main (void)
   const u8 expected[] = { 0,  0,  1,  2,  3, 4, 5,    6,    7, 8,   9,	10,  11,
 			  12, 13, 14, 15, 0, 1, 0x12, 0x34, 1, 198, 51, 100, 42 };
   vless_flow_t flow = { .handle = 0 };
-  vless_init_request (&flow.request, expected + 1, &target, clib_host_to_net_u16 (0x1234));
+  vless_init_request (&flow, expected + 1, &target, clib_host_to_net_u16 (0x1234), 0);
   limit = -1;
   CHECK (vless_write_request (&flow, &io) < 0);
   limit = 0;
@@ -58,6 +58,21 @@ main (void)
     CHECK (vless_write_request (&flow, &io) == 0);
   CHECK (vless_write_request (&flow, &io) == 1);
   CHECK (available == sizeof (expected) && !memcmp (wire, expected, available));
+
+  /* Exercise short writes on both sides of the domain length byte and
+     offsets above 255 without expanding the per-flow cache line. */
+  char domain[254];
+  memset (domain, 'a', 253);
+  domain[63] = domain[127] = domain[191] = '.';
+  domain[253] = 0;
+  available = 0;
+  flow = (vless_flow_t){ .handle = 0 };
+  vless_init_request (&flow, expected + 1, &target, clib_host_to_net_u16 (0x1234), domain);
+  limit = 1;
+  for (int i = 0; i < 275; i++)
+    CHECK (vless_write_request (&flow, &io) == (i == 274));
+  CHECK (available == 276 && !memcmp (wire, expected, 21));
+  CHECK (wire[21] == 2 && wire[22] == 253 && !memcmp (wire + 23, domain, 253));
 
   u8 dst[8];
   for (u32 addons = 0; addons <= 255; addons++)

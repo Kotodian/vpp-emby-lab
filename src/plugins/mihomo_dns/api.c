@@ -112,8 +112,40 @@ vl_api_mihomo_dns_config_t_handler (vl_api_mihomo_dns_config_t *mp)
   ip4_address_t server = {};
   if (mp->enable)
     ip4_address_decode (mp->server, &server);
-  int rv = bootstrap_configure (mp->enable, server, mp->capacity, mp->timeout_ms);
+  int rv = bootstrap_configure (mp->enable, server, mp->capacity, mp->timeout_ms,
+				(bootstrap_endpoint_t){});
   REPLY_MACRO_END (VL_API_MIHOMO_DNS_CONFIG_REPLY);
+}
+
+static bool
+valid_string (const u8 *s, u32 size)
+{
+  u32 len = strnlen ((const char *) s, size);
+  if (len == size)
+    return false;
+  for (u32 i = len + 1; i < size; i++)
+    if (s[i])
+      return false;
+  return true;
+}
+
+static void
+vl_api_mihomo_dns_upstream_t_handler (vl_api_mihomo_dns_upstream_t *mp)
+{
+  vl_api_mihomo_dns_upstream_reply_t *rmp;
+  int rv = VNET_API_ERROR_INVALID_VALUE;
+  if (valid_string (mp->hostname, sizeof (mp->hostname)) &&
+      valid_string (mp->path, sizeof (mp->path)))
+    {
+      ip4_address_t server;
+      ip4_address_decode (mp->server, &server);
+      bootstrap_endpoint_t ep = { .transport = (bootstrap_transport_t) mp->transport,
+				  .port = mp->port };
+      clib_memcpy (ep.hostname, mp->hostname, sizeof (ep.hostname));
+      clib_memcpy (ep.path, mp->path, sizeof (ep.path));
+      rv = bootstrap_configure (true, server, mp->capacity, mp->timeout_ms, ep);
+    }
+  REPLY_MACRO_END (VL_API_MIHOMO_DNS_UPSTREAM_REPLY);
 }
 
 static void
@@ -126,18 +158,11 @@ vl_api_mihomo_dns_resolve_t_handler (vl_api_mihomo_dns_resolve_t *mp)
   };
   if (!bootstrap.owners)
     cmd.rv = VNET_API_ERROR_FEATURE_DISABLED;
-  else if (!bootstrap_encode_name ((const char *) mp->name, cmd.name))
+  else if (!valid_string (mp->name, sizeof (mp->name)) ||
+	   !bootstrap_encode_name ((const char *) mp->name, cmd.name))
     cmd.rv = VNET_API_ERROR_INVALID_VALUE;
   else
     {
-      u32 len = strlen ((const char *) mp->name);
-      for (u32 i = len + 1; i < sizeof (mp->name); i++)
-	if (mp->name[i])
-	  {
-	    cmd.rv = VNET_API_ERROR_INVALID_VALUE;
-	    reply (&cmd);
-	    return;
-	  }
       /* Diagnostics consistently visit one shard for each canonical name. */
       u32 hash = clib_crc32c (cmd.name, strlen ((char *) cmd.name));
       u32 thread = bootstrap_owner_thread (hash % bootstrap.owners);

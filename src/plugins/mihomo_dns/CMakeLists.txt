@@ -5,6 +5,8 @@ add_vpp_plugin(mihomo_dns
   resolver.c
   upstream.c
   session.c
+  stream.c
+  doh.c
   runtime.c
 
   INSTALL_HEADERS

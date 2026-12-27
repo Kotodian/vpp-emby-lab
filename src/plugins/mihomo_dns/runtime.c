@@ -64,6 +64,8 @@ set_deadline (bootstrap_worker_t *worker, bootstrap_entry_t *entry, f64 deadline
 static void
 finish_request (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 {
+  if (entry->stream)
+    bootstrap_stream_remove (worker, entry);
   hash_unset (worker->by_id, entry->id);
   worker->pending--;
 }
@@ -76,8 +78,8 @@ release_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
   pool_put (worker->entries, entry);
 }
 
-static void
-expire_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
+void
+bootstrap_expire_entry (bootstrap_worker_t *worker, bootstrap_entry_t *entry)
 {
   if (entry->state == MIHOMO_DNS_STATE_PENDING)
     {
@@ -106,7 +108,7 @@ expire_due (bootstrap_worker_t *worker, f64 now)
 	    {
 	      bootstrap_entry_t *entry = pool_elt_at_index (worker->entries, i * uword_bits + slot);
 	      if (entry->deadline <= now)
-		expire_entry (worker, entry);
+		bootstrap_expire_entry (worker, entry);
 	      else
 		group->due = clib_min (group->due, entry->deadline);
 	    }
@@ -128,7 +130,7 @@ bootstrap_pending (bootstrap_worker_t *worker, u16 id, ip4_address_t source, con
 	{
 	  if (entry->deadline > now)
 	    return entry;
-	  expire_entry (worker, entry);
+	  bootstrap_expire_entry (worker, entry);
 	}
     }
   worker->late++;
@@ -169,7 +171,7 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
   bootstrap_entry_t *entry = index ? pool_elt_at_index (worker->entries, *index) : 0;
   if (entry && entry->deadline <= now)
     {
-      expire_entry (worker, entry);
+      bootstrap_expire_entry (worker, entry);
       entry = 0;
     }
   if (entry)
@@ -197,7 +199,7 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
       pool_get_zero (worker->entries, entry);
       clib_memcpy (entry->name, name, sizeof (entry->name));
       int rv = bootstrap_new_id (worker, &entry->id);
-      if (!rv)
+      if (!rv && bootstrap.endpoint.transport == BOOT_UDP)
 	rv = bootstrap_send (vm, entry);
       if (rv)
 	{
@@ -209,6 +211,8 @@ bootstrap_lookup (vlib_main_t *vm, const u8 *name, bool lookup_only, mihomo_dns_
       hash_set_mem (worker->by_name, entry->name, entry - worker->entries);
       hash_set (worker->by_id, entry->id, entry - worker->entries);
       set_deadline (worker, entry, now + bootstrap.timeout_ms * 1e-3);
+      if (bootstrap.endpoint.transport != BOOT_UDP)
+	bootstrap_stream_queue (worker, entry);
       worker->queries++;
       worker->pending++;
       worker->peak = clib_max (worker->peak, pool_elts (worker->entries));

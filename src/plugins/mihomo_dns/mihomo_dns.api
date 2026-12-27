@@ -32,8 +32,8 @@ enum mihomo_dns_state : u8
     Missing after failure, timeout or expiry. A configuration change can
     cancel an outstanding command with EAGAIN.
     Names are ASCII hostnames. Only READY carries an address. Return the
-    first IN A following in-order aliases in a single UDP reply (max 512
-    bytes). Truncation, DNS errors and zero cache lifetime increment failed. */
+    first IN A following in-order aliases in a single response. UDP truncation retries over TCP.
+    DNS errors and zero cache lifetime increment failed. */
 define mihomo_dns_resolve
 {
   u32 client_index;
@@ -82,4 +82,34 @@ define mihomo_dns_stats_reply
   u32 queued;
   u64 handoff_drops;
   u64 queue_drops;
+};
+
+enum mihomo_dns_transport : u8
+{
+  MIHOMO_DNS_UDP = 0,
+  MIHOMO_DNS_TCP = 1,
+  MIHOMO_DNS_DOT = 2,
+  MIHOMO_DNS_DOH = 3,
+  MIHOMO_DNS_DOQ = 4,
+  MIHOMO_DNS_DOH3 = 5,
+};
+
+/** Enable Session first. Configure one IPv4 upstream in table 0. Use the original config API to
+    disable. The IPv4 address selects the peer without recursive lookup.
+    Port zero selects 53, 853 or 443. Encrypted transports require a
+    certificate hostname. DoH uses HTTP/2, DoH3 uses HTTP/3.
+    Both require the http plugin and default to POST /dns-query.
+    Load tlsopenssl for DoT and DoH, quic and quic_quicly for DoQ and DoH3.
+    Configure trusted roots for the corresponding TLS engine. */
+autoreply define mihomo_dns_upstream
+{
+  u32 client_index;
+  u32 context;
+  vl_api_mihomo_dns_transport_t transport;
+  vl_api_ip4_address_t server;
+  u16 port;
+  string hostname[254];
+  string path[256];
+  u32 capacity;
+  u32 timeout_ms;
 };

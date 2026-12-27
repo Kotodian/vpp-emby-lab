@@ -134,12 +134,12 @@ answer (const u8 *msg, u32 size, u32 pos, u32 count, u8 *target, ip4_address_t *
 
 void
 bootstrap_receive (vlib_main_t *vm, bootstrap_worker_t *worker, ip4_address_t local, const u8 *msg,
-		   u32 size)
+		   u32 size, bool stream, u32 age)
 {
   const dns_header_t *dns = (const void *) msg;
   u8 name[255];
 
-  if (size < sizeof (*dns) || size > 512)
+  if (size < sizeof (*dns))
     goto invalid;
   u16 flags = clib_net_to_host_u16 (dns->flags);
   if ((flags & (DNS_QR | DNS_OPCODE_MASK)) != DNS_QR || dns->qdcount != clib_host_to_net_u16 (1))
@@ -155,6 +155,16 @@ bootstrap_receive (vlib_main_t *vm, bootstrap_worker_t *worker, ip4_address_t lo
   bootstrap_entry_t *entry = bootstrap_pending (worker, dns->id, local, name, vlib_time_now (vm));
   if (!entry)
     return;
+  if (entry->stream != stream)
+    {
+      worker->late++;
+      return;
+    }
+  if (!stream && (flags & DNS_TC) && !(flags & DNS_RCODE_MASK))
+    {
+      bootstrap_stream_queue (worker, entry);
+      return;
+    }
   ip4_address_t address = {};
   u32 ttl = 0;
   if (!(flags & (DNS_TC | DNS_RCODE_MASK)))
@@ -166,7 +176,7 @@ bootstrap_receive (vlib_main_t *vm, bootstrap_worker_t *worker, ip4_address_t lo
       if (!result)
 	ttl = 0;
     }
-  bootstrap_complete (vm, worker, entry, address, ttl);
+  bootstrap_complete (vm, worker, entry, address, ttl > age ? ttl - age : 0);
   return;
 
 invalid:

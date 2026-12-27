@@ -1,10 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_dns/resolver.h>
+#include <mihomo_dns/stream.h>
+#include <vlib/unix/plugin.h>
 #include <vnet/ip/ip_sas.h>
-#include <vnet/session/session.h>
-#include <vnet/session/application.h>
-#include <vnet/session/application_interface.h>
 #include <sys/random.h>
 
 /* A connectionless Session endpoint accepts replies on any RX worker.
@@ -16,6 +14,7 @@ typedef struct
   svm_fifo_t *rx, *tx;
   u16 port;
   bool retry;
+  f64 retry_at;
 } dns_channel_t;
 
 static dns_channel_t *channels;
@@ -31,6 +30,8 @@ VLIB_NODE_COUNTERS_ENUM (DNS, dns_rx_counters);
 static int
 rx_ready (session_t *s)
 {
+  if (!(s->flags & SESSION_F_IS_CLESS))
+    return dns_stream_rx (s);
   vlib_main_t *vm = vlib_get_main ();
   if (s->opaque != vm->thread_index)
     vlib_node_increment_counter (vm, dns_rx_node.index, DNS_REMOTE, 1);
@@ -53,28 +54,16 @@ reject_accept (session_t *s)
 }
 
 static int
-reject_connect (u32 app_worker, u32 context, session_t *s, session_error_t error)
-{
-  return -1;
-}
-
-static void
-disconnect (session_t *s)
-{
-  vnet_disconnect_args_t args = { .app_index = app_index, .handle = session_handle (s) };
-  vnet_disconnect_session (&args);
-}
-
-static int
 attach (void)
 {
   session_cb_vft_t callbacks = {
     .add_segment_callback = segment_event,
     .del_segment_callback = segment_event,
     .session_accept_callback = reject_accept,
-    .session_connected_callback = reject_connect,
-    .session_disconnect_callback = disconnect,
-    .session_reset_callback = disconnect,
+    .session_connected_callback = dns_stream_connected,
+    .session_disconnect_callback = dns_stream_close,
+    .session_reset_callback = dns_stream_reset,
+    .session_cleanup_callback = dns_stream_cleanup,
     .builtin_app_rx_callback = rx_ready,
   };
   u64 options[APP_OPTIONS_N_OPTIONS] = {
@@ -95,6 +84,7 @@ attach (void)
   if (rv)
     return rv;
   app_index = a.app_index;
+  dns_stream_init (app_index);
   vec_validate_aligned (channels, vlib_num_workers (), CLIB_CACHE_LINE_BYTES);
   return 0;
 }
@@ -145,11 +135,21 @@ unlisten_channel (u32 thread)
 }
 
 int
-bootstrap_channels_configure (u32 owners)
+bootstrap_channels_configure (u32 owners, bootstrap_transport_t transport)
 {
   int rv = 0;
   if (owners && !session_main_is_enabled ())
     return VNET_API_ERROR_FEATURE_DISABLED;
+  if ((transport == BOOT_DOH || transport == BOOT_DOH3) &&
+      !vlib_get_plugin_symbol ("http_plugin.so", "vlib_plugin_registration"))
+    return VNET_API_ERROR_UNSUPPORTED;
+  if ((transport == BOOT_DOT || transport == BOOT_DOH) &&
+      !vlib_get_plugin_symbol ("tlsopenssl_plugin.so", "vlib_plugin_registration"))
+    return VNET_API_ERROR_UNSUPPORTED;
+  if ((transport == BOOT_DOQ || transport == BOOT_DOH3) &&
+      (!vlib_get_plugin_symbol ("quic_plugin.so", "vlib_plugin_registration") ||
+       !vlib_get_plugin_symbol ("quic_quicly_plugin.so", "vlib_plugin_registration")))
+    return VNET_API_ERROR_UNSUPPORTED;
   if (owners && app_index == APP_INVALID_INDEX)
     {
       rv = attach ();
@@ -158,19 +158,25 @@ bootstrap_channels_configure (u32 owners)
     }
 
   /* Reserve new listeners before disposing of the live configuration. */
-  u32 active = bootstrap.owners;
-  while (active < owners)
+  u32 old = bootstrap.endpoint.transport == BOOT_UDP ? bootstrap.owners : 0;
+  u32 target = transport == BOOT_UDP ? owners : 0;
+  u32 active = old;
+  while (active < target)
     {
       rv = listen_channel (bootstrap_owner_thread (active));
       if (rv)
 	{
+	  target = old;
 	  owners = bootstrap.owners;
 	  break;
 	}
       active++;
     }
-  while (active > owners)
+  while (active > target)
     unlisten_channel (bootstrap_owner_thread (--active));
+  if (!rv)
+    for (u32 i = 0; i < clib_max (bootstrap.owners, owners); i++)
+      bootstrap_stream_reset (bootstrap_owner_thread (i));
   if (!owners && app_index != APP_INVALID_INDEX)
     {
       vnet_app_detach_args_t detach = { .app_index = app_index, .api_client_index = ~0 };
@@ -189,7 +195,11 @@ notify_tx (vlib_main_t *vm, dns_channel_t *channel)
   channel->retry = app_send_io_evt_to_vpp (mq, channel->tx->vpp_session_index,
 					   SESSION_IO_EVT_TX_MAIN, SVM_Q_NOWAIT) != 0;
   if (channel->retry)
-    vlib_node_set_interrupt_pending (vm, dns_rx_node.index);
+    {
+      channel->retry_at = vlib_time_now (vm) + 1e-3;
+      if (!vlib_node_is_scheduled (vm, dns_rx_node.index))
+	vlib_node_schedule (vm, dns_rx_node.index, 1e-3);
+    }
 }
 
 int
@@ -203,7 +213,7 @@ bootstrap_send (vlib_main_t *vm, bootstrap_entry_t *entry)
     .lcl_ip.ip4 = entry->source,
     .lcl_port = channel->port,
     .rmt_ip.ip4 = bootstrap.server,
-    .rmt_port = clib_host_to_net_u16 (53),
+    .rmt_port = clib_host_to_net_u16 (bootstrap.endpoint.port),
   };
   u8 msg[512];
   u32 size = bootstrap_query (entry, msg);
@@ -222,7 +232,13 @@ VLIB_NODE_FN (dns_rx_node)
   if (!channel->rx)
     return 0;
   if (channel->retry)
-    notify_tx (vm, channel);
+    {
+      f64 delay = channel->retry_at - vlib_time_now (vm);
+      if (delay > 0)
+	vlib_node_schedule (vm, node->node_index, delay);
+      else
+	notify_tx (vm, channel);
+    }
 
   svm_fifo_t *rx = channel->rx;
   u32 n = 0;
@@ -231,13 +247,13 @@ VLIB_NODE_FN (dns_rx_node)
       session_dgram_hdr_t hdr;
       svm_fifo_peek (rx, 0, sizeof (hdr), (u8 *) &hdr);
       if (!hdr.is_ip4 || hdr.rmt_ip.ip4.as_u32 != bootstrap.server.as_u32 ||
-	  hdr.rmt_port != clib_host_to_net_u16 (53) || hdr.data_length > 512)
+	  hdr.rmt_port != clib_host_to_net_u16 (bootstrap.endpoint.port) || hdr.data_length > 512)
 	worker->invalid++;
       else
 	{
 	  u8 msg[512];
 	  svm_fifo_peek (rx, sizeof (hdr), hdr.data_length, msg);
-	  bootstrap_receive (vm, worker, hdr.lcl_ip.ip4, msg, hdr.data_length);
+	  bootstrap_receive (vm, worker, hdr.lcl_ip.ip4, msg, hdr.data_length, false, 0);
 	}
       svm_fifo_dequeue_drop (rx, sizeof (hdr) + hdr.data_length);
       n++;

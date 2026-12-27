@@ -2,7 +2,11 @@
 name: Mihomo bootstrap DNS
 maintainer: QianKaiLin <417350372@qq.com>
 features:
-  - Resolve IPv4 A records via VPP Session datagrams in table 0 (enable Session first)
+  - Resolve IPv4 A records via VPP Session in table 0 (enable Session first)
+  - UDP with TCP retry on truncation, or persistent TCP
+  - DoT and DoH over HTTP/2 with tlsopenssl, DoQ and DoH3 with quic and quic_quicly
+  - HTTPS POST via the http plugin, with DNS TTL adjusted for HTTP Age
+  - Verify encrypted upstream identity against the configured hostname and engine trust store
   - Coalesce and cache names on the calling packet thread with scheduled expiry
   - Notify each DNS owner to read its receive FIFO across RX workers
   - Read resolver state, timeouts and queue drops through the binary API

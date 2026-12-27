@@ -25,10 +25,33 @@ def check_domain(api, workers, capacity):
         ok(api.mihomo_group_member_add_del(is_add=True, group=name, outbound=name))
         ok(api.mihomo_group_select(group=name, outbound=name))
 
+    def path_counts():
+        lines = api.cli_inband(cmd="show fib memory").reply.splitlines()
+        return {
+            cols[0]: int(cols[2])
+            for cols in map(str.split, lines)
+            if cols and cols[0] in ("Path", "Path-list")
+        }
+
     def remove():
         return api.mihomo_group_member_add_del(
             is_add=False, group="allow", outbound="allow"
         )
+
+    before = path_counts()
+    assert len(before) == 2
+    large = [dict(kind=1, pattern=f"host{i}.example", group="allow") for i in range(2048)]
+    ok(table(large))
+    assert list(api.mihomo_domain_table_dump())[0].count == len(large)
+    assert table(large + large[:1]).retval < 0
+    live = path_counts()
+    assert live == {key: value + 1 for key, value in before.items()}
+    ok(api.mihomo_group_member_add_del(is_add=True, group="allow", outbound="deny"))
+    for member in ("deny", "allow"):
+        ok(api.mihomo_group_select(group="allow", outbound=member))
+        assert path_counts() == live
+    ok(table([]))
+    assert path_counts() == before
 
     keys = [
         dict(kind=1, pattern="one.example", group="allow"),

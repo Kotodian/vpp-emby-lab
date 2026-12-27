@@ -12,7 +12,9 @@ typedef enum
 {
   MIHOMO_NEXT_DROP,
   MIHOMO_NEXT_SFDP,
-  MIHOMO_N_NEXT
+  MIHOMO_N_NEXT,
+  MIHOMO_NEXT_RULE = MIHOMO_N_NEXT,
+  MIHOMO_GROUP_N_NEXT
 } mihomo_next_t;
 
 /* The supported synchronous service chain preserves the SFDP opaque header.

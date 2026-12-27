@@ -119,8 +119,10 @@ VLIB_REGISTER_NODE (mihomo_group_node) = {
   .type = VLIB_NODE_TYPE_INTERNAL,
   .n_errors = MIHOMO_N_ERROR,
   .error_strings = mihomo_errors,
-  .n_next_nodes = MIHOMO_N_NEXT,
-  .next_nodes = { [MIHOMO_NEXT_DROP] = "error-drop", [MIHOMO_NEXT_SFDP] = "sfdp-lookup-ip4" },
+  .n_next_nodes = MIHOMO_GROUP_N_NEXT,
+  .next_nodes = { [MIHOMO_NEXT_DROP] = "error-drop",
+		  [MIHOMO_NEXT_SFDP] = "sfdp-lookup-ip4",
+		  [MIHOMO_NEXT_RULE] = "mihomo-rule-ip4" },
 };
 
 void

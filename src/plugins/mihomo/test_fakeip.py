@@ -163,6 +163,56 @@ def check_fakeip(api, workers, capacity):
             assert back[proto].dport == 4321
             checksums(back, proto)
 
+        # The no-resolve /32 projected into the FIB must be skipped before
+        # DNS. The later /24 still wins after the resolver completes.
+        keys = [
+            dict(kind=2, pattern="example", group="deny"),
+            dict(kind=1, pattern="host1.example", group="allow"),
+            dict(kind=3, pattern="host2.", group="allow"),
+            dict(kind=4, pattern=r"^host[3]\.example$", group="allow"),
+        ]
+        check(api.mihomo_domain_table_replace(domain_table_id=9, count=4, entries=keys))
+
+        def bind(order):
+            check(api.mihomo_domain_policy_replace(
+                table_id=101, domain_table_id=9, count=len(order), entries=order
+            ))
+
+        def domain(i):
+            return dict(kind=keys[i]["kind"], domain_index=i, prefix="0.0.0.0/0", group="")
+
+        def action(kind, group, prefix="0.0.0.0/0"):
+            return dict(kind=kind, group=group, prefix=prefix, domain_index=0)
+
+        fallback = action(7, "deny")
+        bind([domain(1), domain(2), domain(3), domain(0), fallback])
+        for ident in (1, 2, 3):
+            name = f"host{ident}.example"
+            addr = allocate(name, 10 + ident)
+            send(IP(src=client, dst=addr, id=100 + ident) / UDP(sport=5000 + ident, dport=443))
+            receive(1, lambda p: p.dst == server and p.id == 100 + ident)
+
+        bind([domain(0), domain(1), fallback])
+        addr = allocate("host1.example", 15)
+        send(IP(src=client, dst=addr, id=110) / UDP(sport=5001, dport=443))
+        receive(1, lambda p: p.dst == server and p.id == 110)
+        blocked = allocate("blocked.example", 16)
+        send(IP(src=client, dst=blocked) / UDP(sport=5100, dport=443))
+        time.sleep(0.05)
+        assert "outbound deny refs 1" in cli("show mihomo flows")
+        assert not any(DNS in p and p[DNS].qd.qname == b"blocked.example." for p in packets(1))
+
+        check(rule("203.0.113.9/32", "deny"))
+        check(rule("203.0.113.0/24", "allow"))
+        bind([action(6, "deny", server + "/32"), action(5, "allow", "203.0.113.0/24"),
+              domain(0), fallback])
+        send(IP(src=client, dst=blocked, id=111) / UDP(sport=5101, dport=443))
+        answer("blocked.example", server)
+        receive(1, lambda p: p.dst == server and p.id == 111)
+        bind([])
+        check(api.mihomo_domain_table_replace(domain_table_id=9, count=0, entries=[]))
+        check(api.mihomo_fib_rule_add_del(is_add=False, table_id=101, prefix="203.0.113.0/24"))
+
         check(rule("203.0.113.9/32", "deny"))
         send(
             IP(src=client, dst=fake, id=40)
@@ -173,7 +223,7 @@ def check_fakeip(api, workers, capacity):
         send(IP(src=client, dst=fake) / UDP(sport=4322, dport=443))
         answer("reject.example", "203.0.113.10")
         time.sleep(0.1)
-        assert "outbound deny refs 1" in cli("show mihomo flows")
+        assert "outbound deny refs 2" in cli("show mihomo flows")
         assert (
             api.mihomo_fakeip_config(
                 enable=False, pool=pool, filters=[], count=0

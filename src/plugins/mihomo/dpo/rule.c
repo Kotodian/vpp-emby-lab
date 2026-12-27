@@ -45,6 +45,16 @@ VLIB_NODE_FN (mihomo_rule_node)
       vlib_buffer_t *b = buffers[i];
       index_t id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
       mihomo_rule_t *rule = mihomo_rule_get (id);
+      const dpo_id_t *next = mihomo_rule_next (id);
+      if (rule->key.len == MIHOMO_DOMAIN_RULE)
+	{
+	  /* SFDP already owns this packet. Continue in the group sibling
+	     arc without a second lookup or overwriting the flow ID. */
+	  mihomo_trace (vm, node, b, id, next->dpoi_index);
+	  vnet_buffer (b)->ip.adj_index[VLIB_TX] = next->dpoi_index;
+	  nexts[i] = 1;
+	  continue;
+	}
       /* After aggregate withdrawal a cached answer can still hit MATCH.
 	 The DNS pool retains leases independently of FIB lifetime. */
       ip4_header_t *ip = vlib_buffer_get_current (b);
@@ -54,9 +64,9 @@ VLIB_NODE_FN (mihomo_rule_node)
 	  nexts[i] = 0;
 	  continue;
 	}
-      mihomo_trace (vm, node, b, id, rule->next.dpoi_index);
-      vnet_buffer (b)->ip.adj_index[VLIB_TX] = rule->next.dpoi_index;
-      nexts[i] = rule->next.dpoi_next_node;
+      mihomo_trace (vm, node, b, id, next->dpoi_index);
+      vnet_buffer (b)->ip.adj_index[VLIB_TX] = next->dpoi_index;
+      nexts[i] = next->dpoi_next_node;
     }
   vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
   return frame->n_vectors;
@@ -66,8 +76,8 @@ VLIB_REGISTER_NODE (mihomo_rule_node) = {
   .name = "mihomo-rule-ip4",
   .n_errors = ARRAY_LEN (rule_errors),
   .error_strings = rule_errors,
-  .n_next_nodes = 1,
-  .next_nodes = { "error-drop" },
+  .n_next_nodes = 2,
+  .next_nodes = { "error-drop", "mihomo-fakeip-resume" },
   .format_trace = format_mihomo_trace,
   .vector_size = sizeof (u32),
   .type = VLIB_NODE_TYPE_INTERNAL,

@@ -18,6 +18,46 @@
 #define XH_IDLE	       60
 #define XH_PARENT_BIT  (1U << 31)
 
+#define foreach_xh_counter                                                                         \
+  _ (parents)                                                                                      \
+  _ (peak_parents)                                                                                 \
+  _ (max_parents)                                                                                  \
+  _ (streams)                                                                                      \
+  _ (peak_streams)                                                                                 \
+  _ (max_streams)                                                                                  \
+  _ (peak_rx_fifo)                                                                                 \
+  _ (peak_tx_fifo)                                                                                 \
+  _ (allocation_failures)                                                                          \
+  _ (blocked)                                                                                      \
+  _ (reused)                                                                                       \
+  _ (failed)                                                                                       \
+  _ (timed_out)
+
+typedef struct
+{
+#define _(metric) vlib_simple_counter_main_t metric;
+  foreach_xh_counter
+#undef _
+} xh_counters_t;
+
+extern xh_counters_t xh_counters;
+
+/* Index zero is the transport instance. Only the owning thread updates
+ * its row, including the high water marks. */
+always_inline void
+xh_peak (vlib_simple_counter_main_t *peak, u64 value)
+{
+  u32 thread = vlib_get_thread_index ();
+  if (value > peak->counters[thread][0])
+    vlib_set_simple_counter (peak, thread, 0, value);
+}
+
+always_inline void
+xh_count (vlib_simple_counter_main_t *counter)
+{
+  vlib_increment_simple_counter (counter, vlib_get_thread_index (), 0, 1);
+}
+
 typedef struct
 {
   mihomo_xhttp_endpoint_t endpoint;
@@ -79,7 +119,6 @@ typedef struct
   int last_command;
   u32 next_timer;
   bool running;
-  mihomo_xhttp_stats_t stats;
 } xh_worker_t;
 
 /* api_context is the request index. Only the terminal connect callback

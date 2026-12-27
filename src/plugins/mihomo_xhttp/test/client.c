@@ -115,7 +115,7 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 	return clib_error_return (0, "session pool grew");
       return 0;
     }
-  if (unformat (input, "show"))
+  if (unformat (input, "result"))
     {
       for (u32 i = 0; i < count; i++)
 	{
@@ -123,14 +123,6 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 	  vlib_cli_output (vm, "id %u owner %u event %u sent %u received %u errors %u", i, p->owner,
 			   p->event, p->sent, p->received, p->errors);
 	}
-      mihomo_xhttp_stats_t s;
-      u32 owner = 0;
-      unformat (input, "%u", &owner);
-      if (api->stats (owner, &s))
-	return clib_error_return (0, "invalid stats owner");
-      vlib_cli_output (vm, "parents %u streams %u peak %u rx %u tx %u blocked %llu reused %llu",
-		       s.parents, s.streams, s.peak_streams, s.peak_rx_fifo, s.peak_tx_fifo,
-		       s.blocked, s.reused);
       return 0;
     }
   if (unformat (input, "resume %u", &id) && id < count && probes[id].paused)
@@ -175,7 +167,7 @@ test_client (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 VLIB_CLI_COMMAND (test_command, static) = {
   .path = "test mihomo xhttp",
   .short_help = "test mihomo xhttp open <ip4> <port> <hostname> <path> <bytes> [pause] [on "
-		"<worker>] | resume <id> | show [worker] | pressure <worker> | release",
+		"<worker>] | resume <id> | result | pressure <worker> | release",
   .function = test_client,
 };
 

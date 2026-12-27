@@ -5,7 +5,7 @@
 #include <vnet/ip/ip46_address.h>
 #include <vlib/unix/plugin.h>
 
-#define MIHOMO_XHTTP_ABI 1
+#define MIHOMO_XHTTP_ABI 2
 
 typedef struct
 {
@@ -28,14 +28,6 @@ typedef enum
 
 typedef void (*mihomo_xhttp_notify_t) (u64 cookie, u64 handle, mihomo_xhttp_event_t event);
 
-typedef struct
-{
-  u32 parents, peak_parents, max_parents;
-  u32 streams, peak_streams, max_streams;
-  u32 peak_rx_fifo, peak_tx_fifo;
-  u64 allocation_failures, blocked, reused, failed, timed_out;
-} mihomo_xhttp_stats_t;
-
 /* Attach once on main under barrier after Session enable. Open copies its
  * endpoint. On success the callback owns the cookie until one terminal event
  * (EOF, FAILED or TIMEOUT). Pre-connect failures carry handle ~0. READY means
@@ -44,7 +36,7 @@ typedef struct
  * 32 bits). The GET Session handle expires on close or terminal notification.
  * Callbacks run inline and must never block.
  * A short transfer means retry on READABLE/WRITABLE. Close aborts
- * and suppresses subsequent callbacks. Read remote stats only under the main barrier.
+ * and suppresses subsequent callbacks.
  */
 typedef struct
 {
@@ -54,7 +46,6 @@ typedef struct
   int (*read) (u64 handle, u8 *dst, u32 size);
   int (*write) (u64 handle, const u8 *src, u32 size);
   void (*close) (u64 handle);
-  int (*stats) (u32 thread, mihomo_xhttp_stats_t *);
 } mihomo_xhttp_vft_t;
 
 static inline const mihomo_xhttp_vft_t *

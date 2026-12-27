@@ -31,8 +31,7 @@ xh_rx (session_t *s)
   xh_stream_t *st = s->handle == f->get.session ? &f->get : &f->post;
   svm_fifo_t *rx = s->rx_fifo;
   u32 available = svm_fifo_max_dequeue_cons (rx);
-  mihomo_xhttp_stats_t *stats = &xh_worker ()->stats;
-  stats->peak_rx_fifo = clib_max (stats->peak_rx_fifo, available);
+  xh_peak (&xh_counters.peak_rx_fifo, available);
   if (!available)
     return 0;
   if (!st->headers)

@@ -11,6 +11,7 @@ static u32 app_index;
 
 xh_dial_t *xh_dials;
 u32 xh_connecting;
+xh_counters_t xh_counters;
 static vlib_node_registration_t xh_owner_node;
 
 void
@@ -46,6 +47,15 @@ xh_child (xh_flow_t *f, xh_stream_t *stream)
   return rv;
 }
 
+static inline void
+count_terminal (mihomo_xhttp_event_t event)
+{
+  if (event == XHTTP_FAILED)
+    xh_count (&xh_counters.failed);
+  else if (event == XHTTP_TIMEOUT)
+    xh_count (&xh_counters.timed_out);
+}
+
 void
 xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
 {
@@ -64,14 +74,13 @@ xh_release (xh_flow_t *f, mihomo_xhttp_event_t event)
   vec_free (f->target);
   vec_free (f->query);
   vec_free (f->pending);
-  w->stats.streams -= 2;
+  vlib_decrement_simple_counter (&xh_counters.streams, vlib_get_thread_index (), 0, 2);
   if (!p->members)
     clib_atomic_store_rel_n (&p->idle_ms, (u64) (xh_now () * 1000));
   clib_atomic_fetch_sub_rel (&p->count, 1);
   if (f->cancelled)
     return;
-  w->stats.failed += event == XHTTP_FAILED;
-  w->stats.timed_out += event == XHTTP_TIMEOUT;
+  count_terminal (event);
   notify (f->cookie, f->handle, event);
 }
 
@@ -84,7 +93,7 @@ start_flow (xh_parent_t *p, const xh_open_t *r)
     ;
   if (f == w->flows + XH_FLOWS)
     {
-      w->stats.allocation_failures++;
+      xh_count (&xh_counters.allocation_failures);
       return SESSION_E_ALLOC;
     }
 
@@ -111,8 +120,8 @@ start_flow (xh_parent_t *p, const xh_open_t *r)
   f->handle = f->get.session;
   p->members |= 1ULL << (f - w->flows);
   clib_atomic_fetch_add_rel (&p->count, 1);
-  w->stats.streams += 2;
-  w->stats.peak_streams = clib_max (w->stats.streams, w->stats.peak_streams);
+  vlib_increment_simple_counter (&xh_counters.streams, vlib_get_thread_index (), 0, 2);
+  xh_peak (&xh_counters.peak_streams, xh_counters.streams.counters[vlib_get_thread_index ()][0]);
   xh_arm (f, 1);
   return 0;
 fail:
@@ -121,7 +130,7 @@ fail:
   vec_free (f->target);
   vec_free (f->query);
   f->notify = 0;
-  w->stats.allocation_failures++;
+  xh_count (&xh_counters.allocation_failures);
   return rv;
 }
 
@@ -145,7 +154,7 @@ retire (xh_parent_t *p)
   xh_drop (p->session);
   p->session = SESSION_INVALID_HANDLE;
   p->closing = false;
-  xh_worker ()->stats.parents--;
+  vlib_decrement_simple_counter (&xh_counters.parents, vlib_get_thread_index (), 0, 1);
   clib_atomic_store_rel_n (&p->state, XH_FREE);
 }
 
@@ -159,8 +168,7 @@ finish_open (xh_dial_t *d, mihomo_xhttp_event_t event)
   clib_atomic_store_rel_n (&d->state, XH_UNUSED);
   if (event == XHTTP_READY)
     return;
-  xh_worker ()->stats.failed += event == XHTTP_FAILED;
-  xh_worker ()->stats.timed_out += event == XHTTP_TIMEOUT;
+  count_terminal (event);
   notify (cookie, ~0ULL, event);
 }
 
@@ -193,7 +201,7 @@ connected (u32 app, u32 id, session_t *s, session_error_t error)
       break;
   if (p == w->parents + XH_PARENTS)
     {
-      w->stats.allocation_failures++;
+      xh_count (&xh_counters.allocation_failures);
       xh_drop (session_handle (s));
       finish_open (d, XHTTP_FAILED);
       return 0;
@@ -201,8 +209,8 @@ connected (u32 app, u32 id, session_t *s, session_error_t error)
   p->session = session_handle (s);
   p->endpoint = d->request.endpoint;
   s->opaque = XH_PARENT_BIT | (p - w->parents);
-  w->stats.parents++;
-  w->stats.peak_parents = clib_max (w->stats.parents, w->stats.peak_parents);
+  vlib_increment_simple_counter (&xh_counters.parents, vlib_get_thread_index (), 0, 1);
+  xh_peak (&xh_counters.peak_parents, xh_counters.parents.counters[vlib_get_thread_index ()][0]);
   if (start_flow (p, &d->request))
     {
       retire (p);
@@ -269,7 +277,7 @@ open_reserved (xh_dial_t *d)
   xh_worker_t *w = xh_worker ();
   if (d->parent == XH_PARENTS)
     {
-      w->stats.allocation_failures++;
+      xh_count (&xh_counters.allocation_failures);
       finish_open (d, XHTTP_FAILED);
       return;
     }
@@ -282,7 +290,8 @@ open_reserved (xh_dial_t *d)
       xh_signal_manager ();
       return;
     }
-  w->stats.reused += !rv;
+  if (!rv)
+    xh_count (&xh_counters.reused);
   finish_open (d, rv ? XHTTP_FAILED : XHTTP_READY);
 }
 
@@ -341,7 +350,6 @@ xh_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t no
       !memchr (ep->path, 0, sizeof (ep->path)) || strpbrk (ep->path, "# \r\n\t") ||
       strpbrk (ep->hostname, "/?# \r\n\t"))
     return SESSION_E_INVALID;
-  xh_worker_t *w = xh_worker ();
   u32 base = vlib_get_thread_index () * XH_FLOWS;
   for (u32 i = base; i < base + XH_FLOWS; i++)
     if (!clib_atomic_load_acq_n (&xh_dials[i].state))
@@ -354,7 +362,7 @@ xh_open (const mihomo_xhttp_endpoint_t *ep, u64 cookie, mihomo_xhttp_notify_t no
 	xh_signal_manager ();
 	return 0;
       }
-  w->stats.allocation_failures++;
+  xh_count (&xh_counters.allocation_failures);
   return SESSION_E_ALLOC;
 }
 
@@ -415,7 +423,13 @@ attach (void)
   if (rv)
     return rv;
   app_index = a.app_index;
-  vec_validate (xh_dials, vlib_get_n_threads () * XH_FLOWS - 1);
+#define _(metric)                                                                                  \
+  xh_counters.metric.stat_segment_name = "/mihomo/xhttp/" #metric;                                 \
+  vlib_validate_simple_counter (&xh_counters.metric, 0);
+  foreach_xh_counter
+#undef _
+
+    vec_validate (xh_dials, vlib_get_n_threads () * XH_FLOWS - 1);
   vec_validate_aligned (xh_workers, vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
   xh_worker_t *w;
   vec_foreach (w, xh_workers)
@@ -424,8 +438,8 @@ attach (void)
       w->last_command = -1;
       clib_interrupt_init (&w->commands, XH_DIAL_CMD + n_dials);
       w->padding_seed = random_default_seed () ^ (w - xh_workers);
-      w->stats.max_parents = XH_PARENTS;
-      w->stats.max_streams = 2 * XH_FLOWS;
+      vlib_set_simple_counter (&xh_counters.max_parents, w - xh_workers, 0, XH_PARENTS);
+      vlib_set_simple_counter (&xh_counters.max_streams, w - xh_workers, 0, 2 * XH_FLOWS);
       for (u32 i = 0; i < XH_PARENTS; i++)
 	w->parents[i].session = SESSION_INVALID_HANDLE;
     }
@@ -443,16 +457,6 @@ xh_close (u64 handle)
     }
 }
 
-static int
-stats (u32 thread, mihomo_xhttp_stats_t *out)
-{
-  if (!xh_workers || thread >= vec_len (xh_workers) ||
-      (thread != vlib_get_thread_index () && !vlib_thread_is_main_w_barrier ()))
-    return -1;
-  *out = xh_workers[thread].stats;
-  return 0;
-}
-
 __clib_export const mihomo_xhttp_vft_t *
 mihomo_xhttp_vft_get (void)
 {
@@ -464,7 +468,6 @@ mihomo_xhttp_vft_get (void)
     .read = xh_read,
     .write = xh_write,
     .close = xh_close,
-    .stats = stats,
   };
   return &vft;
 }

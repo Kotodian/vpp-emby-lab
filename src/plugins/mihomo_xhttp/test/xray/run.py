@@ -43,7 +43,7 @@ class Bridge(peer.Peer):
         super().pump()
 
 
-def exercise(api, root, mode, worker, server):
+def exercise(api, root, mode, worker, stats, server):
     def cli(command):
         result = api.cli_inband(cmd=command)
         assert result.retval == 0, (command, result)
@@ -56,8 +56,8 @@ def exercise(api, root, mode, worker, server):
     cli("set ip neighbor pg0 192.0.2.2 02:00:00:00:02:02 static")
     owner = 2 if worker else 0
 
-    def show():
-        return cli(f"test mihomo xhttp show {owner}")
+    def result():
+        return cli("test mihomo xhttp result")
 
     trace = server.parent / f"{mode}-{owner}.log"
     with trace.open("w") as log, subprocess.Popen(
@@ -77,18 +77,20 @@ def exercise(api, root, mode, worker, server):
                 cli(f"packet-generator capture pg0 pcap {bridge.capture}")
                 command = "test mihomo xhttp open 192.0.2.2 443 test.example /lab 100003"
                 cli(command)
+                stats.check_capacity()
                 if mode == "chain":
-                    bridge.until(lambda: "event 4 " in show())
-                    assert "sent 0 received 0 errors 0" in show()
+                    bridge.until(lambda: "event 4 " in result())
+                    assert "sent 0 received 0 errors 0" in result()
+                    assert sum(stats.values("failed")) == 1 and stats.drained()
                 else:
-                    bridge.until(lambda: "event 3 " in show(), 10)
+                    bridge.until(lambda: "event 3 " in result(), 10)
                     cli(command + f" on {owner}")
-                    bridge.until(lambda: show().count("event 3 ") == 2, 10)
-                    report = show()
+                    bridge.until(lambda: result().count("event 3 ") == 2, 10)
+                    report = result()
                     expected = f"owner {owner} event 3 sent 100003 received 100003 errors 0"
                     assert report.count(expected) == 2, report
-                    assert "parents 1 streams 0" in report and "reused 1" in report, report
-                print(mode, show())
+                    stats.check_owner(parents=1, streams=0, peak_parents=1, peak_streams=2, reused=1)
+                print(mode, result())
         finally:
             proc.stdin.close()
             proc.wait(timeout=5)

@@ -19,6 +19,7 @@ import time
 
 from scapy.all import IP, TCP, Ether, rdpcap, wrpcap
 from vpp_papi import VPPApiClient
+from vpp_papi.vpp_stats import VPPStats
 
 
 class Header(ct.Structure):
@@ -290,7 +291,7 @@ class Peer:
             if check():
                 return
             time.sleep(0.002)
-        raise AssertionError((self.mode, self.cli("test mihomo xhttp show"),
+        raise AssertionError((self.mode, self.cli("test mihomo xhttp result"),
                               self.cli("show session verbose"), self.cli("show errors")))
 
     def download(self, stream, total):
@@ -328,7 +329,32 @@ def reset_at_deadline(peer, started):
     return resets
 
 
-def exercise(api, root, mode, worker):
+class Counters:
+    """Each XHTTP counter has one transport slot per VLIB thread."""
+
+    def __init__(self, root, worker):
+        self.segment = VPPStats(socketname=str(root / "stats.sock"))
+        self.owner = 2 if worker else 0
+
+    def values(self, name):
+        rows = self.segment[f"/mihomo/xhttp/{name}"]
+        assert len(rows) == self.owner + 1 and all(len(row) == 1 for row in rows), rows
+        return [row[0] for row in rows]
+
+    def check_owner(self, **expected):
+        for name, value in expected.items():
+            rows = self.values(name)
+            assert rows == [0] * self.owner + [value], (name, rows, value)
+
+    def drained(self):
+        return not any(self.values("parents")) and not any(self.values("streams"))
+
+    def check_capacity(self):
+        assert self.values("max_parents") == [8] * (self.owner + 1)
+        assert self.values("max_streams") == [128] * (self.owner + 1)
+
+
+def exercise(api, root, mode, worker, stats):
     def cli(command):
         result = api.cli_inband(cmd=command)
         assert result.retval == 0, (command, result)
@@ -340,6 +366,10 @@ def exercise(api, root, mode, worker):
     cli("set int state pg0 up")
     cli("set ip neighbor pg0 192.0.2.2 02:00:00:00:02:02 static")
     check_ports(cli)
+
+    def result():
+        return cli("test mihomo xhttp result")
+
     if mode in ("burst", "boundary"):
         resets = []
         if mode == "boundary":
@@ -363,7 +393,7 @@ def exercise(api, root, mode, worker):
             resets = reset_at_deadline(peer, started)
         deadline = started + 18
         while True:
-            report = cli("test mihomo xhttp show")
+            report = result()
             failed = report.count("event 4 ")
             timed_out = report.count("event 5 ")
             if failed + timed_out == 64:
@@ -371,6 +401,11 @@ def exercise(api, root, mode, worker):
             assert time.monotonic() < deadline, report
             time.sleep(.1)
         assert (failed and timed_out) if resets else timed_out == 64, report
+        stats.check_capacity()
+        assert sum(stats.values("failed")) == failed
+        assert sum(stats.values("timed_out")) == timed_out
+        assert stats.values("allocation_failures") == [1] + [0] * stats.owner
+        assert stats.drained()
         time.sleep(1.3 if resets else .5)
         sessions = cli("show session verbose")
         assert not re.search(r"^\[", sessions, re.M), sessions
@@ -388,12 +423,9 @@ def exercise(api, root, mode, worker):
             peer.send(resets)  # Delayed duplicates after the slot has been reused.
         owner = 2 if worker else 0
 
-        def after_burst():
-            return cli(f"test mihomo xhttp show {owner}")
-
-        peer.until(lambda: f"id 64 owner {owner} event 4 " in after_burst())
+        peer.until(lambda: f"id 64 owner {owner} event 4 " in result())
         assert len(peer.gets) == 1
-        drain(peer, cli, after_burst)
+        drain(peer, cli, result, stats)
         return
 
     peer = Peer(root, mode, cli, worker)
@@ -403,12 +435,10 @@ def exercise(api, root, mode, worker):
     command = f"test mihomo xhttp open 192.0.2.2 443 {host} /lab {size}"
     owner = 2 if worker else 0
 
-    def show():
-        return cli(f"test mihomo xhttp show {owner}")
-
     assert not re.search(r"^\[", cli("show session verbose"), re.M)
     started = time.monotonic()
     cli(command + (" pause" if mode == "ok" else ""))
+    stats.check_capacity()
     if mode == "reuse":
         for i in range(32):
             if i:
@@ -416,13 +446,14 @@ def exercise(api, root, mode, worker):
             peer.until(lambda: len(peer.gets) == i + 1)
             stream = max(peer.gets)
             peer.until(lambda: peer.download(stream, 1234))
-            peer.until(lambda: show().count("event 3 ") == i + 1)
-        report = show()
+            peer.until(lambda: result().count("event 3 ") == i + 1)
+        report = result()
         assert report.count("received 1234 errors 0") == 32, report
-        assert "parents 1 streams 0 peak 2" in report and "reused 31" in report, report
-        peer.until(lambda: "parents 0 streams 0" in show(), 18)
+        stats.check_owner(parents=1, streams=0, peak_parents=1, peak_streams=2, reused=31)
+        peer.until(stats.drained, 18)
     elif mode == "ok":
         peer.until(lambda: len(peer.gets) == 1)
+        stats.check_owner(parents=1, streams=2, peak_streams=2)
         cli(command + f" on {owner}")
         peer.until(lambda: len(peer.gets) == 2 and not peer.posts and
                    all(len(v) == size for v in peer.uploads.values()), 10)
@@ -431,23 +462,28 @@ def exercise(api, root, mode, worker):
         first, second = peer.gets
         peer.until(lambda: peer.download(first, 160000) or not peer.gets[first][1])
         peer.until(lambda: peer.download(second, 1234))
-        peer.until(lambda: "received 1234 errors 0" in show())
-        assert "received 0 errors 0" in show()
+        peer.until(lambda: "received 1234 errors 0" in result())
+        assert "received 0 errors 0" in result()
         cli("test mihomo xhttp resume 0")
         peer.until(lambda: peer.download(first, 160000))
-        peer.until(lambda: show().count("event 3") == 2)
-        report = show()
+        peer.until(lambda: result().count("event 3") == 2)
+        report = result()
         assert "received 160000 errors 0" in report, report
         assert report.count(f"owner {owner} ") == 2, report
-        assert "parents 1 streams 0 peak 4" in report and "reused 1" in report, report
+        stats.check_owner(parents=1, streams=0, peak_parents=1, peak_streams=4, reused=1)
         assert peer.updates and peer.chunks >= 26
-        assert re.search(r"blocked [1-9]", report), report
+        for name in ("blocked", "peak_rx_fifo", "peak_tx_fifo"):
+            rows = stats.values(name)
+            assert rows[owner] > 0 and not any(rows[:owner]), (name, rows)
+            if name != "blocked":
+                assert rows[owner] <= 65536, rows
         print(report, "data frames", peer.chunks, "window updates", peer.updates)
-        peer.until(lambda: "parents 0 streams 0" in show(), 18)
+        peer.until(stats.drained, 18)
     else:
         timeout = {"timeout": 15, "stall": 15, "settings": 15, "post-timeout": 15, "idle": 60}.get(mode)
         event = 5 if timeout else 4
-        peer.until(lambda: f"event {event} " in show(), timeout + 3 if timeout else 5)
+        peer.until(lambda: f"event {event} " in result(), timeout + 3 if timeout else 5)
+        assert sum(stats.values("timed_out" if timeout else "failed")) == 1
         if timeout:
             assert timeout - .1 <= time.monotonic() - started < timeout + 3
         if mode == "post-timeout":
@@ -470,16 +506,16 @@ def exercise(api, root, mode, worker):
     if mode in ("ok", "pressure"):
         # HTTP flushes postponed half-open cleanups on the next dial.
         # Reconnect in this instance and require bounded deferred state.
-        drain(peer, cli, show)
+        drain(peer, cli, result, stats)
         cli("packet-generator capture pg0 disable")
         peer = Peer(root, "post-status", cli, worker)
         peer.capture = root / "again.pcap"
         cli(f"packet-generator capture pg0 pcap {peer.capture}")
         cli("test mihomo xhttp open 192.0.2.2 443 test.example lab?ed=2048 17")
         expected = 2 if mode == "ok" else 1
-        peer.until(lambda: re.search(rf"id {expected} owner \d+ event 4 ", show()))
+        peer.until(lambda: re.search(rf"id {expected} owner \d+ event 4 ", result()))
         assert list(peer.uploads.values()) == [pattern(17)]
-    drain(peer, cli, show)
+    drain(peer, cli, result, stats)
 
 
 def check_ports(cli):
@@ -488,7 +524,7 @@ def check_ports(cli):
     assert "lcl_endpts_cleanup_pending: 0" in transport, transport
 
 
-def drain(peer, cli, show):
+def drain(peer, cli, result, stats):
     for _ in range(190):
         peer.pump()
         time.sleep(.01)
@@ -497,10 +533,10 @@ def drain(peer, cli, show):
     segments = cli("show segment-manager segments")
     counts = re.findall(r"active fifos: (\d+)", segments)
     assert counts and all(int(n) == 0 for n in counts), segments
-    print(peer.mode, show(), sessions, "active fifos", counts)
-    assert "parents 0 streams 0" in show()
+    print(peer.mode, result(), sessions, "active fifos", counts)
+    assert stats.drained()
     if peer.mode in ("alpn", "name", "chain"):
-        assert not peer.preface and not peer.buf and "sent 0 received 0" in show()
+        assert not peer.preface and not peer.buf and "sent 0 received 0" in result()
     rows = [line for line in sessions.splitlines() if line.startswith("[")]
     assert len(rows) <= 1 and all("[H] half-open" in line and "CLOSED" in line for line in rows), rows
 
@@ -544,9 +580,11 @@ tcp {{ timewait-time 1 }}
                 files = (build / "CMakeFiles").rglob("*.api.json")
                 client = VPPApiClient(apifiles=[str(f) for f in files], server_address=str(sock))
                 client.connect("xhttp-test")
+                stats = Counters(root, worker)
                 try:
-                    exercise(client.api, root, mode, worker)
+                    exercise(client.api, root, mode, worker, stats)
                 finally:
+                    stats.segment.disconnect()
                     client.disconnect()
             finally:
                 proc.terminate()

@@ -1,0 +1,211 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <vnet/plugin/plugin.h>
+#include <vpp/app/version.h>
+#include <mihomo_snell/snell.h>
+#include <vlibapi/api.h>
+#include <vlib/api/api.h>
+#include <vnet/ip/ip_types_api.h>
+#include <mihomo_snell/mihomo_snell.api_enum.h>
+#include <mihomo_snell/mihomo_snell.api_types.h>
+
+static u16 msg_id_base;
+#define REPLY_MSG_ID_BASE msg_id_base
+#include <vlibapi/api_helper_macros.h>
+
+snell_config_t *snell_configs;
+snell_flow_t *snell_flows;
+u8 **snell_scratch;
+u32 snell_ip4_lookup;
+static mihomo_session_stream_fn *set_stream;
+
+vlib_simple_counter_main_t snell_counters[] = {
+  [SNELL_OPENED] = { .stat_segment_name = "/mihomo/snell/opened" },
+  [SNELL_CLOSED] = { .stat_segment_name = "/mihomo/snell/closed" },
+  [SNELL_READY] = { .stat_segment_name = "/mihomo/snell/ready" },
+  [SNELL_ERRORS] = { .stat_segment_name = "/mihomo/snell/errors" },
+  [SNELL_TX] = { .stat_segment_name = "/mihomo/snell/tx-packets" },
+  [SNELL_RX] = { .stat_segment_name = "/mihomo/snell/rx-packets" },
+  [SNELL_BLOCKED] = { .stat_segment_name = "/mihomo/snell/blocked" },
+  [SNELL_DROPPED] = { .stat_segment_name = "/mihomo/snell/dropped" },
+};
+
+static void
+prepare (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src, u16 sport,
+	 const ip4_address_t *dst, u16 dport, mihomo_wake_fn *wake)
+{
+  snell_config_t *cfg = pool_elt_at_index (snell_configs, config);
+  snell_flow_t *f = &snell_flows[id];
+  f->config = config;
+  f->wake = wake;
+  f->client = *src;
+  f->target = *dst;
+  f->sport = sport;
+  f->dport = dport;
+  ep->ip.ip4 = cfg->server;
+  ep->port = cfg->port;
+  snell_count (SNELL_OPENED);
+}
+
+static void
+release (u32 id)
+{
+  snell_flow_t *f = &snell_flows[id];
+  if (!f->wake)
+    return;
+  snell_cancel (f);
+  vec_free (f->buffer);
+  vnet_crypto_ctx_t *tx = f->tx.ctx, *rx = f->rx.ctx;
+  if (tx->cipher_key_sz)
+    vnet_crypto_ctx_set_cipher_key (tx, 0, 0);
+  if (rx->cipher_key_sz)
+    vnet_crypto_ctx_set_cipher_key (rx, 0, 0);
+  *f = (snell_flow_t){ .tx.ctx = tx, .rx.ctx = rx };
+  snell_count (SNELL_CLOSED);
+}
+
+static const mihomo_dgram_vft_t datagram = {
+  .prepare = prepare,
+  .service = snell_service,
+  .release = release,
+};
+static const mihomo_stream_vft_t vft = { .datagram = &datagram };
+
+static int
+initialize (void)
+{
+  if (!set_stream || !session_main_is_enabled ())
+    return VNET_API_ERROR_FEATURE_DISABLED;
+  if (snell_flows)
+    return 0;
+  vnet_crypto_ctx_t *probe = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
+  bool supported = probe->handlers[VNET_CRYPTO_OP_TYPE_ENCRYPT][VNET_CRYPTO_HANDLER_TYPE_SIMPLE] &&
+		   probe->handlers[VNET_CRYPTO_OP_TYPE_DECRYPT][VNET_CRYPTO_HANDLER_TYPE_SIMPLE];
+  vnet_crypto_ctx_destroy (vlib_get_main (), probe);
+  if (!supported)
+    return VNET_API_ERROR_INIT_FAILED;
+  snell_kdf_init ();
+  u32 workers = vlib_get_n_threads ();
+  vec_validate_aligned (snell_flows, workers * PAIRS_PER_WORKER, CLIB_CACHE_LINE_BYTES);
+  /* Reserve crypto contexts under the configuration barrier, outside IO. */
+  for (u32 i = 1; i < vec_len (snell_flows); i++)
+    {
+      snell_flows[i].tx.ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
+      snell_flows[i].rx.ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_128_GCM);
+    }
+  vec_validate (snell_scratch, workers - 1);
+  for (u32 i = 0; i < ARRAY_LEN (snell_counters); i++)
+    vlib_validate_simple_counter (&snell_counters[i], 0);
+  return 0;
+}
+
+static int
+configure (vl_api_mihomo_snell_add_del_t *mp, snell_config_t *next)
+{
+  const char *name = (const char *) mp->name;
+  u32 n = strnlen (name, sizeof (mp->name));
+  if (!n || n == sizeof (mp->name))
+    return VNET_API_ERROR_INVALID_VALUE;
+  for (u32 i = n + 1; i < sizeof (mp->name); i++)
+    if (mp->name[i])
+      return VNET_API_ERROR_INVALID_VALUE;
+  snell_config_t *cfg, *old = 0;
+  pool_foreach (cfg, snell_configs)
+    if (!strcmp (name, (const char *) cfg->name))
+      {
+	old = cfg;
+	break;
+      }
+  if (!mp->is_add)
+    {
+      if (!old)
+	return 0;
+      int rv = set_stream (name, 0, old - snell_configs);
+      if (!rv)
+	{
+	  explicit_bzero (old, sizeof (*old));
+	  pool_put (snell_configs, old);
+	}
+      return rv;
+    }
+  ip4_address_decode (mp->server, &next->server);
+  if (!next->server.as_u32 || ip4_address_is_multicast (&next->server) ||
+      ip4_address_is_global_broadcast (&next->server) || !mp->port || mp->mode > 1 ||
+      mp->psk_len < 12)
+    return VNET_API_ERROR_INVALID_VALUE;
+  next->port = clib_host_to_net_u16 (mp->port);
+  next->mode = mp->mode;
+  next->psk_len = mp->psk_len;
+  next->userkey_len = mp->userkey_len;
+  clib_memcpy_fast (next->name, mp->name, n);
+  clib_memcpy_fast (next->psk, mp->psk, next->psk_len);
+  clib_memcpy_fast (next->userkey, mp->userkey, next->userkey_len);
+  if (old && old->server.as_u32 == next->server.as_u32 && old->port == next->port &&
+      old->mode == next->mode && old->psk_len == next->psk_len &&
+      old->userkey_len == next->userkey_len && !memcmp (old->psk, next->psk, next->psk_len) &&
+      !memcmp (old->userkey, next->userkey, next->userkey_len))
+    return 0;
+  int rv = initialize ();
+  if (rv)
+    return rv;
+  if (snell_profile_init (&next->profile, next->psk, next->psk_len, next->mode))
+    return VNET_API_ERROR_INIT_FAILED;
+  cfg = old;
+  if (!cfg)
+    pool_get (snell_configs, cfg);
+  rv = set_stream (name, &vft, cfg - snell_configs);
+  if (!rv)
+    *cfg = *next;
+  else if (!old)
+    pool_put (snell_configs, cfg);
+  return rv;
+}
+
+static void
+vl_api_mihomo_snell_add_del_t_handler (vl_api_mihomo_snell_add_del_t *mp)
+{
+  vl_api_mihomo_snell_add_del_reply_t *rmp;
+  snell_config_t next = {};
+  int rv = configure (mp, &next);
+  explicit_bzero (&next, sizeof (next));
+  explicit_bzero (mp->psk, sizeof (mp->psk));
+  explicit_bzero (mp->userkey, sizeof (mp->userkey));
+  REPLY_MACRO_END (VL_API_MIHOMO_SNELL_ADD_DEL_REPLY);
+}
+
+static void
+vl_api_mihomo_snell_dump_t_handler (vl_api_mihomo_snell_dump_t *mp)
+{
+  vl_api_registration_t *rp = vl_api_client_index_to_registration (mp->client_index);
+  vl_api_mihomo_snell_details_t *rmp;
+  u32 context = mp->context;
+  snell_config_t *cfg;
+  if (!rp)
+    return;
+  pool_foreach (cfg, snell_configs)
+    {
+      REPLY_MACRO_DETAILS4_END (VL_API_MIHOMO_SNELL_DETAILS, rp, context, ({
+				  clib_memcpy_fast (rmp->name, cfg->name, sizeof (cfg->name));
+				  ip4_address_encode (&cfg->server, rmp->server);
+				  rmp->port = clib_net_to_host_u16 (cfg->port);
+				  rmp->mode = cfg->mode;
+				}));
+    }
+}
+
+#include <mihomo_snell/mihomo_snell.api.c>
+
+static clib_error_t *
+snell_init (vlib_main_t *vm)
+{
+  set_stream = vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_set_stream");
+  snell_ip4_lookup = vlib_get_node_by_name (vm, (u8 *) "ip4-lookup")->index;
+  msg_id_base = setup_message_id_table ();
+  my_api_main->msg_data[msg_id_base + VL_API_MIHOMO_SNELL_ADD_DEL].trace_enable = 0;
+  return 0;
+}
+
+VLIB_API_INIT_FUNCTION (snell_init);
+VLIB_PLUGIN_REGISTER () = {
+  .version = VPP_BUILD_VER,
+  .description = "Mihomo Snell v6 UDP",
+};

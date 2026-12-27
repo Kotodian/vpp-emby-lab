@@ -1,0 +1,10 @@
+---
+name: Mihomo Snell v6 IPv4 UDP outbound
+maintainer: QianKaiLin <417350372@qq.com>
+features:
+  - Carry UDP datagrams over authenticated default and unshaped Snell v6 records
+  - Derive per-direction keys in a bounded VLIB process and use VNET AES-128-GCM
+  - Reuse Session pairs and SFDP timers with direct DF IPv4 return traffic
+description: Native Snell v6 client using libargon2 and libgcrypt
+state: experimental
+properties: [API, STATS, MULTITHREAD]

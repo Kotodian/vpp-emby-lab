@@ -20,6 +20,7 @@ enum
   RX_OPEN,
   RX_FIN,
   RX_EOF,
+  RX_DATAGRAM, /* Authenticated upstream activity awaiting the SFDP owner. */
 };
 
 typedef struct
@@ -222,7 +223,7 @@ pair_bind (u32 index, session_t *s)
     return false;
   /* SFDP observes only the client half of this connection. A repeated
      SYN or a half-close must not discard the binding before TCP finishes. */
-  if (!p->udp && (p->state < PAIR_ACCEPTED || p->connecting))
+  if ((!p->udp && p->state < PAIR_ACCEPTED) || p->connecting)
     set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
   else if (!p->udp && p->outbound_index && p->sides[0].rx_state != RX_OPEN)
     set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
@@ -317,14 +318,15 @@ accept_session (session_t *s)
   s->session_state = SESSION_STATE_READY;
   if (p->outbound_index)
     {
-      if (!p->udp)
+      const mihomo_stream_vft_t *stream = outbounds[p->outbound_index - 1].stream;
+      if (!p->udp || (stream && stream->datagram))
 	{
 	  p->connecting = true;
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (EMBRYONIC));
 	}
       /* XHTTP can reuse a parent on the calling worker. Only native
 	 transport connects need to be handed to the connect thread. */
-      if (outbounds[p->outbound_index - 1].stream)
+      if (stream && !stream->datagram)
 	{
 	  clib_atomic_store_rel_n (&p->upstream, UP_STREAM_REQUEST);
 	  wake (s->thread_index, id);
@@ -336,6 +338,15 @@ accept_session (session_t *s)
 	}
     }
   return 0;
+}
+
+static const mihomo_dgram_vft_t *
+datagram_adapter (session_pair_t *p)
+{
+  if (!p->udp || !p->outbound_index)
+    return 0;
+  const mihomo_stream_vft_t *stream = outbounds[p->outbound_index - 1].stream;
+  return stream ? stream->datagram : 0;
 }
 
 static void
@@ -376,6 +387,8 @@ connect_upstream (u32 id)
   session_pair_t *p = &pairs[id];
   /* UP_REQUEST publishes the pinned DPO index. The owner cannot recycle
      this slot until the connect thread and both endpoints have finished. */
+  ip4_address_t src = p->pending.src;
+  u16 sport = p->pending.sport;
   ip4_address_t dst = p->pending.dst;
   u16 dport = p->pending.dport;
   p->blocks[0] = p->blocks[1] = 0;
@@ -385,7 +398,8 @@ connect_upstream (u32 id)
       upstream_done (id);
       return;
     }
-  if (ob->stream)
+  const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
+  if (ob->stream && !adapter)
     {
       clib_atomic_store_rel_n (&p->upstream, UP_STREAM_OPENING);
       if (ob->stream->open (ob->config, id, &dst, dport, stream_notify))
@@ -396,11 +410,13 @@ connect_upstream (u32 id)
 			    .api_context = id,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
   a.sep.is_ip4 = 1;
-  a.sep.transport_proto = p->udp ? TRANSPORT_PROTO_UDP : TRANSPORT_PROTO_TCP;
+  a.sep.transport_proto = p->udp && !adapter ? TRANSPORT_PROTO_UDP : TRANSPORT_PROTO_TCP;
   clib_atomic_store_rel_n (&p->upstream, UP_CONNECTING);
-  if (!p->udp)
+  if (a.sep.transport_proto == TRANSPORT_PROTO_TCP)
     clib_atomic_store_rel_n (&p->half_open, UP_CONNECTING);
-  if (ob->connect_fn (&a, &dst, dport))
+  if (adapter)
+    adapter->prepare (ob->config, id, &a.sep_ext, &src, sport, &dst, dport, wake);
+  if (adapter ? vnet_connect (&a) : ob->connect_fn (&a, &dst, dport))
     {
       clib_atomic_store_rel_n (&p->half_open, SESSION_INVALID_HANDLE);
       upstream_done (id);
@@ -738,7 +754,8 @@ service_side (u32 id, session_handle_t sh, bool active)
   session_t *s = session_get_from_handle_if_valid (sh);
   if (!s || s->opaque != id || (s->flags & SESSION_F_APP_CLOSED))
     return;
-  if (active && p->udp && s->session_state == SESSION_STATE_OPENED)
+  const mihomo_dgram_vft_t *adapter = active ? datagram_adapter (p) : 0;
+  if (active && p->udp && !adapter && s->session_state == SESSION_STATE_OPENED)
     {
       udp_connection_t *uc = udp_connection_get (s->connection_index, s->thread_index);
       if (!uc || (uc->flags & UDP_CONN_F_MIGRATED))
@@ -748,7 +765,7 @@ service_side (u32 id, session_handle_t sh, bool active)
     session_migrate_accept (s);
   if (clib_atomic_load_acq_n (&p->cancelled))
     {
-      if (p->udp)
+      if (p->udp && !adapter)
 	session_close (s);
       else
 	session_reset (s);
@@ -768,6 +785,30 @@ service_side (u32 id, session_handle_t sh, bool active)
       cancel_pair (id);
       return;
     }
+  if (adapter)
+    {
+      u32 length = clib_atomic_load_acq_n (&p->length[0]);
+      u32 header = sizeof (session_dgram_hdr_t);
+      const u8 *data = length ? p->blocks[0]->data + header : 0;
+      bool activity = false;
+      int rv = adapter->service (id, s, data, length ? length - header : 0, &activity);
+      if (activity)
+	{
+	  clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_DATAGRAM);
+	  wake (owner (id), id);
+	}
+      if (rv < 0)
+	cancel_pair (id);
+      else if (length && rv)
+	{
+	  workers[s->thread_index].forwarded += length - header;
+	  clib_atomic_store_rel_n (&p->length[0], 0);
+	  wake (owner (id), id);
+	}
+      else if (length)
+	workers[s->thread_index].blocked++;
+      return;
+    }
   read_block (s, id, active);
   write_block (s, id, active);
 }
@@ -781,7 +822,13 @@ service_owner (u32 id)
   session_handle_t up = clib_atomic_load_acq_n (&p->upstream);
   if (p->state == PAIR_ACCEPTED)
     {
-      if (p->connecting && up < UP_DONE)
+      if (p->udp && clib_atomic_load_acq_n (&p->sides[1].rx_state) == RX_DATAGRAM)
+	{
+	  clib_atomic_store_rel_n (&p->sides[1].rx_state, RX_OPEN);
+	  p->connecting = false;
+	  set_timeout (p, SFDP_TIMEOUT_INDEX (ESTABLISHED));
+	}
+      if (!p->udp && p->connecting && up < UP_DONE)
 	{
 	  p->connecting = false;
 	  set_timeout (p, SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED));
@@ -807,6 +854,9 @@ service_owner (u32 id)
     return;
   /* UP_IDLE never left the tuple phase. Even a cancelled request clears
      both block pointers before publishing UP_DONE. */
+  const mihomo_dgram_vft_t *adapter = datagram_adapter (p);
+  if (up == UP_DONE && adapter)
+    adapter->release (id);
   if (up == UP_DONE)
     for (int i = 0; i < 2; i++)
       if (p->blocks[i])

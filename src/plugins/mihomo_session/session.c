@@ -207,7 +207,7 @@ ingress_next (vlib_main_t *vm, vlib_buffer_t *b)
   if (PREDICT_FALSE (!outbound || outbound > vec_len (outbounds)))
     return NEXT_DROP;
   session_outbound_t *ob = &outbounds[outbound - 1];
-  if (ob->stream && ip->protocol != IP_PROTOCOL_TCP)
+  if (ob->stream && ip->protocol != (ob->stream->datagram ? IP_PROTOCOL_UDP : IP_PROTOCOL_TCP))
     return NEXT_DROP;
   if (!ob->stream && !ob->connect_fn)
     outbound = 0;

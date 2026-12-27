@@ -27,6 +27,20 @@ typedef enum
 
 typedef void mihomo_stream_notify_fn (u32 id, mihomo_stream_event_t event);
 
+/* Datagram adapters run over a native TCP Session. The connect thread
+   prepares the endpoint, then the TCP owner services whole UDP payloads.
+   A null payload only pumps IO. Return 1 on consumption, 0 on backpressure
+   or -1 on failure. Set activity after authentication to refresh the SFDP
+   timer. Release tolerates cancellation before prepare and failed connects. */
+typedef void mihomo_wake_fn (u32 thread, u32 id);
+typedef struct
+{
+  void (*prepare) (u32 config, u32 id, session_endpoint_cfg_t *ep, const ip4_address_t *src,
+		   u16 sport, const ip4_address_t *dst, u16 dport, mihomo_wake_fn *wake);
+  int (*service) (u32 id, session_t *s, const u8 *payload, u32 size, bool *activity);
+  void (*release) (u32 id);
+} mihomo_dgram_vft_t;
+
 typedef struct
 {
   int (*open) (u32 config, u32 id, const ip4_address_t *target, u16 port,
@@ -34,6 +48,7 @@ typedef struct
   int (*read) (u32 id, u8 *dst, u32 size);
   int (*write) (u32 id, const u8 *src, u32 size);
   void (*close) (u32 id);
+  const mihomo_dgram_vft_t *datagram;
 } mihomo_stream_vft_t;
 
 /* Main thread under barrier. A null VFT removes the binding. */

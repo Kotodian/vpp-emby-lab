@@ -10,7 +10,9 @@ add_vpp_plugin(mihomo
   policy/fib.c
   dpo/group.c
   dpo/rule.c
+  dpo/fakeip.c
   flow/binding.c
+  flow/fakeip.c
 
   API_FILES
   mihomo.api

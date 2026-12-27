@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo/dpo/forward.h>
+#include <vlib/unix/plugin.h>
+
+static bool (*reserved) (u32 table, ip4_address_t address);
+static char *rule_errors[] = { "Reserved Fake-IP destination" };
 
 static void
 mihomo_rule_lock (dpo_id_t *dpo)
@@ -41,6 +45,15 @@ VLIB_NODE_FN (mihomo_rule_node)
       vlib_buffer_t *b = buffers[i];
       index_t id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
       mihomo_rule_t *rule = mihomo_rule_get (id);
+      /* After aggregate withdrawal a cached answer can still hit MATCH.
+	 The DNS pool retains leases independently of FIB lifetime. */
+      ip4_header_t *ip = vlib_buffer_get_current (b);
+      if (PREDICT_FALSE (reserved && reserved (rule->key.table_id, ip->dst_address)))
+	{
+	  b->error = node->errors[0];
+	  nexts[i] = 0;
+	  continue;
+	}
       mihomo_trace (vm, node, b, id, rule->next.dpoi_index);
       vnet_buffer (b)->ip.adj_index[VLIB_TX] = rule->next.dpoi_index;
       nexts[i] = rule->next.dpoi_next_node;
@@ -51,6 +64,10 @@ VLIB_NODE_FN (mihomo_rule_node)
 
 VLIB_REGISTER_NODE (mihomo_rule_node) = {
   .name = "mihomo-rule-ip4",
+  .n_errors = ARRAY_LEN (rule_errors),
+  .error_strings = rule_errors,
+  .n_next_nodes = 1,
+  .next_nodes = { "error-drop" },
   .format_trace = format_mihomo_trace,
   .vector_size = sizeof (u32),
   .type = VLIB_NODE_TYPE_INTERNAL,
@@ -66,5 +83,6 @@ mihomo_rule_dpo_init (void)
   };
   static const char *const ip4_nodes[] = { "mihomo-rule-ip4", 0 };
   static const char *const *const nodes[DPO_PROTO_NUM] = { [DPO_PROTO_IP4] = ip4_nodes };
+  reserved = vlib_get_plugin_symbol ("mihomo_dns_plugin.so", "mihomo_fakeip_reserved");
   mihomo_main.rule_type = dpo_register_new_type (&vft, nodes);
 }

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo/mihomo.h>
+#include <mihomo/flow/fakeip.h>
 #include <vnet/ip/ip.h>
 
 int
@@ -18,6 +18,9 @@ mihomo_fib_rule_add_del (bool is_add, mihomo_rule_key_t key, const u8 *name)
   u32 fib_index = fib_table_find (FIB_PROTOCOL_IP4, key.table_id);
   if (fib_index == ~0)
     return VNET_API_ERROR_NO_SUCH_FIB;
+
+  if (is_add && mihomo_fakeip_conflict (fib_index, key.address, key.len))
+    return VNET_API_ERROR_RSRC_IN_USE;
 
   fib_prefix_t prefix = {
     .fp_proto = FIB_PROTOCOL_IP4,

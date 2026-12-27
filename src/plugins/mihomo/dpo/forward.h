@@ -5,6 +5,8 @@
 
 #include <mihomo/mihomo.h>
 #include <vnet/sfdp/common.h>
+#include <vnet/tcp/tcp_packet.h>
+#include <vnet/udp/udp_packet.h>
 
 typedef enum
 {
@@ -56,6 +58,37 @@ mihomo_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b, u32 
       trace->index = index;
       trace->target = target;
     }
+}
+
+static inline u16
+mihomo_forward_outbound (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b, u32 index,
+			 index_t outbound)
+{
+  mihomo_trace (vm, node, b, index, outbound);
+  const dpo_id_t *next = &mihomo_outbound_get (outbound)->dpo;
+  /* SFDP and ip share the primary buffer opaque union. */
+  vnet_buffer (b)->ip = (typeof (vnet_buffer (b)->ip)){
+    .adj_index = { [VLIB_RX] = INDEX_INVALID, [VLIB_TX] = next->dpoi_index },
+    .rx_sw_if_index = ~0,
+  };
+  return next->dpoi_next_node;
+}
+
+static inline bool
+mihomo_valid_transport (vlib_buffer_t *b, ip4_header_t *ip)
+{
+  u32 len = clib_net_to_host_u16 (ip->length);
+  u32 min_l4 = ip->protocol == IP_PROTOCOL_TCP ? sizeof (tcp_header_t) : sizeof (udp_header_t);
+  /* sfdp-tcp-check expects the transport header immediately after the IPv4 header. */
+  if (ip4_header_bytes (ip) != sizeof (*ip) || len < sizeof (*ip) + min_l4 ||
+      b->current_length < sizeof (*ip) + min_l4)
+    return false;
+  void *l4 = ip4_next_header (ip);
+  if (ip->protocol == IP_PROTOCOL_UDP)
+    return clib_net_to_host_u16 (((udp_header_t *) l4)->length) == len - sizeof (*ip);
+  u32 bytes = tcp_header_bytes ((tcp_header_t *) l4);
+  return bytes >= min_l4 && bytes <= len - sizeof (*ip) &&
+	 bytes <= b->current_length - sizeof (*ip);
 }
 
 #endif

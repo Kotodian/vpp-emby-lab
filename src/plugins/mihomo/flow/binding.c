@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo/dpo/forward.h>
+#include <mihomo/flow/fakeip.h>
 #include <vnet/ip/ip.h>
 #include <vnet/sfdp/sfdp.h>
 #include <vnet/sfdp/service.h>
@@ -34,6 +34,8 @@ mihomo_configure_tenant (u32 fib_index, u32 tenant_index)
   if (!mihomo_main.outbound_by_session)
     vec_validate_init_empty (mihomo_main.outbound_by_session, sfdp_num_sessions () - 1,
 			     INDEX_INVALID);
+  if (mihomo_fakeip_enabled (fib_index))
+    mihomo_fakeip_prepare ();
   config->context_id = tenant->context_id;
   config->tenant_index = tenant_index;
   config->mode = MIHOMO_STATEFUL;
@@ -79,10 +81,11 @@ mihomo_deleted_sessions (const u32 *indices, u32 count)
     return count;
   for (u32 i = 0; i < count; i++)
     {
+      sfdp_session_t *session = sfdp_session_at_index (indices[i]);
+      mihomo_fakeip_cleanup (indices[i], session->owning_thread_index);
       index_t *slot = &mihomo_main.outbound_by_session[indices[i]];
       if (*slot != INDEX_INVALID)
 	{
-	  sfdp_session_t *session = sfdp_session_at_index (indices[i]);
 	  vlib_decrement_simple_counter (&mihomo_main.flow_refs, session->owning_thread_index,
 					 *slot, 1);
 	  *slot = INDEX_INVALID;
@@ -98,6 +101,7 @@ VLIB_NODE_FN (mihomo_output_node)
 {
   u32 *from = vlib_frame_vector_args (frame);
   u16 nexts[VLIB_FRAME_SIZE];
+  u32 count = 0;
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
   vlib_get_buffers (vm, from, buffers, frame->n_vectors);
   for (u32 i = 0; i < frame->n_vectors; i++)
@@ -107,10 +111,22 @@ VLIB_NODE_FN (mihomo_output_node)
       sfdp_session_t *session = sfdp_session_at_index (index);
       ASSERT (session->owning_thread_index == vm->thread_index);
       mihomo_buffer_opaque_t *metadata = mihomo_buffer (b);
-      if (metadata->source_type != mihomo_main.group_type || !mihomo_main.outbound_by_session ||
-	  session->type != SFDP_SESSION_TYPE_IP4 ||
+      if (!mihomo_main.outbound_by_session || session->type != SFDP_SESSION_TYPE_IP4 ||
 	  session->tenant_idx != sfdp_buffer (b)->tenant_index ||
 	  (session->proto != IP_PROTOCOL_TCP && session->proto != IP_PROTOCOL_UDP))
+	goto invalid;
+      if (metadata->source_type == mihomo_fakeip_type)
+	{
+	  u16 next = mihomo_fakeip_output (vm, node, b, session, index);
+	  if (next == MIHOMO_HELD)
+	    continue;
+	  if (next == MIHOMO_NEXT_DROP)
+	    goto invalid;
+	  from[count] = from[i];
+	  nexts[count++] = next;
+	  continue;
+	}
+      if (metadata->source_type != mihomo_main.group_type || mihomo_fakeip_bound (index))
 	goto invalid;
       index_t *slot = &mihomo_main.outbound_by_session[index];
       if (PREDICT_FALSE (*slot == INDEX_INVALID))
@@ -125,21 +141,17 @@ VLIB_NODE_FN (mihomo_output_node)
 					 *slot, 1);
 	}
       index_t outbound = *slot;
-      mihomo_trace (vm, node, b, index, outbound);
-      const dpo_id_t *next = &mihomo_outbound_get (outbound)->dpo;
-      /* SFDP and ip share the primary buffer opaque union. */
-      vnet_buffer (b)->ip = (typeof (vnet_buffer (b)->ip)){
-	.adj_index = { [VLIB_RX] = INDEX_INVALID, [VLIB_TX] = next->dpoi_index },
-	.rx_sw_if_index = ~0,
-      };
-      nexts[i] = next->dpoi_next_node;
+      from[count] = from[i];
+      nexts[count++] = mihomo_forward_outbound (vm, node, b, index, outbound);
       continue;
 
     invalid:
       b->error = node->errors[0];
-      nexts[i] = MIHOMO_NEXT_DROP;
+      from[count] = from[i];
+      nexts[count++] = MIHOMO_NEXT_DROP;
     }
-  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
+  if (count)
+    vlib_buffer_enqueue_to_next (vm, node, from, nexts, count);
   return frame->n_vectors;
 }
 

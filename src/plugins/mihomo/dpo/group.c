@@ -2,8 +2,6 @@
 
 #include <mihomo/dpo/forward.h>
 #include <vnet/ip/ip.h>
-#include <vnet/tcp/tcp_packet.h>
-#include <vnet/udp/udp_packet.h>
 
 static void
 mihomo_group_lock (dpo_id_t *dpo)
@@ -26,23 +24,6 @@ format_mihomo_group (u8 *s, va_list *args)
   u32 indent = va_arg (*args, u32);
   mihomo_group_t *group = mihomo_group_get (id);
   return format (s, "mihomo-group[%u] %v %U", id, group->name, format_dpo_id, &group->next, indent);
-}
-
-static bool
-valid_transport (vlib_buffer_t *b, ip4_header_t *ip)
-{
-  u32 len = clib_net_to_host_u16 (ip->length);
-  u32 min_l4 = ip->protocol == IP_PROTOCOL_TCP ? sizeof (tcp_header_t) : sizeof (udp_header_t);
-  /* sfdp-tcp-check expects the transport header immediately after the IPv4 header. */
-  if (ip4_header_bytes (ip) != sizeof (*ip) || len < sizeof (*ip) + min_l4 ||
-      b->current_length < sizeof (*ip) + min_l4)
-    return false;
-  void *l4 = ip4_next_header (ip);
-  if (ip->protocol == IP_PROTOCOL_UDP)
-    return clib_net_to_host_u16 (((udp_header_t *) l4)->length) == len - sizeof (*ip);
-  u32 bytes = tcp_header_bytes ((tcp_header_t *) l4);
-  return bytes >= min_l4 && bytes <= len - sizeof (*ip) &&
-	 bytes <= b->current_length - sizeof (*ip);
 }
 
 typedef enum
@@ -73,7 +54,7 @@ mihomo_group_next (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
     }
   if (ip->protocol != IP_PROTOCOL_TCP && ip->protocol != IP_PROTOCOL_UDP)
     goto stateless;
-  if (PREDICT_FALSE (!valid_transport (b, ip)))
+  if (PREDICT_FALSE (!mihomo_valid_transport (b, ip)))
     goto malformed;
 
   u32 fib = vnet_buffer (b)->ip.fib_index;

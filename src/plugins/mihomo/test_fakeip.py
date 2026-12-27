@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Run with test_flow.py's build, plus mihomo_dns and Scapy."""
+
+import tempfile
+import time
+from pathlib import Path
+
+from scapy.all import DNS, DNSQR, DNSRR, IP, TCP, UDP, Ether, rdpcap, wrpcap
+
+from test_flow import main
+
+
+def check_fakeip(api, workers, capacity):
+    def cli(command):
+        result = api.cli_inband(cmd=command)
+        assert result.retval == 0, (command, result)
+        return result.reply
+
+    def check(reply):
+        assert reply.retval == 0, reply
+
+    cli("session enable")
+    cli("ip table add 101")
+    cli("sfdp tenant add 101 context 101")
+    for direction in ("forward", "reverse"):
+        cli(
+            f"set sfdp services tenant 101 sfdp-l4-lifecycle mihomo-output-ip4 {direction}"
+        )
+    for group, action in (("allow", 1), ("deny", 2)):
+        check(api.mihomo_group_add_del(is_add=True, name=group))
+        check(api.mihomo_outbound_add_del(is_add=True, name=group, action=action))
+        check(api.mihomo_group_member_add_del(is_add=True, group=group, outbound=group))
+        check(api.mihomo_group_select(group=group, outbound=group))
+
+    def rule(prefix, group):
+        return api.mihomo_fib_rule_add_del(
+            is_add=True, table_id=101, group=group, prefix=prefix
+        )
+
+    check(rule("0.0.0.0/0", "deny"))
+    check(rule("203.0.113.9/32", "allow"))
+    client = "192.0.2.2"
+    server = "203.0.113.9"
+    upstream = "203.0.113.53"
+    peer = "02:00:00:00:02:02"
+    for i, addr in enumerate(("192.0.2.1", "203.0.113.1", "192.0.2.1")):
+        cli(f"create packet-generator interface pg{i}")
+        if not i:
+            cli("set int ip table pg0 101")
+        cli(f"set int ip address pg{i} {addr}/24")
+        cli(f"set int state pg{i} up")
+    for i, addr in ((0, client), (1, server), (1, upstream), (2, client)):
+        cli(f"set ip neighbor pg{i} {addr} {peer} static")
+    cli("ip route add 0.0.0.0/0 via 203.0.113.9 pg1")
+    interfaces = {i.interface_name: i for i in api.sw_interface_dump()}
+    check(
+        api.mihomo_dns_config(
+            enable=True, server=upstream, capacity=16, timeout_ms=1500
+        )
+    )
+    pool = dict(table_id=101, base="198.18.0.0", prefix_len=16, capacity=8, ttl=30)
+    check(api.mihomo_fakeip_config(enable=True, pool=pool, filters=[], count=0))
+    assert "mihomo-fakeip-dpo" in cli("show ip fib table 101 198.18.0.4")
+    assert rule("198.18.0.4/32", "allow").retval < 0
+    check(
+        api.mihomo_dns_intercept(
+            enable=True,
+            sw_if_index=interfaces["pg0"].sw_if_index,
+            table_id=101,
+            fakeip=True,
+        )
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for i in range(3):
+            cli(f"packet-generator capture pg{i} pcap {root}/{i}.pcap")
+        serial = 0
+
+        def send(packet, interface=0, worker=0):
+            nonlocal serial
+            serial += 1
+            mac = str(interfaces[f"pg{interface}"].l2_address)
+            path = root / f"input{serial}.pcap"
+            wrpcap(str(path), Ether(src=peer, dst=mac) / packet)
+            cli(
+                f"packet-generator new {{ name s{serial} limit 1 worker {worker} "
+                f"interface pg{interface} pcap {path} }}"
+            )
+            cli(f"packet-generator enable-stream s{serial}")
+
+        def packets(i):
+            path = root / f"{i}.pcap"
+            return (
+                rdpcap(str(path)) if path.exists() and path.stat().st_size > 24 else []
+            )
+
+        def receive(i, match):
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                for packet in packets(i):
+                    if IP in packet and match(packet[IP]):
+                        return packet[IP]
+                time.sleep(0.01)
+            raise AssertionError((i, cli("show errors"), cli("show mihomo flows")))
+
+        def allocate(name, ident):
+            send(
+                IP(src=client, dst="192.0.2.1")
+                / UDP(sport=13579, dport=53)
+                / DNS(id=ident, rd=1, qd=DNSQR(qname=name))
+            )
+            reply = receive(0, lambda p: DNS in p and p[DNS].id == ident)
+            return reply[DNS].an.rdata
+
+        def answer(name, address):
+            query = receive(
+                1, lambda p: DNS in p and p[DNS].qd.qname == name.encode() + b"."
+            )
+            send(
+                IP(src=upstream, dst=query.src)
+                / UDP(sport=53, dport=query[UDP].sport)
+                / DNS(
+                    id=query[DNS].id,
+                    qr=1,
+                    rd=1,
+                    ra=1,
+                    qd=query[DNS].qd,
+                    an=DNSRR(rrname=name, ttl=30, rdata=address),
+                ),
+                interface=1,
+            )
+
+        def checksums(ip, proto):
+            copy = ip.copy()
+            del copy.chksum
+            del copy[proto].chksum
+            rebuilt = IP(bytes(copy))
+            assert ip.chksum == rebuilt.chksum
+            assert ip[proto].chksum == rebuilt[proto].chksum
+
+        for ident, proto in enumerate((UDP, UDP, TCP), 1):
+            name = f"host{ident}.example"
+            fake = allocate(name, ident)
+            flags = dict(flags="S", seq=100) if proto is TCP else {}
+            send(
+                IP(src=client, dst=fake, id=ident)
+                / proto(sport=4321, dport=443, **flags)
+            )
+            answer(name, server)
+            out = receive(1, lambda p: proto in p and p.dst == server and p.id == ident)
+            checksums(out, proto)
+            port = out[proto].sport
+            assert (port != 4321) == (ident == 2)
+            flags = dict(flags="SA", seq=200, ack=101) if proto is TCP else {}
+            send(
+                IP(src=server, dst=client, id=ident)
+                / proto(sport=443, dport=port, **flags),
+                worker=int(bool(workers)),
+            )
+            back = receive(2, lambda p: proto in p and p.src == fake and p.id == ident)
+            assert back[proto].dport == 4321
+            checksums(back, proto)
+
+        check(rule("203.0.113.9/32", "deny"))
+        send(
+            IP(src=client, dst=fake, id=40)
+            / TCP(sport=4321, dport=443, flags="A", seq=101, ack=201)
+        )
+        receive(1, lambda p: TCP in p and p.dst == server and p.id == 40)
+        fake = allocate("reject.example", 4)
+        send(IP(src=client, dst=fake) / UDP(sport=4322, dport=443))
+        answer("reject.example", "203.0.113.10")
+        time.sleep(0.1)
+        assert "outbound deny refs 1" in cli("show mihomo flows")
+        assert (
+            api.mihomo_fakeip_config(
+                enable=False, pool=pool, filters=[], count=0
+            ).retval
+            < 0
+        )
+        assert all(p[IP].dst in (server, upstream) for p in packets(1) if IP in p)
+        # Keep one flow past the mapping lease. A different tuple cannot
+        # acquire the expired slot even though the resolver still caches it.
+        check(rule("203.0.113.9/32", "allow"))
+        pool["ttl"] = 1
+        check(api.mihomo_fakeip_config(enable=True, pool=pool, filters=[], count=0))
+        leased = allocate("lease.example", 5)
+        send(IP(src=client, dst=leased, id=50) / UDP(sport=4500, dport=443))
+        answer("lease.example", server)
+        receive(1, lambda p: p.dst == server and p.id == 50)
+        time.sleep(1.1)
+        send(IP(src=client, dst=leased, id=51) / UDP(sport=4500, dport=443))
+        receive(1, lambda p: p.dst == server and p.id == 51)
+        send(IP(src=client, dst=leased, id=52) / UDP(sport=4501, dport=443))
+
+        # Drain with a live DNS waiter and allow its late reply after
+        # reconfiguration. The old buffer must never be forwarded.
+        pool["ttl"] = 30
+        check(api.mihomo_fakeip_config(enable=True, pool=pool, filters=[], count=0))
+        cancelled = allocate("cancel.example", 6)
+        send(IP(src=client, dst=cancelled, id=60) / UDP(sport=4600, dport=443))
+        receive(1, lambda p: DNS in p and p[DNS].qd.qname == b"cancel.example.")
+        check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
+        check(api.mihomo_fakeip_config(enable=False, pool=pool, filters=[], count=0))
+        check(rule("0.0.0.0/0", "allow"))
+        send(IP(src=client, dst=cancelled, id=61) / UDP(sport=4601, dport=443))
+        time.sleep(0.05)
+        assert "Reserved Fake-IP destination" in cli("show errors")
+        check(api.mihomo_fakeip_config(enable=True, pool=pool, filters=[], count=0))
+        assert allocate("cancel.example", 7) == cancelled
+        send(IP(src=client, dst=cancelled, id=62) / UDP(sport=4602, dport=443))
+        answer("cancel.example", server)
+        receive(1, lambda p: p.dst == server and p.id == 62)
+        assert not any(
+            p[IP].id in (52, 60, 61)
+            for p in packets(1)
+            if IP in p and p[IP].dst != upstream
+        )
+        check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
+        check(
+            api.mihomo_dns_intercept(
+                enable=False, sw_if_index=interfaces["pg0"].sw_if_index
+            )
+        )
+        check(api.mihomo_fakeip_config(enable=False, pool=pool, filters=[], count=0))
+        for prefix in ("0.0.0.0/0", "203.0.113.9/32"):
+            check(
+                api.mihomo_fib_rule_add_del(is_add=False, table_id=101, prefix=prefix)
+            )
+        cli("set int ip address pg0 192.0.2.1/24 del")
+        cli("set int ip table pg0 0")
+        cli("ip table del 101")
+        assert not any(entry.table.table_id == 101 for entry in api.ip_table_dump())
+
+
+if __name__ == "__main__":
+    main(check_fakeip, "plugin mihomo_dns_plugin.so { enable }", __doc__)

@@ -178,6 +178,29 @@ static const mihomo_stream_vft_t vft = {
   .close = close_stream,
 };
 
+static int
+probe_prepare (const u8 *name, vless_flow_t *flow, mihomo_xhttp_endpoint_t *ep,
+	       const ip4_address_t *target, u16 port, const char *domain)
+{
+  uword *index = vless_main.flows ? mhash_get (&vless_main.config_by_name, name) : 0;
+  if (!index)
+    return VNET_API_ERROR_UNSUPPORTED;
+  vless_config_t *cfg = pool_elt_at_index (vless_main.configs, *index);
+  *ep = cfg->endpoint;
+  flow->handle = SESSION_INVALID_HANDLE;
+  vless_init_request (flow, cfg->uuid, target, port, domain);
+  return 0;
+}
+
+__clib_export const vless_probe_vft_t mihomo_vless_probe = {
+  .prepare = probe_prepare,
+  .open = mihomo_xhttp_open,
+  .request = vless_write_request,
+  .write = mihomo_xhttp_write,
+  .read = vless_read_payload,
+  .close = mihomo_xhttp_close,
+};
+
 static bool
 valid_field (const u8 *s, u32 n, const char *forbidden)
 {

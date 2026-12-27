@@ -18,6 +18,7 @@ add_vpp_plugin(mihomo
   SOURCES
   mihomo.c
   mihomo_api.c
+  probe.c
   cli.c
   policy/group.c
   policy/outbound.c

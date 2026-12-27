@@ -149,4 +149,17 @@ vless_read_payload (vless_flow_t *f, u8 *dst, u32 size)
   return mihomo_xhttp_read (f->handle, dst, size);
 }
 
+/* A probe owns a private VLESS request and a snapshot of the transport
+   endpoint. It shares the production XHTTP pool and framing functions. */
+typedef struct
+{
+  int (*prepare) (const u8 *name, vless_flow_t *flow, mihomo_xhttp_endpoint_t *ep,
+		  const ip4_address_t *target, u16 port, const char *domain);
+  typeof (mihomo_xhttp_open) *open;
+  typeof (vless_write_request) *request;
+  typeof (mihomo_xhttp_write) *write;
+  typeof (vless_read_payload) *read;
+  typeof (mihomo_xhttp_close) *close;
+} vless_probe_vft_t;
+
 #endif

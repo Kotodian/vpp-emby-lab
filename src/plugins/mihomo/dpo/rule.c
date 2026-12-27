@@ -33,45 +33,51 @@ format_mihomo_rule (u8 *s, va_list *args)
   return format (s, "mihomo-rule[%u] %U", id, format_dpo_id, &rule->next, indent);
 }
 
+#define NSTAGES 3
+static_always_inline void
+stage0 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  vlib_prefetch_buffer_header (b, STORE);
+}
+
+static_always_inline void
+stage1 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  index_t id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+  clib_prefetch_load (mihomo_rule_get (id & ~MIHOMO_RULE_RESUME));
+  if (!(id & MIHOMO_RULE_RESUME))
+    clib_prefetch_load (vlib_buffer_get_current (b));
+}
+
+static_always_inline u16
+last_stage (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
+{
+  index_t id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
+  bool resume = (id & MIHOMO_RULE_RESUME) != 0;
+  id &= ~MIHOMO_RULE_RESUME;
+  /* After aggregate withdrawal a cached answer can still hit MATCH.
+     SFDP already validated the lease on the resume arc. */
+  if (!resume && reserved)
+    {
+      ip4_header_t *ip = vlib_buffer_get_current (b);
+      if (PREDICT_FALSE (reserved (mihomo_rule_get (id)->key.table_id, ip->dst_address)))
+	{
+	  b->error = node->errors[0];
+	  return 0;
+	}
+    }
+  const dpo_id_t *next = mihomo_rule_next (id);
+  mihomo_trace (vm, node, b, id, next->dpoi_index);
+  vnet_buffer (b)->ip.adj_index[VLIB_TX] = next->dpoi_index;
+  return resume ? 1 : next->dpoi_next_node;
+}
+
+#include <vnet/pipeline.h>
+
 VLIB_NODE_FN (mihomo_rule_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  u32 *from = vlib_frame_vector_args (frame);
-  u16 nexts[VLIB_FRAME_SIZE];
-  vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
-  vlib_get_buffers (vm, from, buffers, frame->n_vectors);
-  for (u32 i = 0; i < frame->n_vectors; i++)
-    {
-      vlib_buffer_t *b = buffers[i];
-      index_t id = vnet_buffer (b)->ip.adj_index[VLIB_TX];
-      bool resume = (id & MIHOMO_RULE_RESUME) != 0;
-      id &= ~MIHOMO_RULE_RESUME;
-      mihomo_rule_t *rule = mihomo_rule_get (id);
-      const dpo_id_t *next = mihomo_rule_next (id);
-      if (resume)
-	{
-	  /* SFDP already owns this packet. Continue in the group sibling
-	     arc without a second lookup or overwriting the flow ID. */
-	  mihomo_trace (vm, node, b, id, next->dpoi_index);
-	  vnet_buffer (b)->ip.adj_index[VLIB_TX] = next->dpoi_index;
-	  nexts[i] = 1;
-	  continue;
-	}
-      /* After aggregate withdrawal a cached answer can still hit MATCH.
-	 The DNS pool retains leases independently of FIB lifetime. */
-      ip4_header_t *ip = vlib_buffer_get_current (b);
-      if (PREDICT_FALSE (reserved && reserved (rule->key.table_id, ip->dst_address)))
-	{
-	  b->error = node->errors[0];
-	  nexts[i] = 0;
-	  continue;
-	}
-      mihomo_trace (vm, node, b, id, next->dpoi_index);
-      vnet_buffer (b)->ip.adj_index[VLIB_TX] = next->dpoi_index;
-      nexts[i] = next->dpoi_next_node;
-    }
-  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
-  return frame->n_vectors;
+  return dispatch_pipeline (vm, node, frame);
 }
 
 VLIB_REGISTER_NODE (mihomo_rule_node) = {

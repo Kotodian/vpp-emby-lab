@@ -83,9 +83,10 @@ def check_fakeip(api, workers, capacity):
             serial += 1
             mac = str(interfaces[f"pg{interface}"].l2_address)
             path = root / f"input{serial}.pcap"
-            wrpcap(str(path), Ether(src=peer, dst=mac) / packet)
+            burst = packet if isinstance(packet, list) else [packet]
+            wrpcap(str(path), [Ether(src=peer, dst=mac) / pkt for pkt in burst])
             cli(
-                f"packet-generator new {{ name s{serial} limit 1 worker {worker} "
+                f"packet-generator new {{ name s{serial} limit {len(burst)} worker {worker} "
                 f"interface pg{interface} pcap {path} }}"
             )
             cli(f"packet-generator enable-stream s{serial}")
@@ -200,19 +201,32 @@ def check_fakeip(api, workers, capacity):
 
         fallback = action(7, "deny")
         bind([domain(1), domain(2), domain(3), domain(0), fallback])
-        for ident in (1, 2, 3):
-            name = f"host{ident}.example"
-            addr = allocate(name, 10 + ident)
-            send(IP(src=client, dst=addr, id=100 + ident) / UDP(sport=5000 + ident, dport=443))
-            receive(1, lambda p: p.dst == server and p.id == 100 + ident)
+        # One burst includes an uncached DNS waiter, an existing flow,
+        # a suffix reject and a partial final batch of new flows.
+        addresses = [allocate(f"host{i}.example", 10 + i) for i in (1, 2, 3)]
+        blocked = allocate("blocked.example", 16)
+        pending = allocate("host2.pending", 18)
+        burst = [
+            IP(src=client, dst=addr, id=101 + i) / UDP(sport=5001 + i, dport=443)
+            for i, addr in enumerate(addresses * 2)
+        ]
+        burst.insert(1, IP(src=client, dst=pending, id=107) / UDP(sport=5007, dport=443))
+        burst.insert(3, IP(src=client, dst=blocked, id=108) / UDP(sport=5100, dport=443))
+        burst.insert(4, IP(src=client, dst=addresses[0], id=109) / UDP(sport=4321, dport=443))
+        burst.append(IP(src=client, dst=addresses[1], id=113) / UDP(sport=5013, dport=443))
+        send(burst)
+        receive(1, lambda p: p.dst == server and p.id == 113)
+        ids = [p[IP].id for p in packets(1) if IP in p and p[IP].dst == server and p[IP].id >= 101]
+        assert [i for i in ids if i != 109] == [101, 102, 103, 104, 105, 106, 113], ids
+        assert ids.count(109) == 1
+        answer("host2.pending", server)
+        receive(1, lambda p: p.dst == server and p.id == 107)
 
         verify_trace()
         bind([domain(0), domain(1), fallback])
         addr = allocate("host1.example", 15)
         send(IP(src=client, dst=addr, id=110) / UDP(sport=5001, dport=443))
         receive(1, lambda p: p.dst == server and p.id == 110)
-        blocked = allocate("blocked.example", 16)
-        send(IP(src=client, dst=blocked) / UDP(sport=5100, dport=443))
         time.sleep(0.05)
         assert "outbound deny refs 1" in cli("show mihomo flows")
         assert not any(DNS in p and p[DNS].qd.qname == b"blocked.example." for p in packets(1))

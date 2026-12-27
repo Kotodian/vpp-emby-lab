@@ -356,6 +356,17 @@ VLIB_REGISTER_NODE (mihomo_fakeip_resume_node) = {
 };
 
 static_always_inline u16
+resume_rule (vlib_buffer_t *b, u32 index, index_t rule, ip4_address_t real)
+{
+  if (rule == INDEX_INVALID)
+    return MIHOMO_NEXT_DROP;
+  ASSERT (!(rule & MIHOMO_RULE_RESUME));
+  mihomo_fakeip_bindings[index].real = real;
+  vnet_buffer (b)->ip.adj_index[VLIB_TX] = rule | MIHOMO_RULE_RESUME;
+  return MIHOMO_NEXT_RULE;
+}
+
+static_always_inline u16
 finish_lookup (vlib_buffer_t *b, u32 index, domain_policy_t *policy, u32 rank, ip4_address_t real)
 {
   mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
@@ -381,12 +392,7 @@ finish_lookup (vlib_buffer_t *b, u32 index, domain_policy_t *policy, u32 rank, i
 	return MIHOMO_NEXT_DROP;
       rule = dpo->dpoi_index;
     }
-  if (rule == INDEX_INVALID)
-    return MIHOMO_NEXT_DROP;
-  ASSERT (!(rule & MIHOMO_RULE_RESUME));
-  binding->real = real;
-  vnet_buffer (b)->ip.adj_index[VLIB_TX] = rule | MIHOMO_RULE_RESUME;
-  return MIHOMO_NEXT_RULE;
+  return resume_rule (b, index, rule, real);
 }
 
 static bool
@@ -478,9 +484,39 @@ mihomo_sniff_decide (u32 index, const char *host, const char *destination, ip4_a
   return finish_sniff (index, policy, rank, *dst, true);
 }
 
+static_always_inline u16
+resolve_mapping (vlib_main_t *vm, vlib_buffer_t *b, u32 index, mihomo_fakeip_result_t *mapping,
+		 domain_policy_t *policy, u32 rank)
+{
+  mihomo_fakeip_binding_t *binding = &mihomo_fakeip_bindings[index];
+  if (policy)
+    {
+      index_t rule = domain_rule (policy, rank);
+      if (rule == INDEX_INVALID)
+	return MIHOMO_NEXT_DROP;
+      if (rank < policy->first_ip &&
+	  mihomo_outbound_get (mihomo_rule_select (rule))->action != MIHOMO_ACTION_DIRECT)
+	return resume_rule (b, index, rule, (ip4_address_t){ 0 });
+    }
+  mihomo_dns_result_t result = { 0 };
+  u32 slot;
+  int rv = resolve (vm, mapping->resolver_id, mapping->name, &result, &slot);
+  if (rv || result.state != MIHOMO_DNS_STATE_PENDING)
+    {
+      ip4_address_t real =
+	!rv && result.state == MIHOMO_DNS_STATE_READY ? result.address : (ip4_address_t){ 0 };
+      return finish_lookup (b, index, policy, rank, real);
+    }
+
+  return queue_resolution (vm, index, binding, policy, rank, mapping->resolver_id, &result, slot,
+			   vlib_get_buffer_index (vm, b)) ?
+	   MIHOMO_HELD :
+	   MIHOMO_NEXT_DROP;
+}
+
 u16
 mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
-		      sfdp_session_t *session, u32 index)
+		      sfdp_session_t *session, u32 index, mihomo_fakeip_batch_t *batch, u16 pos)
 {
   if (!mihomo_fakeip_bindings)
     return MIHOMO_NEXT_DROP;
@@ -495,46 +531,56 @@ mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t 
     return forward (vm, node, b, index);
 
   ip4_header_t *ip = vlib_buffer_get_current (b);
-  mihomo_fakeip_result_t mapping;
+  mihomo_fakeip_result_t *mapping = batch->mappings + batch->count;
   if ((b->flow_id & 1) || mihomo_main.bindings[index].outbound != INDEX_INVALID ||
       !mihomo_fakeip_conflict (fib, ip->dst_address, 32) || !hold || !release || !held_name ||
-      !resolve || hold (table, ip->dst_address, &mapping))
+      !resolve || hold (table, ip->dst_address, mapping))
     return MIHOMO_NEXT_DROP;
-  binding->handle = mapping.handle;
+  binding->handle = mapping->handle;
   binding->fib = fib;
   binding->fake = ip->dst_address;
   domain_policy_t *policy = domain_policy_get (fib);
-  u32 rank = ~0;
   if (policy)
     {
       if (mihomo_should_sniff (policy, ip, true))
 	{
-	  binding->resolver_id = mapping.resolver_id;
+	  binding->resolver_id = mapping->resolver_id;
 	  mihomo_main.bindings[index].sniff_generation = policy->generation;
 	  return forward (vm, node, b, index);
 	}
-      rank = domain_lookup (policy, mapping.name);
-      index_t rule = domain_rule (policy, rank);
-      if (rule == INDEX_INVALID)
-	return MIHOMO_NEXT_DROP;
-      if (rank < policy->first_ip &&
-	  mihomo_outbound_get (mihomo_rule_select (rule))->action != MIHOMO_ACTION_DIRECT)
-	return finish_lookup (b, index, policy, rank, (ip4_address_t){ 0 });
+      u32 slot = batch->count++;
+      batch->positions[slot] = pos;
+      batch->queries[slot] = (domain_fib_query_t){
+	.fi = policy->table_index,
+	.name = mapping->name,
+	.ranks = policy->rank,
+	.best = policy->fallback,
+      };
+      return MIHOMO_BATCHED;
     }
-  mihomo_dns_result_t result = { 0 };
-  u32 slot;
-  int rv = resolve (vm, mapping.resolver_id, mapping.name, &result, &slot);
-  if (rv || result.state != MIHOMO_DNS_STATE_PENDING)
-    {
-      ip4_address_t real =
-	!rv && result.state == MIHOMO_DNS_STATE_READY ? result.address : (ip4_address_t){ 0 };
-      return finish_lookup (b, index, policy, rank, real);
-    }
+  return resolve_mapping (vm, b, index, mapping, 0, ~0);
+}
 
-  return queue_resolution (vm, index, binding, policy, rank, mapping.resolver_id, &result, slot,
-			   vlib_get_buffer_index (vm, b)) ?
-	   MIHOMO_HELD :
-	   MIHOMO_NEXT_DROP;
+bool
+mihomo_fakeip_flush (vlib_main_t *vm, vlib_node_runtime_t *node, mihomo_fakeip_batch_t *batch,
+		     vlib_buffer_t **buffers, u16 *nexts)
+{
+  bool held = false;
+  domain_fib_lookup_batch (batch->queries, batch->count);
+  for (u32 i = 0; i < batch->count; i++)
+    {
+      u16 pos = batch->positions[i];
+      vlib_buffer_t *b = buffers[pos];
+      u32 index = sfdp_session_from_flow_index (b->flow_id);
+      domain_policy_t *policy = domain_policy_get (mihomo_fakeip_bindings[index].fib);
+      nexts[pos] =
+	resolve_mapping (vm, b, index, batch->mappings + i, policy, batch->queries[i].best);
+      held |= nexts[pos] == MIHOMO_HELD;
+      if (nexts[pos] == MIHOMO_NEXT_DROP)
+	b->error = node->errors[0];
+    }
+  batch->count = 0;
+  return held;
 }
 
 VLIB_NODE_FN (mihomo_fakeip_sched_node)

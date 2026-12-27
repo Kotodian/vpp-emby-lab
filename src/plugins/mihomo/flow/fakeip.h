@@ -3,6 +3,8 @@
 
 #include <mihomo/dpo/forward.h>
 #include <vnet/sfdp/sfdp.h>
+#include <vnet/fib/domain_fib.h>
+#include <mihomo_dns/fakeip/fakeip.h>
 
 typedef struct
 {
@@ -51,7 +53,21 @@ mihomo_fakeip_bound (u32 index)
   return mihomo_fakeip_bindings && mihomo_fakeip_bindings[index].handle;
 }
 
-u16 mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
-			  sfdp_session_t *session, u32 index);
+/* Only first packets with a domain decision use a slot. Positions
+   refer to the original frame until all DNS waiters have been removed. */
+typedef struct
+{
+  mihomo_fakeip_result_t mappings[DOMAIN_FIB_BATCH_SIZE];
+  domain_fib_query_t queries[DOMAIN_FIB_BATCH_SIZE];
+  u16 positions[DOMAIN_FIB_BATCH_SIZE];
+  u16 count;
+} mihomo_fakeip_batch_t;
 
-#define MIHOMO_HELD ((u16) ~0)
+u16 mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
+			  sfdp_session_t *session, u32 index, mihomo_fakeip_batch_t *batch,
+			  u16 pos);
+bool mihomo_fakeip_flush (vlib_main_t *vm, vlib_node_runtime_t *node, mihomo_fakeip_batch_t *batch,
+			  vlib_buffer_t **buffers, u16 *nexts);
+
+#define MIHOMO_BATCHED ((u16) ~1)
+#define MIHOMO_HELD    ((u16) ~0)

@@ -83,10 +83,10 @@ domain_fib_hash (u8 kind, const u8 *name, u32 len)
 }
 
 static_always_inline u32
-domain_fib_find_key (domain_fib_index_t *index, u8 kind, const u8 *name, u32 len)
+domain_fib_search (domain_fib_index_t *index, const u8 *name, u32 len,
+                   clib_bihash_kv_8_8_t kv, u64 hash)
 {
-  clib_bihash_kv_8_8_t kv = { .key = domain_fib_hash (kind, name, len) };
-  if (!clib_bihash_search_inline_8_8 (&index->names, &kv))
+  if (!clib_bihash_search_inline_with_hash_8_8 (&index->names, hash, &kv))
     for (u32 i = kv.value; i != ~0; i = index->keys[i].collision)
       {
         const domain_fib_key_t *key = &index->keys[i];
@@ -96,6 +96,23 @@ domain_fib_find_key (domain_fib_index_t *index, u8 kind, const u8 *name, u32 len
   return ~0;
 }
 
+static_always_inline u32
+domain_fib_find_key (domain_fib_index_t *index, u8 kind, const u8 *name, u32 len)
+{
+  clib_bihash_kv_8_8_t kv = { .key = domain_fib_hash (kind, name, len) };
+  return domain_fib_search (index, name, len, kv, clib_bihash_hash_8_8 (&kv));
+}
+
+#define DOMAIN_FIB_BATCH_SIZE 4
+typedef struct
+{
+  const char *name;
+  const u32 *ranks;
+  u32 fi;
+  u32 best; /* Initialized to the fallback rank. */
+} domain_fib_query_t;
+
+__clib_export void domain_fib_lookup_batch (domain_fib_query_t *queries, u32 count);
 __clib_export domain_fib_index_t *domain_fib_index_alloc (u32 count);
 __clib_export void domain_fib_index_free (domain_fib_index_t *index);
 __clib_export int domain_fib_index_add (domain_fib_index_t *index, u8 kind, const u8 *name, u32 len);

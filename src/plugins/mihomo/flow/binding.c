@@ -128,7 +128,9 @@ VLIB_NODE_FN (mihomo_output_node)
 {
   u32 *from = vlib_frame_vector_args (frame);
   u16 nexts[VLIB_FRAME_SIZE];
-  u32 count = 0;
+  mihomo_fakeip_batch_t batch;
+  batch.count = 0;
+  bool compact = false;
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
   vlib_get_buffers (vm, from, buffers, frame->n_vectors);
   for (u32 i = 0; i < frame->n_vectors; i++)
@@ -144,13 +146,12 @@ VLIB_NODE_FN (mihomo_output_node)
 	goto invalid;
       if (metadata->source_type == mihomo_fakeip_type)
 	{
-	  u16 next = mihomo_fakeip_output (vm, node, b, session, index);
-	  if (next == MIHOMO_HELD)
-	    continue;
-	  if (next == MIHOMO_NEXT_DROP)
+	  nexts[i] = mihomo_fakeip_output (vm, node, b, session, index, &batch, i);
+	  if (nexts[i] == MIHOMO_NEXT_DROP)
 	    goto invalid;
-	  from[count] = from[i];
-	  nexts[count++] = next;
+	  compact |= nexts[i] == MIHOMO_HELD;
+	  if (batch.count == DOMAIN_FIB_BATCH_SIZE)
+	    compact |= mihomo_fakeip_flush (vm, node, &batch, buffers, nexts);
 	  continue;
 	}
       if (metadata->source_type != mihomo_main.group_type || mihomo_fakeip_bound (index))
@@ -174,8 +175,7 @@ VLIB_NODE_FN (mihomo_output_node)
 	  if (policy && mihomo_should_sniff (policy, ip, false))
 	    {
 	      binding->sniff_generation = policy->generation;
-	      from[count] = from[i];
-	      nexts[count++] = mihomo_forward_outbound (vm, node, b, index, INDEX_INVALID);
+	      nexts[i] = mihomo_forward_outbound (vm, node, b, index, INDEX_INVALID);
 	      continue;
 	    }
 	  *slot = metadata->selected;
@@ -183,14 +183,25 @@ VLIB_NODE_FN (mihomo_output_node)
 					 *slot, 1);
 	}
       index_t outbound = *slot;
-      from[count] = from[i];
-      nexts[count++] = mihomo_forward_outbound (vm, node, b, index, outbound);
+      nexts[i] = mihomo_forward_outbound (vm, node, b, index, outbound);
       continue;
 
     invalid:
       b->error = node->errors[0];
-      from[count] = from[i];
-      nexts[count++] = MIHOMO_NEXT_DROP;
+      nexts[i] = MIHOMO_NEXT_DROP;
+    }
+  if (batch.count)
+    compact |= mihomo_fakeip_flush (vm, node, &batch, buffers, nexts);
+  u32 count = frame->n_vectors;
+  if (compact)
+    {
+      count = 0;
+      for (u32 i = 0; i < frame->n_vectors; i++)
+	if (nexts[i] != MIHOMO_HELD)
+	  {
+	    from[count] = from[i];
+	    nexts[count++] = nexts[i];
+	  }
     }
   if (count)
     vlib_buffer_enqueue_to_next (vm, node, from, nexts, count);

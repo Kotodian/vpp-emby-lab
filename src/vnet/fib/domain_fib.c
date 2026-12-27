@@ -119,31 +119,95 @@ domain_fib_index_add (domain_fib_index_t *index, u8 kind, const u8 *name, u32 le
   return 0;
 }
 
+typedef struct
+{
+  clib_bihash_kv_8_8_t kv;
+  u64 hash;
+  u32 len;
+  u8 name[254];
+} domain_probe_t;
+
+/* Interleave independent exact probes, then apply the label and pattern
+   engines to separate names. A single Session lookup skips prefetches. */
+static_always_inline void
+lookup_inline (domain_fib_query_t *queries, domain_probe_t *probes, u32 count)
+{
+  for (u32 i = 0; i < count; i++)
+    {
+      domain_fib_query_t *q = queries + i;
+      domain_probe_t *probe = probes + i;
+      domain_fib_index_t *index = domain_fib_get (q->fi)->index;
+      probe->len = index && q->name ? strnlen (q->name, sizeof (probe->name)) : 0;
+      if (PREDICT_FALSE (probe->len == sizeof (probe->name)))
+        {
+          q->best = ~0;
+          probe->len = 0;
+        }
+      if (!probe->len)
+        continue;
+      for (u32 j = 0; j < probe->len; j++)
+        {
+          u8 c = q->name[j];
+          probe->name[j] = c >= 'A' && c <= 'Z' ? c + 32 : c;
+        }
+      if (index->exact)
+        {
+          probe->kv.key = domain_fib_hash (DOMAIN_FIB_EXACT, probe->name, probe->len);
+          probe->hash = clib_bihash_hash_8_8 (&probe->kv);
+          if (count > 1)
+            clib_bihash_prefetch_bucket_8_8 (&index->names, probe->hash);
+        }
+    }
+  if (count > 1)
+    for (u32 i = 0; i < count; i++)
+      {
+        domain_fib_index_t *index = domain_fib_get (queries[i].fi)->index;
+        if (probes[i].len && index->exact)
+          clib_bihash_prefetch_data_8_8 (&index->names, probes[i].hash);
+      }
+  for (u32 i = 0; i < count; i++)
+    {
+      domain_fib_query_t *q = queries + i;
+      domain_probe_t *probe = probes + i;
+      if (!probe->len)
+        continue;
+      domain_fib_t *fib = domain_fib_get (q->fi);
+      domain_fib_index_t *index = fib->index;
+      if (index->exact)
+        {
+          u32 id = domain_fib_search (index, probe->name, probe->len, probe->kv, probe->hash);
+          if (id != ~0)
+            q->best = clib_min (q->best, q->ranks[id]);
+        }
+      if (q->best && index->suffix)
+        q->best = CLIB_MARCH_FN_SELECT (domain_fib_suffix) (index, q->ranks, probe->name,
+                                                         probe->len, q->best);
+      if (q->best && fib->scan)
+        q->best = fib->scan (q->fi, probe->name, probe->len, q->ranks, q->best);
+    }
+}
+
 u32
 domain_fib_lookup (u32 fi, const char *name, const u32 *ranks, u32 fallback)
 {
-  domain_fib_t *fib = domain_fib_get (fi);
-  domain_fib_index_t *index = fib->index;
-  u32 best = fallback;
-  if (!index || !name || !*name)
-    return best;
-  u32 len = strnlen (name, 254);
-  if (len > 253)
-    return ~0;
-  u8 normalized[254];
-  for (u32 i = 0; i < len; i++)
-    normalized[i] = name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i];
-  if (index->exact)
+  domain_fib_query_t query = { .fi = fi, .name = name, .ranks = ranks, .best = fallback };
+  domain_probe_t probe;
+  lookup_inline (&query, &probe, 1);
+  return query.best;
+}
+
+void
+domain_fib_lookup_batch (domain_fib_query_t *queries, u32 count)
+{
+  domain_probe_t probes[DOMAIN_FIB_BATCH_SIZE];
+  while (count >= DOMAIN_FIB_BATCH_SIZE)
     {
-      u32 id = domain_fib_find_key (index, DOMAIN_FIB_EXACT, normalized, len);
-      if (id != ~0)
-        best = clib_min (best, ranks[id]);
+      lookup_inline (queries, probes, DOMAIN_FIB_BATCH_SIZE);
+      queries += DOMAIN_FIB_BATCH_SIZE;
+      count -= DOMAIN_FIB_BATCH_SIZE;
     }
-  if (best && index->suffix)
-    best = CLIB_MARCH_FN_SELECT (domain_fib_suffix) (index, ranks, normalized, len, best);
-  if (best && fib->scan)
-    best = fib->scan (fi, normalized, len, ranks, best);
-  return best;
+  if (count)
+    lookup_inline (queries, probes, count);
 }
 
 static clib_error_t *

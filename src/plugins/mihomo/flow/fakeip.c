@@ -11,14 +11,14 @@
 
 typedef struct
 {
-  f64 deadline;
+  u32 deadline_ms;
   u32 buffer;
   u32 session;
   ip4_address_t address;
+  u32 policy_generation;
   session_version_t version;
-  u16 prev, next, slot;
+  u16 prev, next, slot, rank;
   u8 resolver;
-  u32 policy_generation, rank;
 } pending_t;
 
 typedef struct
@@ -33,8 +33,12 @@ typedef struct
    are private to one worker, so no two workers share a writable pool. */
 STATIC_ASSERT_SIZEOF (mihomo_fakeip_binding_t, 32);
 STATIC_ASSERT_OFFSET_OF (mihomo_fakeip_binding_t, published, 24);
-STATIC_ASSERT_SIZEOF (pending_t, 40);
-STATIC_ASSERT_OFFSET_OF (pending_t, session, 12);
+#define PENDING_NO_RANK ((u16) ~0)
+STATIC_ASSERT (DOMAIN_LIMIT < PENDING_NO_RANK, "rank must fit in a pending slot");
+STATIC_ASSERT_SIZEOF (pending_t, 32);
+STATIC_ASSERT_OFFSET_OF (pending_t, session, 8);
+STATIC_ASSERT_OFFSET_OF (pending_t, policy_generation, 16);
+STATIC_ASSERT_OFFSET_OF (pending_t, rank, 28);
 STATIC_ASSERT_SIZEOF (worker_t, CLIB_CACHE_LINE_BYTES);
 STATIC_ASSERT_OFFSET_OF (worker_t, requests, 0);
 
@@ -396,12 +400,14 @@ queue_resolution (vlib_main_t *vm, u32 index, mihomo_fakeip_binding_t *binding,
   pending_t *p;
   pool_get (worker->requests, p);
   binding->pending = 1 + (p - worker->requests);
-  p->deadline = vlib_time_now (vm) + (result->remaining_ms + 1) * 1e-3;
+  /* Round up after truncating the clock, retaining the resolver's 1 ms
+     grace. Its 60 s maximum interval is well inside a signed half-range. */
+  p->deadline_ms = (u32) ((u64) (vlib_time_now (vm) * 1000) + result->remaining_ms + 2);
   p->session = index;
   p->version = sfdp_session_at_index (index)->session_version;
   p->buffer = buffer;
   p->resolver = resolver_id;
-  p->rank = rank;
+  p->rank = rank == ~0 ? PENDING_NO_RANK : (u16) rank;
   p->policy_generation = policy ? policy->generation : 0;
   link_waiter (worker, p, slot);
   return true;
@@ -541,7 +547,7 @@ VLIB_NODE_FN (mihomo_fakeip_sched_node)
   u32 buffers[VLIB_FRAME_SIZE];
   u16 nexts[VLIB_FRAME_SIZE];
   u32 count = 0;
-  f64 now = vlib_time_now (vm);
+  u32 now_ms = (u32) (u64) (vlib_time_now (vm) * 1000);
   while (worker->ready)
     {
       pending_t *p = pool_elt_at_index (worker->requests, worker->ready - 1);
@@ -563,12 +569,13 @@ VLIB_NODE_FN (mihomo_fakeip_sched_node)
       u32 fib = binding->fib;
       binding->pending = 0;
       domain_policy_t *policy = domain_policy_get (fib);
+      u32 rank = p->rank == PENDING_NO_RANK ? ~0u : p->rank;
+      ip4_address_t real = (i32) (p->deadline_ms - now_ms) > 0 ? p->address : (ip4_address_t){ 0 };
       if (p->buffer == ~0)
 	{
-	  ip4_address_t real = now < p->deadline ? p->address : (ip4_address_t){ 0 };
 	  int result = -1;
 	  if (policy && p->policy_generation == policy->generation && mihomo_fakeip_enabled (fib))
-	    result = finish_sniff (index, policy, p->rank, real, true);
+	    result = finish_sniff (index, policy, rank, real, true);
 	  pool_put (worker->requests, p);
 	  session_decided (index, result, real);
 	  continue;
@@ -581,8 +588,7 @@ VLIB_NODE_FN (mihomo_fakeip_sched_node)
 	  mihomo_main.config_by_fib[fib].mode == MIHOMO_STATEFUL &&
 	  p->policy_generation == (policy ? policy->generation : 0))
 	{
-	  ip4_address_t real = now < p->deadline ? p->address : (ip4_address_t){ 0 };
-	  nexts[count] = finish_lookup (b, index, policy, p->rank, real);
+	  nexts[count] = finish_lookup (b, index, policy, rank, real);
 	}
       if (nexts[count] == MIHOMO_NEXT_DROP)
 	b->error = node->errors[0];

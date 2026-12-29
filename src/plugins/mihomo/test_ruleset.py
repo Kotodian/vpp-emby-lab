@@ -238,6 +238,16 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         stats.refresh()
         assert stats["/mihomo/rules/current-bytes"] == 0
         measure("clear")
+        # Large ordered streams still obey the configured byte budgets.
+        handle = begin(1, 524288, 0)
+        ok(api.mihomo_ruleset_abort(handle=handle))
+        get()
+        assert (
+            api.mihomo_ruleset_begin(
+                table_id=101, domain_table_id=101, domain_count=1, policy_count=524289
+            ).retval
+            < 0
+        )
         # Allow either upload by itself, but not their combined resident charge.
         ok(api.cli_inband(cmd="ip table add 102"))
         handles = []

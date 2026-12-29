@@ -257,7 +257,7 @@ define mihomo_ruleset_get_reply
   vl_api_mihomo_ruleset_entry_t entries[count];
 };
 
-/** Read metadata first. Only one writer may own a table. Each stream holds at most 262144 rows.
+/** Read metadata first. Only one writer may own a table. Each stream holds at most 524288 rows.
     Empty streams together remove the ruleset. Client-owned handles
     expire after 60 seconds of inactivity or client disconnect. */
 define mihomo_ruleset_begin

@@ -3,8 +3,9 @@
 #include <mihomo/flow/fakeip.h>
 #include <vlib/api/api.h>
 #include <vlib/stats/stats.h>
+#include <vnet/dpo/load_balance.h>
 
-#define RULESET_MAX  (1U << 18)
+#define RULESET_MAX  (1U << 19)
 #define RULESET_IDLE 60
 
 enum
@@ -277,12 +278,44 @@ ruleset_check_budget (u64 replaced, u64 next, u64 temporary)
   return check_limits (resident - replaced + next, temporary + growth);
 }
 
+/* Each new domain FIB slot can allocate a load balance. The two combined
+   counter vectors grow on the stats heap, independently of the rule budget.
+   Check before publishing: vec_validate cannot recover from heap exhaustion. */
+static bool
+domain_counters_fit (u32 previous, u32 count)
+{
+  if (count <= previous)
+    return true;
+
+  u32 last = pool_elts (load_balance_pool) + (count - previous) - 1;
+  load_balance_main_t *lbm = &load_balance_main;
+  u32 vectors = !!vlib_validate_combined_counter_will_expand (&lbm->lbm_to_counters, last);
+  vectors += !!vlib_validate_combined_counter_will_expand (&lbm->lbm_via_counters, last);
+  if (!vectors)
+    return true;
+
+  /* Allow for vector growth and alignment while old vectors are still live. */
+  u64 bytes = (last + 1ULL) * sizeof (vlib_counter_t);
+  if (!CLIB_VECTOR_GROW_BY_ONE)
+    bytes += bytes / 2;
+  clib_mem_usage_t usage;
+  clib_mem_get_heap_usage (vlib_stats_get_segment ()->heap, &usage);
+  return vectors * vlib_get_thread_main ()->n_vlib_mains * (bytes + 2 * CLIB_CACHE_LINE_BYTES) <=
+	 usage.bytes_free;
+}
+
 /* FIB slots can be reused during publication. A freshly compiled program
    must coexist with the old one and is already part of the final charge. */
 int
 ruleset_check_publish (u64 replaced, u64 next, u64 temporary, domain_table_t *old,
 		       domain_table_t *table)
 {
+  if (!domain_counters_fit (old ? vec_len (old->groups) : 0, vec_len (table->groups)))
+    {
+      failures++;
+      account ();
+      return VNET_API_ERROR_LIMIT_EXCEEDED;
+    }
   u64 program = domain_private_program_bytes (table);
   u64 growth = next > replaced ? next - replaced : 0;
   u64 final = resident - replaced - domain_private_program_bytes (old) + next + program;

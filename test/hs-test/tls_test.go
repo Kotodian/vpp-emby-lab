@@ -28,22 +28,34 @@ var (
 func init() {
 	RegisterTlsSuite("TlsSuiteAlpn", TlsAlpMatchTest, TlsAlpnOverlapMatchTest,
 		TlsAlpnServerPriorityMatchTest, TlsAlpnMismatchTest, TlsAlpnEmptyServerListTest,
-		TlsAlpnEmptyClientListTest, TlsPicotlsAlpnEmptyServerListTest, TlsPicotlsAlpnEmptyClientListTest)
+		TlsAlpnEmptyClientListTest, TlsPicotlsAlpnEmptyServerListTest, TlsPicotlsAlpnEmptyClientListTest,
+		TlsPicotlsServerAlpnTest)
 	RegisterTlsSuite("TlsSuiteDtls", TlsDtlsPeerCertTest, TlsDtlsAlpnTest, TlsDtlsVerifyPeerTest,
 		TlsDtlsHostnameTest, TlsDtlsCloseQueuedTest, TlsDtlsServerHandshakeFailTest,
 		TlsDtlsAsyncCertFailTest, TlsDtlsHandshakeFailTest, TlsDtlsDetachPendingTest,
-		TlsDtlsLostFlightTest, TlsDtlsPeerCloseTest)
+		TlsDtlsLostFlightTest, TlsDtlsPeerCloseTest, TlsPicotlsRejectDtlsTest)
 	RegisterTlsSuite("TlsSuiteCert", TlsCrlRejectThenAllowTest, TlsPeerCertCloseTest, TlsIpSanTest,
-		TlsServerNameTest, TlsCertChainTest, TlsCertKeyMismatchTest, TlsAsyncCertTest)
-	RegisterTlsTapTests(TlsFinDrainTest, Tls12PeerCloseNotifyTest, Tls13PeerCloseNotifyTest, TlsHandshakeFailAlertTest,
-		TlsHandshakeFailAlertAtAcceptTest, Tls12ShutdownRxTest, Tls13ShutdownRxTest, TlsAsyncCertLateReplyTest, TlsDtlsIdleHandshakeTest)
-	RegisterVethStartupTests(TlsUseTestCertInCaTest, TlsHandshakeTxFifoFullTest)
+		TlsServerNameTest, TlsCertChainTest, TlsCertKeyMismatchTest, TlsAsyncCertTest,
+		TlsPicotlsClientTest, TlsPicotlsListenersTest)
+	RegisterTlsTapTests(TlsFinDrainTest, TlsPicotlsFinDrainTest, Tls12PeerCloseNotifyTest, Tls13PeerCloseNotifyTest, TlsHandshakeFailAlertTest,
+		TlsPicotlsHandshakeFailAlertTest, TlsPicotlsSplitRecordTest, TlsHandshakeFailAlertAtAcceptTest, Tls12ShutdownRxTest,
+		Tls13ShutdownRxTest, TlsAsyncCertLateReplyTest, TlsAsyncCertBatchTest, TlsDtlsIdleHandshakeTest)
+	RegisterVethStartupTests(TlsUseTestCertInCaTest, TlsHandshakeTxFifoFullTest, TlsPicotlsHandshakeTxFifoFullTest,
+		TlsPicotlsMutualAuthTest)
 }
 
 // The server's flight, with a certificate larger than tls's fifos, fills the tcp tx fifo. The
 // handshake waits for tcp to drain the fifo and completes, instead of spinning on the full fifo or
 // stalling until the client gives up
 func TlsHandshakeTxFifoFullTest(s *VethsSuite) {
+	tlsHandshakeTxFifoFull(s, tlsTestEngine{})
+}
+
+func TlsPicotlsHandshakeTxFifoFullTest(s *VethsSuite) {
+	tlsHandshakeTxFifoFull(s, tlsEnginePicotls)
+}
+
+func tlsHandshakeTxFifoFull(s *VethsSuite, engine tlsTestEngine) {
 	var tlsConfig Stanza
 	tlsConfig.NewStanza("tls").Append("fifo-size 4k").Close()
 	s.SetupTest(tlsConfig)
@@ -59,12 +71,21 @@ func TlsHandshakeTxFifoFullTest(s *VethsSuite) {
 	a := s.CreateTlsTestArtifacts("tls-hs-tx-fifo-full", names[0], []net.IP{net.ParseIP(serverIP)}, names,
 		s.Containers.ServerVpp, s.Containers.ClientVpp)
 
-	o := serverVpp.Vppctl("test tls server cert " + a.ServerCert + " key " + a.ServerKey + " uri " + uri)
+	o := serverVpp.Vppctl(tlsCmd("test tls server cert "+a.ServerCert+" key "+a.ServerKey+" uri "+uri, engine))
 	AssertContains(o, "server started")
 	o = clientVpp.Vppctl("test tls client uri " + uri)
 	Log(o)
 	AssertNotContains(o, "timeout")
 	AssertContains(o, "TLS version:")
+
+	if engine == tlsEnginePicotls {
+		// Exercise both directions through the small FIFOs after the server flight drains.
+		o = clientVpp.Vppctl(tlsCmd("test tls client uri "+uri+" verify peer ca-cert "+a.CaCert+
+			" get-peer-cert send-bytes 65536", engine))
+		AssertContains(o, "Peer certificate lookup succeeded")
+		Eventually(func() string { return serverVpp.Vppctl("show test tls server") }, 5*time.Second, 100*time.Millisecond).
+			Should(ContainSubstring("received bytes 65536"))
+	}
 }
 
 // The ca store honors the tls startup config, which is parsed after the engines init
@@ -83,6 +104,161 @@ func TlsUseTestCertInCaTest(s *VethsSuite) {
 	Log(o)
 	AssertNotContains(o, "connect error")
 	AssertContains(o, "TLS version:")
+}
+
+func TlsPicotlsMutualAuthTest(s *VethsSuite) {
+	var config Stanza
+	config.NewStanza("tls").Append("use-test-cert-in-ca").Close()
+	s.SetupTest(config)
+
+	server := s.Containers.ServerVpp.VppInstance
+	client := s.Containers.ClientVpp.VppInstance
+	ip := s.Interfaces.Server.Ip4AddressString()
+	first := "tls://" + JoinHostPort(ip, s.Ports.Port1)
+	second := "tls://" + JoinHostPort(ip, s.Ports.Port2)
+	AssertContains(server.Vppctl("test tls server tls-engine 2 verify peer-cert uri "+first), "server started")
+	AssertContains(server.Vppctl("test tls server tls-engine 1 verify peer-cert uri "+second), "server started")
+
+	// TLS 1.3 clients can finish their local handshake before the server
+	// rejects the certificate. Wait for data delivery and check server counters.
+	const connect = "test tls client verify peer send-bytes 4096 uri "
+	AssertContains(client.Vppctl(connect+first+" tls-engine 1 no-client-cert"), "connect error")
+	AssertContains(client.Vppctl("test tls client send-bytes 4096 uri "+first+" tls-engine 2 cert-type ecdsa"), "connect error")
+	AssertContains(server.Vppctl("show test tls server"), "accepted connections 0")
+	for _, target := range []string{first + " tls-engine 1", first + " tls-engine 2", second + " tls-engine 2"} {
+		AssertContains(client.Vppctl(connect+target), "TLS version: 1.3")
+	}
+	Eventually(func() string { return server.Vppctl("show test tls server") }, 5*time.Second, 100*time.Millisecond).
+		Should(And(ContainSubstring("accepted connections 3"), ContainSubstring("received bytes 12288")))
+}
+
+func TlsPicotlsServerAlpnTest(s *TlsSuite) {
+	server := s.Containers.ServerVpp.VppInstance
+	client := s.Containers.ClientVpp.VppInstance
+	ip := s.Interfaces.Server.Ip4AddressString()
+	first := "tls://" + JoinHostPort(ip, s.Ports.Port1)
+	second := "tls://" + JoinHostPort(ip, s.Ports.Port2)
+	for _, invalid := range []string{"alpn-proto2 1", "alpn-proto1 2 alpn-proto2 2", "alpn-proto1 1 alpn-proto1 2", "alpn-proto1 0", "alpn-proto5 1"} {
+		AssertContains(server.Vppctl("test tls server uri "+first+" "+invalid), "invalid ALPN")
+		AssertContains(client.Vppctl("test tls client uri "+first+" "+invalid), "invalid ALPN")
+	}
+	for _, option := range []string{"uri", "cert", "key"} {
+		AssertContains(server.Vppctl(fmt.Sprintf("test tls server %s x %s y", option, option)), "unknown input")
+	}
+	for _, option := range []string{"uri", "ca-cert", "crl"} {
+		AssertContains(client.Vppctl(fmt.Sprintf("test tls client %s x %s y", option, option)), "unknown input")
+	}
+	// An unavailable explicit engine must never fall back to the app preference.
+	AssertContains(server.Vppctl("test tls server tls-engine 255 uri "+first), "listen failed")
+	AssertContains(server.Vppctl("test tls server tls-engine 2 alpn-proto1 2 alpn-proto2 1 uri "+first), "server started")
+	AssertContains(client.Vppctl("test tls client tls-engine 255 uri "+first), "no crypto engine")
+	for _, engine := range []string{"tls-engine 1", "tls-engine 2"} {
+		cmd := "test tls client uri " + first + " " + engine
+		AssertContains(client.Vppctl(cmd+" alpn-proto2 2 alpn-proto1 1"), "ALPN selected: h2")
+		AssertContains(client.Vppctl(cmd+" alpn-proto1 3"), "connect error failed tls handshake")
+	}
+
+	Eventually(func() string { return server.Vppctl("show test tls server") }, 5*time.Second, 100*time.Millisecond).
+		Should(ContainSubstring("ALPN selected: h2"))
+
+	// A second listener on the same application must honor its explicit engine.
+	AssertContains(server.Vppctl("app crypto add tls-profile app test_tls_server max-version 1.2"), "profile 0")
+	AssertContains(server.Vppctl("test tls server tls-engine 1 use-last-ckpair profile-index 0 uri "+second), "server started")
+	AssertContains(client.Vppctl("test tls client tls-engine 1 uri "+second), "TLS version: 1.2")
+	AssertContains(client.Vppctl("test tls client tls-engine 2 uri "+second), "connect error")
+}
+
+// Use the OpenSSL server to observe the picotls ClientHello and count completed handshakes.
+func TlsPicotlsClientTest(s *TlsSuite) {
+	server := s.Containers.ServerVpp.VppInstance
+	client := s.Containers.ClientVpp.VppInstance
+	ip := s.Interfaces.Server.Ip4AddressString()
+	uri := "tls://" + JoinHostPort(ip, s.Ports.Port1)
+	a := s.CreateTlsTestArtifacts("picotls-client", tlsTestServerName,
+		[]net.IP{net.ParseIP(ip), net.ParseIP("2001:db8::10")}, []string{tlsTestServerName, "p*.wild.test"},
+		s.Containers.ServerVpp, s.Containers.ClientVpp)
+	AssertContains(server.Vppctl("test tls server tls-engine 1 alpn-proto1 2 uri "+uri+
+		" cert "+a.ServerCert+" key "+a.ServerKey), "server started")
+	cmd := tlsCmd("test tls client uri "+uri+" alpn-proto1 1 alpn-proto2 2 verify peer", tlsEnginePicotls)
+	trusted := cmd + " ca-cert " + a.CaCert
+	strict := trusted + " verify hostname verify hostname-strict"
+	for _, attempt := range []string{
+		cmd + " hostname " + tlsTestServerName,
+		cmd + " verify peer-cert-app-verify hostname " + tlsTestServerName,
+		trusted + " crl " + a.Crl,
+		strict,
+		strict + " hostname wrong.example.test",
+		strict + " hostname peer.wild.test",
+		strict + " hostname 192.0.2.20",
+		strict + " hostname 2001:db8::20",
+	} {
+		AssertContains(client.Vppctl(attempt), "connect error failed tls handshake")
+	}
+	AssertContains(server.Vppctl("show test tls server"), "accepted connections 0")
+	for _, name := range []string{ip, "2001:0db8::10"} {
+		AssertContains(client.Vppctl(strict+" hostname "+name), "ALPN selected: h2")
+		AssertNotContains(server.Vppctl("show test tls server"), "server name ")
+	}
+	// The application can retrieve the leaf and chain even with an untrusted issuer.
+	AssertContains(client.Vppctl(cmd+" verify peer-cert-app-verify get-peer-cert"), "Peer certificate lookup succeeded")
+	AssertContains(client.Vppctl(trusted+" hostname wrong.example.test"), "ALPN selected: h2")
+	AssertContains(client.Vppctl(trusted+" verify hostname hostname peer.wild.test"), "ALPN selected: h2")
+	o := client.Vppctl(strict + " hostname " + tlsTestServerName + " get-peer-cert send-bytes 8192")
+	AssertContains(o, "Peer certificate lookup succeeded")
+	AssertContains(o, "ALPN selected: h2")
+	Eventually(func() string { return server.Vppctl("show test tls server") }, 5*time.Second, 100*time.Millisecond).
+		Should(And(ContainSubstring("accepted connections 6"), ContainSubstring("received bytes 8192"),
+			ContainSubstring("server name "+tlsTestServerName)))
+	AssertContains(client.Vppctl(tlsCmd("test tls client uri "+uri+" verify peer ca-cert "+a.CaCert,
+		tlsEnginePicotls)), "ALPN selected: none")
+}
+
+func TlsPicotlsListenersTest(s *TlsSuite) {
+	server := s.Containers.ServerVpp.VppInstance
+	client := s.Containers.ClientVpp.VppInstance
+	ip := s.Interfaces.Server.Ip4AddressString()
+	first := "tls://" + JoinHostPort(ip, s.Ports.Port1)
+	second := "tls://" + JoinHostPort(ip, s.Ports.Port2)
+	a := s.CreateTlsTestArtifacts("picotls-first", tlsTestServerName, nil, []string{tlsTestServerName},
+		s.Containers.ServerVpp, s.Containers.ClientVpp)
+	b := s.CreateTlsTestArtifacts("picotls-second", tlsTestServerName, nil, []string{tlsTestServerName},
+		s.Containers.ServerVpp, s.Containers.ClientVpp)
+	listen := func(uri, cert, key, options string) string {
+		return server.Vppctl(tlsCmd("test tls server uri "+uri+" cert "+cert+" key "+key+options, tlsEnginePicotls))
+	}
+	AssertContains(listen(first, a.ServerCert, a.ServerKey, ""), "server started")
+	certs := server.Vppctl("show app crypto certificate")
+	AssertContains(listen(second, b.ServerCert, a.ServerKey, ""), "failed")
+	const addProfile = "app crypto add tls-profile app test_tls_server "
+	AssertContains(server.Vppctl(addProfile+"max-version 1.2"), "profile 0")
+	AssertContains(listen(second, b.ServerCert, b.ServerKey, " profile-index 0"), "failed")
+	AssertEqual(certs, server.Vppctl("show app crypto certificate"))
+	AssertContains(server.Vppctl(addProfile+"ciphersuites TLS_AES_128_GCM_SHA256 groups P-256"), "profile 1")
+	AssertContains(listen(second, b.ServerCert, b.ServerKey, " profile-index 1"), "server started")
+
+	// Connecting to the first listener after the second checks that each signs with its own key.
+	connect := func(uri, ca string) string {
+		o := client.Vppctl(tlsCmd("test tls client uri "+uri+" ca-cert "+ca+
+			" verify peer verify hostname hostname "+tlsTestServerName+" get-peer-cert", tlsEnginePicotls))
+		AssertContains(o, "Peer certificate lookup succeeded")
+		return o
+	}
+	o := connect(second, b.CaCert)
+	AssertContains(o, "TLS version: 1.3")
+	AssertContains(o, "Cipher: TLS_AES_128_GCM_SHA256")
+	AssertContains(o, "Key agreement: secp256r1")
+	AssertContains(o, "Signature algorithm: SHA")
+	Eventually(func() string { return server.Vppctl("show test tls server") }, 5*time.Second, 100*time.Millisecond).
+		Should(ContainSubstring("server name " + tlsTestServerName))
+	connect(first, a.CaCert)
+}
+
+func TlsPicotlsRejectDtlsTest(s *TlsSuite) {
+	uri := "dtls://" + JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1)
+	server := s.Containers.ServerVpp.VppInstance
+	client := s.Containers.ClientVpp.VppInstance
+	AssertContains(server.Vppctl(tlsCmd("test tls server uri "+uri, tlsEnginePicotls)), "failed")
+	AssertContains(client.Vppctl(tlsCmd("test tls client uri "+uri, tlsEnginePicotls)), "connect error")
 }
 
 func TlsIpSanTest(s *TlsSuite) {
@@ -332,6 +508,9 @@ func TlsAsyncCertTest(s *TlsSuite) {
 
 	o := serverVpp.Vppctl("test tls server async-cert cert " + a.ServerCert + " key " + a.ServerKey + " uri " + uri)
 	AssertContains(o, "server started")
+	// A later listener with a different certificate must not change the first reply.
+	second := "tls://" + JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port2)
+	AssertContains(serverVpp.Vppctl("test tls server async-cert uri "+second), "server started")
 	o = clientVpp.Vppctl("test tls client verify hostname ca-cert " + a.CaCert + " uri " + uri +
 		" hostname " + tlsTestServerName)
 	Log(o)
@@ -460,12 +639,21 @@ func TlsDtlsHostnameTest(s *TlsSuite) {
 // The client waits until TLS dequeues its plaintext, then half-closes. The
 // server must account for every byte when the TCP FIN reaches its TLS session.
 func TlsFinDrainTest(s *TlsTapSuite) {
+	tlsFinDrain(s, tlsTestEngine{}, "4m")
+}
+
+func TlsPicotlsFinDrainTest(s *TlsTapSuite) {
+	// Force a full-size TLS record to span multiple application FIFO drains.
+	tlsFinDrain(s, tlsEnginePicotls, "4k")
+}
+
+func tlsFinDrain(s *TlsTapSuite, engine tlsTestEngine, fifoSize string) {
 	serverVpp := s.Containers.ServerVpp.VppInstance
 	clientVpp := s.Containers.ClientVpp.VppInstance
 	uri := "tls://" + s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
 
-	Log(serverVpp.Vppctl("test tls server uri " + uri + " rx-fifo-size 4m"))
-	o := clientVpp.Vppctl("test tls client uri " + uri + " send-bytes 1m nclients 16")
+	AssertContains(serverVpp.Vppctl(tlsCmd("test tls server uri "+uri+" rx-fifo-size "+fifoSize, engine)), "server started")
+	o := clientVpp.Vppctl(tlsCmd("test tls client uri "+uri+" send-bytes 1m nclients 16", engine))
 	Log(o)
 	AssertNotContains(o, "timeout")
 	AssertNotContains(o, "connect error")
@@ -481,7 +669,11 @@ func TlsFinDrainTest(s *TlsTapSuite) {
 // The client sends a ClientHello with an empty body and, in the same segment, another record. The
 // server must send its alert before it closes, although that record is still unread.
 func TlsHandshakeFailAlertTest(s *TlsTapSuite) {
-	tlsHandshakeFailAlert(s, net.Dialer{})
+	tlsHandshakeFailAlert(s, net.Dialer{}, tlsTestEngine{})
+}
+
+func TlsPicotlsHandshakeFailAlertTest(s *TlsTapSuite) {
+	tlsHandshakeFailAlert(s, net.Dialer{}, tlsEnginePicotls)
 }
 
 // As TlsHandshakeFailAlertTest, but the records arrive before the server accepts the connection.
@@ -495,14 +687,14 @@ func TlsHandshakeFailAlertAtAcceptTest(s *TlsTapSuite) {
 			return err
 		}
 		return sockErr
-	}})
+	}}, tlsTestEngine{})
 }
 
-func tlsHandshakeFailAlert(s *TlsTapSuite, dialer net.Dialer) {
+func tlsHandshakeFailAlert(s *TlsTapSuite, dialer net.Dialer, engine tlsTestEngine) {
 	const timeout = 10 * time.Second
 	server := s.Containers.ServerVpp.VppInstance
 	address := JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1)
-	AssertContains(server.Vppctl("test tls server uri tls://"+address), "server started")
+	AssertContains(server.Vppctl(tlsCmd("test tls server uri tls://"+address, engine)), "server started")
 	listeners := server.Vppctl("show session")
 	defer tlsTapAddClientAddress(s)()
 
@@ -522,6 +714,36 @@ func tlsHandshakeFailAlert(s *TlsTapSuite, dialer net.Dialer) {
 	AssertNil(raw.Close())
 	Eventually(func() string { return server.Vppctl("show session") }, 20*time.Second, 100*time.Millisecond).
 		Should(Equal(listeners), "server cleaned up the accepted session")
+}
+
+func TlsAsyncCertBatchTest(s *TlsTapSuite) {
+	const clients = 8
+	server := s.Containers.ServerVpp.VppInstance
+	address := JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1)
+	AssertContains(server.Vppctl("test tls server async-cert-hold uri tls://"+address), "server started")
+	// Failed listener creation must preserve the original async certificate policy.
+	AssertContains(server.Vppctl("test tls server tls-engine 255 shutdown uri tls://"+address), "listen failed")
+	second := JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port2)
+	AssertContains(server.Vppctl("test tls server async-cert uri tls://"+second), "server started")
+	defer tlsTapAddClientAddress(s)()
+
+	results := make(chan error, clients)
+	for i := 0; i < clients; i++ {
+		go func() {
+			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp4", address,
+				&tls.Config{InsecureSkipVerify: true, ServerName: tlsTestServerName})
+			if err == nil {
+				conn.Close()
+			}
+			results <- err
+		}()
+	}
+	Eventually(func() string { return server.Vppctl("show test tls server") }, 5*time.Second, 100*time.Millisecond).
+		Should(ContainSubstring(fmt.Sprintf("async cert requests %d", clients)))
+	AssertContains(server.Vppctl("test tls server release-certs"), fmt.Sprintf("released %d cert requests", clients))
+	for i := 0; i < clients; i++ {
+		AssertNil(<-results)
+	}
 }
 
 // The client gives up while the app looks up the cert, so the server frees the connection before
@@ -547,7 +769,7 @@ func TlsAsyncCertLateReplyTest(s *TlsTapSuite) {
 		Should(Equal(listeners), "server freed the connection")
 
 	AssertContains(server.Vppctl("test tls server release-certs"), "released 1 cert requests")
-	// The reply is an rpc, so check once vpp handled it
+	// The owner worker processes the reply on its next interrupt.
 	time.Sleep(200 * time.Millisecond)
 	AssertContains(server.Vppctl("show test tls server"), "async cert requests 1")
 	Expect(server.Vppctl("show session")).To(Equal(listeners))
@@ -593,6 +815,65 @@ func (c *rawTlsCloseNotifyConn) Write(p []byte) (int, error) {
 		return c.pending.Write(p)
 	}
 	return c.Conn.Write(p)
+}
+
+// Complete a full-size TLS record with a one-byte TCP write. Check the
+// plaintext itself because a relocated decrypt buffer can preserve the length.
+func TlsPicotlsSplitRecordTest(s *TlsTapSuite) {
+	const timeout = 10 * time.Second
+	server := s.Containers.ServerVpp.VppInstance
+	address := JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1)
+	cmd := tlsCmd("test tls server uri tls://"+address+" echo rx-fifo-size 1m", tlsEnginePicotls)
+	AssertContains(server.Vppctl(cmd), "server started")
+	AssertContains(server.Vppctl("test tls server shutdown"), "expected URI")
+	// The original listener must keep echoing after a second listener starts.
+	second := JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port2)
+	AssertContains(server.Vppctl("test tls server tls-engine 2 shutdown uri tls://"+second), "server started")
+	defer tlsTapAddClientAddress(s)()
+
+	raw, err := net.DialTimeout("tcp4", address, timeout)
+	AssertNil(err)
+	defer raw.Close()
+	AssertNil(raw.SetDeadline(time.Now().Add(timeout)))
+	wire := &rawTlsCloseNotifyConn{Conn: raw}
+	conn := tls.Client(wire, &tls.Config{
+		InsecureSkipVerify:          true,
+		MinVersion:                  tls.VersionTLS13,
+		DynamicRecordSizingDisabled: true,
+	})
+	AssertNil(conn.Handshake())
+	const recordSize = 16 << 10
+	data := bytes.Repeat([]byte("0123456789abcdef"), recordSize/16)
+	echo := make([]byte, recordSize)
+	// Drain the first 4 KiB chunk, then leave 16385 bytes in the 64 KiB
+	// chunk. The plaintext fits there, but the encrypted record does not.
+	for _, size := range []int{4096, recordSize, recordSize} {
+		_, err = conn.Write(data[:size])
+		AssertNil(err)
+		_, err = io.ReadFull(conn, echo[:size])
+		AssertNil(err)
+		Expect(bytes.Equal(echo[:size], data[:size])).To(BeTrue())
+	}
+	var records bytes.Buffer
+	wire.pending = &records
+	prefix := data[:recordSize-1]
+	_, err = conn.Write(prefix)
+	AssertNil(err)
+	_, err = conn.Write(data)
+	AssertNil(err)
+	wire.pending = nil
+
+	// Wait for the preceding record to be echoed before releasing the last byte.
+	_, err = raw.Write(records.Next(records.Len() - 1))
+	AssertNil(err)
+	_, err = io.ReadFull(conn, echo[:len(prefix)])
+	AssertNil(err)
+	Expect(bytes.Equal(echo[:len(prefix)], prefix)).To(BeTrue())
+	_, err = records.WriteTo(raw)
+	AssertNil(err)
+	_, err = io.ReadFull(conn, echo)
+	AssertNil(err)
+	Expect(bytes.Equal(echo, data)).To(BeTrue(), "full TLS record echoed intact")
 }
 
 func Tls12PeerCloseNotifyTest(s *TlsTapSuite) {

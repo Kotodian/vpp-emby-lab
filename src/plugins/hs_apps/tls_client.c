@@ -7,6 +7,7 @@
 #include <vnet/session/session.h>
 #include <vnet/session/application_crypto.h>
 #include <vppinfra/unix.h>
+#include <hs_apps/tls_test.h>
 
 typedef struct
 {
@@ -18,6 +19,7 @@ typedef struct
   u32 tls_profile_index;
   u8 cert_type; /* 0 = RSA (default), 1 = ECDSA */
   u8 get_peer_cert;
+  bool no_client_cert;
   u8 *ca_cert_file;
   u8 *crl_file;
   tls_verify_cfg_t verify_cfg;
@@ -25,13 +27,14 @@ typedef struct
   u64 send_bytes;
   u32 nclients;
   u32 completed_count;
+  u32 attributes_claimed;
   session_endpoint_cfg_t connect_sep;
   tls_alpn_proto_t alpn_proto_selected;
   u8 *negotiated_cipher;
   u16 negotiated_tls_version;
   u8 *negotiated_key_agreement;
   u8 *negotiated_signature_algo;
-  u8 alpn_protos[4];
+  tls_test_alpn_t alpn_protos;
   vlib_main_t *vlib_main;
 } tls_client_main_t;
 
@@ -139,7 +142,7 @@ tc_ts_connected_callback (u32 app_index, u32 api_context, session_t *s, session_
 {
   tls_client_main_t *cm = &tls_client_main;
   vnet_disconnect_args_t _a = { 0 }, *a = &_a;
-  transport_endpt_attr_t attr;
+  transport_endpt_attr_t attr = { .type = TRANSPORT_ENDPT_ATTR_TLS_ALPN };
 
   if (err)
     {
@@ -153,24 +156,28 @@ tc_ts_connected_callback (u32 app_index, u32 api_context, session_t *s, session_
       return -1;
     }
 
-  attr.type = TRANSPORT_ENDPT_ATTR_TLS_ALPN;
-  session_transport_attribute (s, 1 /* is_get */, &attr);
-  cm->alpn_proto_selected = attr.tls_alpn;
+  /* The CLI reports one negotiated profile for the whole batch. */
+  if (cm->nclients == 1 || !clib_atomic_swap_acq_n (&cm->attributes_claimed, 1))
+    {
+      cm->alpn_proto_selected = session_transport_attribute (s, 1 /* is_get */, &attr) ?
+				  TLS_ALPN_PROTO_NONE :
+				  attr.tls_alpn;
 
-  attr.type = TRANSPORT_ENDPT_ATTR_TLS_PROFILE_INFO;
-  if (session_transport_attribute (s, 1 /* is_get */, &attr) == 0)
-    {
-      cm->negotiated_cipher = attr.tls_profile_info.cipher;
-      cm->negotiated_tls_version = attr.tls_profile_info.tls_version;
-      cm->negotiated_key_agreement = attr.tls_profile_info.key_agreement;
-      cm->negotiated_signature_algo = attr.tls_profile_info.signature_algo;
-    }
-  else
-    {
-      cm->negotiated_cipher = 0;
-      cm->negotiated_tls_version = 0;
-      cm->negotiated_key_agreement = 0;
-      cm->negotiated_signature_algo = 0;
+      attr.type = TRANSPORT_ENDPT_ATTR_TLS_PROFILE_INFO;
+      if (session_transport_attribute (s, 1 /* is_get */, &attr) == 0)
+	{
+	  cm->negotiated_cipher = attr.tls_profile_info.cipher;
+	  cm->negotiated_tls_version = attr.tls_profile_info.tls_version;
+	  cm->negotiated_key_agreement = attr.tls_profile_info.key_agreement;
+	  cm->negotiated_signature_algo = attr.tls_profile_info.signature_algo;
+	}
+      else
+	{
+	  cm->negotiated_cipher = 0;
+	  cm->negotiated_tls_version = 0;
+	  cm->negotiated_key_agreement = 0;
+	  cm->negotiated_signature_algo = 0;
+	}
     }
 
   if (cm->send_bytes)
@@ -276,7 +283,7 @@ tc_attach ()
   app_ca_trust_add_args_t _ca_args = {}, *ca_args = &_ca_args;
   clib_error_t *error;
   u8 *ca_chain = 0, *crl = 0;
-  u64 options[18];
+  u64 options[APP_OPTIONS_N_OPTIONS];
   vnet_app_add_cert_key_pair_args_t _ck_pair, *ck_pair = &_ck_pair;
 
   clib_memset (a, 0, sizeof (*a));
@@ -292,13 +299,13 @@ tc_attach ()
   a->options[APP_OPTIONS_TX_FIFO_SIZE] = clib_max (8 << 10, cm->send_bytes);
   a->options[APP_OPTIONS_FLAGS] = APP_OPTIONS_FLAGS_IS_BUILTIN;
   a->options[APP_OPTIONS_PREALLOC_FIFO_PAIRS] = 0;
-  a->options[APP_OPTIONS_TLS_ENGINE] = cm->tls_engine;
+  a->options[APP_OPTIONS_TLS_ENGINE] = CRYPTO_ENGINE_OPENSSL;
 
-  if (vnet_application_attach (a))
-    return -1;
-
-  cm->app_index = a->app_index;
+  int rv = vnet_application_attach (a);
   vec_free (a->name);
+  if (rv)
+    return -1;
+  cm->app_index = a->app_index;
 
   clib_memset (ck_pair, 0, sizeof (*ck_pair));
   if (cm->cert_type == 1)
@@ -316,9 +323,12 @@ tc_attach ()
       ck_pair->key_len = test_srv_key_rsa_len;
     }
 
-  if (vnet_app_add_cert_key_pair (ck_pair))
-    return -1;
-  cm->ckpair_index = ck_pair->index;
+  if (!cm->no_client_cert)
+    {
+      if (vnet_app_add_cert_key_pair (ck_pair))
+	return -1;
+      cm->ckpair_index = ck_pair->index;
+    }
 
   if (cm->ca_cert_file)
     {
@@ -416,12 +426,13 @@ tc_connect (const u8 *hostname)
     session_endpoint_add_ext_cfg (&a->sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
 				  sizeof (transport_endpt_crypto_cfg_t));
   ext_cfg->crypto.ckpair_index = cm->ckpair_index;
+  ext_cfg->crypto.crypto_engine = cm->tls_engine;
   ext_cfg->crypto.tls_profile_index = cm->tls_profile_index;
   ext_cfg->crypto.ca_trust_index = cm->ca_trust_index;
   ext_cfg->crypto.verify_cfg = cm->verify_cfg;
   if (hostname)
     clib_memcpy (ext_cfg->crypto.hostname, hostname, vec_len (hostname));
-  clib_memcpy (ext_cfg->crypto.alpn_protos, cm->alpn_protos, 4);
+  clib_memcpy (ext_cfg->crypto.alpn_protos, cm->alpn_protos, sizeof (ext_cfg->crypto.alpn_protos));
 
   tc_program_connect (a);
 }
@@ -495,7 +506,8 @@ tc_detach ()
   da->api_client_index = ~0;
   rv = vnet_application_detach (da);
   cm->app_index = APP_INVALID_INDEX;
-  vnet_app_del_cert_key_pair (cm->ckpair_index);
+  if (cm->ckpair_index)
+    vnet_app_del_cert_key_pair (cm->ckpair_index);
 
   return rv;
 }
@@ -503,58 +515,75 @@ tc_detach ()
 static clib_error_t *
 tls_client_run_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
-  u32 tmp;
+  u32 slot, proto;
   tls_client_main_t *cm = &tls_client_main;
   unformat_input_t _line_input, *line_input = &_line_input;
   clib_error_t *error = 0;
   u8 *hostname = 0;
   int rv;
 
-  cm->tls_engine = CRYPTO_ENGINE_OPENSSL;
+  if (cm->app_index != APP_INVALID_INDEX)
+    return clib_error_return (0, "TLS client test already running");
+
+  cm->ckpair_index = 0;
+  cm->no_client_cert = false;
+  cm->tls_engine = CRYPTO_ENGINE_NONE;
   cm->tls_profile_index = ~0;
   cm->ca_trust_index = 0;
   cm->cert_type = 0;
   cm->get_peer_cert = 0;
   cm->verify_cfg = 0;
+  clib_memset (cm->alpn_protos, 0, sizeof (cm->alpn_protos));
   cm->ca_cert_file = 0;
   cm->crl_file = 0;
   cm->send_bytes = 0;
   cm->nclients = 1;
   cm->completed_count = 0;
+  cm->attributes_claimed = 0;
 
   if (!unformat_user (input, unformat_line_input, line_input))
     return clib_error_return (0, "expected URI");
 
   while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
     {
-      if (unformat (line_input, "uri %_%v%_", &cm->uri))
+      if (!cm->uri && unformat (line_input, "uri %_%v%_", &cm->uri))
 	;
       else if (!hostname && unformat (line_input, "hostname %s", &hostname))
 	;
-      else if (unformat (line_input, "tls-engine %d", &cm->tls_engine))
-	;
+      else if (unformat (line_input, "tls-engine %u", &cm->tls_engine))
+	{
+	  if (cm->tls_engine > CLIB_U8_MAX)
+	    {
+	      error = clib_error_return (0, "invalid TLS engine");
+	      goto done;
+	    }
+	}
       else if (unformat (line_input, "send-bytes %U", unformat_memory_size, &cm->send_bytes))
 	;
+      else if (unformat (line_input, "no-client-cert"))
+	cm->no_client_cert = true;
       else if (unformat (line_input, "get-peer-cert"))
 	cm->get_peer_cert = 1;
       else if (unformat (line_input, "nclients %u", &cm->nclients))
 	;
-      else if (unformat (line_input, "alpn-proto1 %d", &tmp))
-	cm->alpn_protos[0] = tmp;
-      else if (unformat (line_input, "alpn-proto2 %d", &tmp))
-	cm->alpn_protos[1] = tmp;
-      else if (unformat (line_input, "alpn-proto3 %d", &tmp))
-	cm->alpn_protos[2] = tmp;
-      else if (unformat (line_input, "alpn-proto4 %d", &tmp))
-	cm->alpn_protos[3] = tmp;
+      else if (unformat (line_input, "alpn-proto%u %u", &slot, &proto))
+	{
+	  if (!tls_test_set_alpn (cm->alpn_protos, slot, proto))
+	    {
+	      error = clib_error_return (0, "invalid ALPN slot or protocol");
+	      goto done;
+	    }
+	}
       else if (unformat (line_input, "profile-index %d", &cm->tls_profile_index))
 	;
-      else if (unformat (line_input, "ca-cert %s", &cm->ca_cert_file))
+      else if (!cm->ca_cert_file && unformat (line_input, "ca-cert %s", &cm->ca_cert_file))
 	;
-      else if (unformat (line_input, "crl %s", &cm->crl_file))
+      else if (!cm->crl_file && unformat (line_input, "crl %s", &cm->crl_file))
 	;
       else if (unformat (line_input, "verify none"))
 	cm->verify_cfg = TLS_VERIFY_F_NONE;
+      else if (unformat (line_input, "verify peer-cert-app-verify"))
+	cm->verify_cfg |= TLS_VERIFY_F_PEER_CERT_APP_VERIFY;
       else if (unformat (line_input, "verify peer-cert"))
 	cm->verify_cfg |= TLS_VERIFY_F_PEER_CERT;
       else if (unformat (line_input, "verify peer"))
@@ -573,6 +602,12 @@ tls_client_run_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_co
 				     format_unformat_error, line_input);
 	  goto done;
 	}
+    }
+
+  if (!tls_test_alpn_is_contiguous (cm->alpn_protos))
+    {
+      error = clib_error_return (0, "invalid ALPN slot sequence");
+      goto done;
     }
 
   cm->cli_node_index = vlib_get_current_process (vm)->node_runtime.node_index;
@@ -649,8 +684,11 @@ VLIB_CLI_COMMAND (tls_client_run_command, static) = {
   .short_help = "test tls client [uri <tls://ip/port>] [hostname <name>] [tls-engine %d] "
 		"[send-bytes <bytes>[k|m]] "
 		"[nclients <n>] "
-		"[profile-index %d] [verify <mode>] [ca-cert <ca-cert-file>] "
-		"[crl <crl-file>] [get-peer-cert]",
+		"[alpn-proto1 <id>] [alpn-proto2 <id>] [alpn-proto3 <id>] [alpn-proto4 <id>] "
+		"[profile-index %d] [verify "
+		"<none|peer|peer-cert|peer-cert-app-verify|hostname|hostname-strict>] "
+		"[ca-cert <ca-cert-file>] "
+		"[crl <crl-file>] [get-peer-cert] [no-client-cert]",
   .function = tls_client_run_command_fn,
   .is_mp_safe = 1,
 };

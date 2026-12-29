@@ -5,32 +5,59 @@
 #include <vnet/session/application_interface.h>
 #include <vnet/session/application.h>
 #include <vnet/session/session.h>
+#include <vnet/tls/tls_inlines.h>
 #include <vppinfra/unix.h>
+#include <hs_apps/tls_test.h>
 
 typedef struct
 {
   u32 app_index;
-  u32 listener_handle;
+  bool attached;
   u8 *uri;
   u32 tls_engine;
   u32 ckpair_index;
   u32 tls_profile_index;
+  tls_verify_cfg_t verify_cfg;
   u8 cert_type; /* 0 = RSA (default), 1 = ECDSA */
   u8 *cert_file;
   u8 *key_file;
   u8 use_last_ckpair;
-  u8 alpn_protos[4];
-  vlib_main_t *vlib_main;
-  u32 accepted_count;
-  u64 received_bytes;
+  tls_test_alpn_t alpn_protos;
   u64 rx_fifo_size;
   u8 echo;
   u8 shutdown;	       /* send a greeting and shut down on accept */
   u8 async_cert;       /* listen without a cert and provide it on request */
   u8 async_cert_hold;  /* hold cert requests until released */
-  u32 async_cert_reqs; /* cert requests received */
-  app_crypto_async_req_handle_t *held_reqs; /* held cert requests, req_index in opaque */
-  u8 *server_name; /* SNI of the last accepted connection */
+} tls_server_cfg_t;
+
+typedef struct
+{
+  u32 ckpair_index;
+  u8 echo;
+  u8 shutdown;
+  u8 async_cert_hold;
+} tls_server_listener_t;
+
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline);
+  u64 received_bytes;
+  u32 accepted_count;
+  u32 async_cert_reqs;
+  f64 last_accept;
+  u8 *server_name;
+  tls_alpn_proto_t alpn;
+  app_crypto_async_reply_t *held_reqs;
+  app_crypto_async_reply_t *replies;
+  u32 next_reply;
+} tls_server_worker_t;
+
+typedef struct
+{
+  u32 app_index;
+  u32 ckpair_index;
+  tls_server_listener_t *listeners;
+  tls_server_worker_t *workers;
 } tls_server_main_t;
 
 tls_server_main_t tls_server_main;
@@ -80,7 +107,7 @@ ts_ts_rx_callback (session_t *ts)
   u32 n = svm_fifo_max_dequeue_cons (ts->rx_fifo);
   u32 n_deq = 0;
 
-  if (sm->echo && !(ts->flags & SESSION_F_UNIDIRECTIONAL))
+  if (sm->listeners[ts->opaque].echo && !(ts->flags & SESSION_F_UNIDIRECTIONAL))
     {
       u8 data[4096];
       int written;
@@ -108,7 +135,7 @@ ts_ts_rx_callback (session_t *ts)
       svm_fifo_dequeue_drop (ts->rx_fifo, n);
       n_deq = n;
     }
-  sm->received_bytes += n_deq;
+  sm->workers[ts->thread_index].received_bytes += n_deq;
   if (svm_fifo_needs_deq_ntf (ts->rx_fifo, n_deq))
     {
       svm_fifo_clear_deq_ntf (ts->rx_fifo);
@@ -125,7 +152,7 @@ ts_ts_rx_callback (session_t *ts)
 static int
 ts_ts_tx_callback (session_t *ts)
 {
-  if (tls_server_main.echo)
+  if (tls_server_main.listeners[ts->opaque].echo)
     {
       svm_fifo_clear_deq_ntf (ts->tx_fifo);
       return ts_ts_rx_callback (ts);
@@ -138,25 +165,23 @@ static int
 ts_ts_accept_callback (session_t *ts)
 {
   tls_server_main_t *sm = &tls_server_main;
-  tls_alpn_proto_t alpn_proto;
+  tls_server_worker_t *wrk = &sm->workers[ts->thread_index];
+  session_t *listener = listen_session_get_from_handle (ts->listener_handle);
   transport_endpt_attr_t attr = { .type = TRANSPORT_ENDPT_ATTR_TLS_ALPN };
 
+  /* QUIC streams inherit the index from the accepted parent session. */
+  ts->opaque = listener->opaque;
   ts->session_state = SESSION_STATE_READY;
-
-  session_transport_attribute (ts, 1 /* is_get */, &attr);
-  alpn_proto = attr.tls_alpn;
-  clib_warning ("ALPN selected: %U", format_tls_alpn_proto, alpn_proto);
-
+  wrk->alpn =
+    session_transport_attribute (ts, 1 /* is_get */, &attr) ? TLS_ALPN_PROTO_NONE : attr.tls_alpn;
   attr.type = TRANSPORT_ENDPT_ATTR_TLS_SERVER_NAME;
+  vec_free (wrk->server_name);
   if (!session_transport_attribute (ts, 1 /* is_get */, &attr))
-    {
-      vec_free (sm->server_name);
-      sm->server_name = attr.tls_server_name;
-    }
-  sm->accepted_count++;
+    wrk->server_name = attr.tls_server_name;
+  wrk->last_accept = vlib_time_now (vlib_get_main ());
+  wrk->accepted_count++;
 
-  /* The option is app wide, so dtls listeners of the same app skip it */
-  if (sm->shutdown && session_get_transport_proto (ts) == TRANSPORT_PROTO_TLS)
+  if (sm->listeners[ts->opaque].shutdown && session_get_transport_proto (ts) == TRANSPORT_PROTO_TLS)
     ts_shutdown (ts);
 
   return 0;
@@ -201,37 +226,61 @@ ts_del_segment_callback (u32 client_index, u64 segment_handle)
   return 0;
 }
 
-static void
-ts_crypto_async_reply (void *arg)
+/* A worker owns its replies until completion. A single interrupt can
+ * cover an arbitrary batch without consuming one session MQ slot per RPC. */
+VLIB_NODE_FN (tls_server_cert_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  tls_server_main_t *sm = &tls_server_main;
-  app_crypto_async_reply_t reply = {
-    .app_index = sm->app_index,
-    .req_index = pointer_to_uword (arg),
-    .handle.thread_index = vlib_get_thread_index (),
-    .req_type = APP_CRYPTO_ASYNC_REQ_TYPE_CERT,
-    .async_cert.ckpair_index = sm->ckpair_index,
-  };
+  tls_server_worker_t *wrk = &tls_server_main.workers[vm->thread_index];
+  u32 end = clib_min (vec_len (wrk->replies), wrk->next_reply + VLIB_FRAME_SIZE);
 
-  app_crypto_async_reply (&reply);
+  while (wrk->next_reply < end)
+    {
+      app_crypto_async_reply_t reply = wrk->replies[wrk->next_reply++];
+      app_crypto_async_reply (&reply);
+    }
+  if (wrk->next_reply < vec_len (wrk->replies))
+    vlib_node_set_interrupt_pending (vm, node->node_index);
+  else
+    {
+      vec_reset_length (wrk->replies);
+      wrk->next_reply = 0;
+    }
+  return 0;
 }
+
+VLIB_REGISTER_NODE (tls_server_cert_node) = {
+  .name = "test-tls-server-cert",
+  .type = VLIB_NODE_TYPE_SCHED,
+  .state = VLIB_NODE_STATE_INTERRUPT,
+};
 
 static int
 ts_crypto_async_callback (app_crypto_async_req_t *req)
 {
   tls_server_main_t *sm = &tls_server_main;
+  tls_server_worker_t *wrk = &sm->workers[req->handle.thread_index];
+  /* TLS requests the certificate before accept, when app_session_handle
+   * still identifies the application listener. */
+  tls_ctx_t *ctx = tls_ctx_get (req->handle.opaque);
+  session_t *ls = listen_session_get_from_handle (ctx->app_session_handle);
+  tls_server_listener_t *listener = &sm->listeners[ls->opaque];
+  app_crypto_async_reply_t reply = {
+    .app_index = sm->app_index,
+    .req_index = req->req_index,
+    .handle.thread_index = req->handle.thread_index,
+    .req_type = APP_CRYPTO_ASYNC_REQ_TYPE_CERT,
+    .async_cert.ckpair_index = listener->ckpair_index,
+  };
 
-  sm->async_cert_reqs++;
-  if (sm->async_cert_hold)
+  wrk->async_cert_reqs++;
+  if (listener->async_cert_hold)
+    vec_add1 (wrk->held_reqs, reply);
+  else
     {
-      app_crypto_async_req_handle_t h = { .thread_index = req->handle.thread_index,
-					  .opaque = req->req_index };
-      vec_add1 (sm->held_reqs, h);
-      return 0;
+      vec_add1 (wrk->replies, reply);
+      vlib_node_set_interrupt_pending (vlib_get_main (), tls_server_cert_node.index);
     }
-  /* Reply later, like apps that look up certs, not from within the request */
-  session_send_rpc_evt_to_thread_force (req->handle.thread_index, ts_crypto_async_reply,
-					uword_to_pointer (req->req_index, void *));
   return 0;
 }
 
@@ -249,9 +298,8 @@ static session_cb_vft_t ts_session_cb_vft = {
 };
 
 static int
-ts_attach ()
+ts_attach (tls_server_cfg_t *cfg)
 {
-  tls_server_main_t *sm = &tls_server_main;
   vnet_app_add_cert_key_pair_args_t _ck_pair, *ck_pair = &_ck_pair;
   clib_error_t *error;
   u8 *cert_data = 0, *key_data = 0;
@@ -267,11 +315,11 @@ ts_attach ()
   a->options = options;
   a->options[APP_OPTIONS_SEGMENT_SIZE] = 128 << 20;
   a->options[APP_OPTIONS_ADD_SEGMENT_SIZE] = 128 << 20;
-  a->options[APP_OPTIONS_RX_FIFO_SIZE] = sm->rx_fifo_size;
+  a->options[APP_OPTIONS_RX_FIFO_SIZE] = cfg->rx_fifo_size;
   a->options[APP_OPTIONS_TX_FIFO_SIZE] = 8 << 10;
   a->options[APP_OPTIONS_FLAGS] = APP_OPTIONS_FLAGS_IS_BUILTIN;
   a->options[APP_OPTIONS_PREALLOC_FIFO_PAIRS] = 0;
-  a->options[APP_OPTIONS_TLS_ENGINE] = sm->tls_engine;
+  a->options[APP_OPTIONS_TLS_ENGINE] = CRYPTO_ENGINE_OPENSSL;
 
   if (vnet_application_attach (a))
     {
@@ -285,40 +333,38 @@ ts_attach ()
 	  vec_free (a->name);
 	  return -1;
 	}
-      sm->app_index = app->app_index;
+      cfg->app_index = app->app_index;
       vec_free (a->name);
       goto add_ckpair;
     }
 
   vec_free (a->name);
-  sm->app_index = a->app_index;
+  cfg->app_index = a->app_index;
+  cfg->attached = true;
 
 add_ckpair:
-  if (sm->use_last_ckpair)
-    {
-      if (sm->ckpair_index != SESSION_INVALID_INDEX)
-	return 0;
-    }
+  if (cfg->use_last_ckpair && cfg->ckpair_index != SESSION_INVALID_INDEX)
+    return 0;
 
   clib_memset (ck_pair, 0, sizeof (*ck_pair));
-  if ((sm->cert_file && !sm->key_file) || (!sm->cert_file && sm->key_file))
+  if ((cfg->cert_file && !cfg->key_file) || (!cfg->cert_file && cfg->key_file))
     return -1;
 
-  if (sm->cert_file && sm->key_file)
+  if (cfg->cert_file && cfg->key_file)
     {
-      error = clib_file_contents ((char *) sm->cert_file, &cert_data);
+      error = clib_file_contents ((char *) cfg->cert_file, &cert_data);
       if (error)
 	{
-	  clib_warning ("failed to read certificate file %s: %U", sm->cert_file, format_clib_error,
+	  clib_warning ("failed to read certificate file %s: %U", cfg->cert_file, format_clib_error,
 			error);
 	  clib_error_free (error);
 	  return -1;
 	}
 
-      error = clib_file_contents ((char *) sm->key_file, &key_data);
+      error = clib_file_contents ((char *) cfg->key_file, &key_data);
       if (error)
 	{
-	  clib_warning ("failed to read key file %s: %U", sm->key_file, format_clib_error, error);
+	  clib_warning ("failed to read key file %s: %U", cfg->key_file, format_clib_error, error);
 	  clib_error_free (error);
 	  vec_free (cert_data);
 	  return -1;
@@ -329,7 +375,7 @@ add_ckpair:
       ck_pair->cert_len = vec_len (cert_data);
       ck_pair->key_len = vec_len (key_data);
     }
-  else if (sm->cert_type == 1)
+  else if (cfg->cert_type == 1)
     {
       ck_pair->cert = (u8 *) test_srv_crt_ecdsa;
       ck_pair->key = (u8 *) test_srv_key_ecdsa;
@@ -344,13 +390,13 @@ add_ckpair:
       ck_pair->key_len = test_srv_key_rsa_len;
     }
 
-  if (vnet_app_add_cert_key_pair (ck_pair))
+  if (!ck_pair->cert_len || !ck_pair->key_len || vnet_app_add_cert_key_pair (ck_pair))
     {
       vec_free (cert_data);
       vec_free (key_data);
       return -1;
     }
-  sm->ckpair_index = ck_pair->index;
+  cfg->ckpair_index = ck_pair->index;
   vec_free (cert_data);
   vec_free (key_data);
 
@@ -358,20 +404,19 @@ add_ckpair:
 }
 
 static int
-ts_listen ()
+ts_listen (tls_server_cfg_t *cfg)
 {
-  tls_server_main_t *sm = &tls_server_main;
   vnet_listen_args_t _a, *a = &_a;
   transport_endpt_ext_cfg_t *ext_cfg;
   char *uri;
   int rv;
 
   clib_memset (a, 0, sizeof (*a));
-  a->app_index = sm->app_index;
+  a->app_index = cfg->app_index;
 
-  ASSERT (sm->uri);
-  vec_terminate_c_string (sm->uri);
-  uri = (char *) sm->uri;
+  ASSERT (cfg->uri);
+  vec_terminate_c_string (cfg->uri);
+  uri = (char *) cfg->uri;
 
   if (parse_uri (uri, &a->sep_ext))
     return -1;
@@ -380,15 +425,14 @@ ts_listen ()
     session_endpoint_add_ext_cfg (&a->sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
 				  sizeof (transport_endpt_crypto_cfg_t));
   /* Without a cert, the tls engine requests one when a client connects */
-  ext_cfg->crypto.ckpair_index = sm->async_cert ? 0 : sm->ckpair_index;
-  ext_cfg->crypto.tls_profile_index = sm->tls_profile_index;
-  clib_memcpy (ext_cfg->crypto.alpn_protos, sm->alpn_protos, 4);
+  ext_cfg->crypto.ckpair_index = cfg->async_cert ? 0 : cfg->ckpair_index;
+  ext_cfg->crypto.verify_cfg = cfg->verify_cfg;
+  ext_cfg->crypto.crypto_engine = cfg->tls_engine;
+  ext_cfg->crypto.tls_profile_index = cfg->tls_profile_index;
+  clib_memcpy (ext_cfg->crypto.alpn_protos, cfg->alpn_protos, sizeof (ext_cfg->crypto.alpn_protos));
 
+  a->sep_ext.opaque = vec_len (tls_server_main.listeners);
   rv = vnet_listen (a);
-  if (rv == 0)
-    {
-      sm->listener_handle = a->handle;
-    }
 
   session_endpoint_free_ext_cfgs (&a->sep_ext);
 
@@ -398,63 +442,68 @@ ts_listen ()
 static clib_error_t *
 tls_server_create_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
-  u32 tmp;
+  u32 slot, proto;
   tls_server_main_t *sm = &tls_server_main;
   unformat_input_t _line_input, *line_input = &_line_input;
   clib_error_t *error = 0;
 
-  sm->tls_engine = CRYPTO_ENGINE_OPENSSL;
-  sm->tls_profile_index = ~0;
-  sm->cert_type = 0;
-  sm->cert_file = 0;
-  sm->key_file = 0;
-  sm->use_last_ckpair = 0;
-  sm->rx_fifo_size = 8 << 10;
-  sm->echo = 0;
-  sm->shutdown = 0;
-  sm->async_cert = sm->async_cert_hold = 0;
-  sm->alpn_protos[0] = sm->alpn_protos[1] = sm->alpn_protos[2] = sm->alpn_protos[3] =
-    TLS_ALPN_PROTO_NONE;
+  tls_server_cfg_t config = {
+    .ckpair_index = tls_server_main.ckpair_index,
+    .tls_engine = CRYPTO_ENGINE_NONE,
+    .tls_profile_index = ~0,
+    .rx_fifo_size = 8 << 10,
+  };
+  tls_server_cfg_t *cfg = &config;
 
   if (!unformat_user (input, unformat_line_input, line_input))
     return clib_error_return (0, "expected URI");
 
   while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
     {
-      if (unformat (line_input, "uri %_%v%_", &sm->uri))
+      if (!cfg->uri && unformat (line_input, "uri %_%v%_", &cfg->uri))
 	;
-      else if (unformat (line_input, "tls-engine %d", &sm->tls_engine))
-	;
-      else if (unformat (line_input, "rx-fifo-size %U", unformat_memory_size, &sm->rx_fifo_size))
+      else if (unformat (line_input, "tls-engine %u", &cfg->tls_engine))
+	{
+	  if (cfg->tls_engine > CLIB_U8_MAX)
+	    {
+	      error = clib_error_return (0, "invalid TLS engine");
+	      goto done;
+	    }
+	}
+      else if (unformat (line_input, "rx-fifo-size %U", unformat_memory_size, &cfg->rx_fifo_size))
 	;
       else if (unformat (line_input, "echo"))
-	sm->echo = 1;
+	cfg->echo = 1;
       else if (unformat (line_input, "shutdown"))
-	sm->shutdown = 1;
-      else if (unformat (line_input, "alpn-proto1 %d", &tmp))
-	sm->alpn_protos[0] = tmp;
-      else if (unformat (line_input, "alpn-proto2 %d", &tmp))
-	sm->alpn_protos[1] = tmp;
-      else if (unformat (line_input, "alpn-proto3 %d", &tmp))
-	sm->alpn_protos[2] = tmp;
-      else if (unformat (line_input, "alpn-proto4 %d", &tmp))
-	sm->alpn_protos[3] = tmp;
-      else if (unformat (line_input, "profile-index %d", &sm->tls_profile_index))
+	cfg->shutdown = 1;
+      else if (unformat (line_input, "alpn-proto%u %u", &slot, &proto))
+	{
+	  if (!tls_test_set_alpn (cfg->alpn_protos, slot, proto))
+	    {
+	      error = clib_error_return (0, "invalid ALPN slot or protocol");
+	      goto done;
+	    }
+	}
+      else if (unformat (line_input, "verify peer-cert"))
+	cfg->verify_cfg |= TLS_VERIFY_F_PEER_CERT;
+      else if (unformat (line_input, "verify peer"))
+	cfg->verify_cfg |= TLS_VERIFY_F_PEER;
+      else if (unformat (line_input, "profile-index %d", &cfg->tls_profile_index))
 	;
       else if (unformat (line_input, "cert-type ecdsa"))
-	sm->cert_type = 1;
+	cfg->cert_type = 1;
       else if (unformat (line_input, "cert-type rsa"))
-	sm->cert_type = 0;
-      else if (unformat (line_input, "cert %s", &sm->cert_file))
+	cfg->cert_type = 0;
+      else if (!cfg->cert_file && unformat (line_input, "cert %s", &cfg->cert_file))
 	;
-      else if (unformat (line_input, "key %s", &sm->key_file))
+      else if (!cfg->key_file && unformat (line_input, "key %s", &cfg->key_file))
 	;
       else if (unformat (line_input, "use-last-ckpair"))
-	sm->use_last_ckpair = 1;
+	cfg->use_last_ckpair = 1;
       else if (unformat (line_input, "async-cert-hold"))
-	sm->async_cert = sm->async_cert_hold = 1;
+	cfg->async_cert = cfg->async_cert_hold = 1;
       else if (unformat (line_input, "async-cert"))
-	sm->async_cert = 1;
+	cfg->async_cert = 1;
       else
 	{
 	  error = clib_error_return (0, "failed: unknown input `%U'",
@@ -463,9 +512,20 @@ tls_server_create_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli
 	}
     }
 
+  if (!cfg->uri)
+    {
+      error = clib_error_return (0, "expected URI");
+      goto done;
+    }
+  if (!tls_test_alpn_is_contiguous (cfg->alpn_protos))
+    {
+      error = clib_error_return (0, "invalid ALPN slot sequence");
+      goto done;
+    }
+
   /* Shut down sessions can't write after the greeting */
-  if (sm->shutdown)
-    sm->echo = 0;
+  if (cfg->shutdown)
+    cfg->echo = 0;
 
   session_enable_disable_args_t args = { .is_en = 1,
 					 .rt_engine_type =
@@ -474,23 +534,39 @@ tls_server_create_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli
   if (error)
     goto done;
 
-  if (ts_attach ())
+  if (ts_attach (cfg))
     {
       error = clib_error_return (0, "attach failed");
       goto done;
     }
-  if (ts_listen ())
+  if (ts_listen (cfg))
     {
-      error = clib_error_return (0, "lsiten failed");
+      error = clib_error_return (0, "listen failed");
       goto done;
     }
 
+  sm->app_index = cfg->app_index;
+  sm->ckpair_index = cfg->ckpair_index;
+  tls_server_listener_t listener = {
+    .ckpair_index = cfg->ckpair_index,
+    .echo = cfg->echo,
+    .shutdown = cfg->shutdown,
+    .async_cert_hold = cfg->async_cert_hold,
+  };
+  vec_add1 (sm->listeners, listener);
   vlib_cli_output (vm, "server started");
 
 done:
-  vec_free (sm->uri);
-  vec_free (sm->cert_file);
-  vec_free (sm->key_file);
+  if (error && cfg->ckpair_index != sm->ckpair_index)
+    vnet_app_del_cert_key_pair (cfg->ckpair_index);
+  if (error && cfg->attached)
+    {
+      vnet_app_detach_args_t da = { .app_index = cfg->app_index, .api_client_index = ~0 };
+      vnet_application_detach (&da);
+    }
+  vec_free (cfg->uri);
+  vec_free (cfg->cert_file);
+  vec_free (cfg->key_file);
   unformat_free (line_input);
 
   return error;
@@ -500,6 +576,8 @@ VLIB_CLI_COMMAND (tls_server_create_command, static) = {
   .path = "test tls server",
   .short_help = "test tls server uri <tls://ip/port> [tls-engine %d] "
 		"[rx-fifo-size <bytes>[k|m]] [echo] [shutdown] "
+		"[alpn-proto1 <id>] [alpn-proto2 <id>] [alpn-proto3 <id>] [alpn-proto4 <id>] "
+		"[verify <peer|peer-cert>] [use-last-ckpair] "
 		"[profile-index %d] [cert <cert-file> key <key-file>] [async-cert|async-cert-hold]",
   .function = tls_server_create_command_fn,
 };
@@ -509,13 +587,21 @@ static clib_error_t *
 tls_server_release_certs_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   tls_server_main_t *sm = &tls_server_main;
-  app_crypto_async_req_handle_t *h;
+  tls_server_worker_t *wrk;
+  u32 count = 0;
 
-  vec_foreach (h, sm->held_reqs)
-    session_send_rpc_evt_to_thread_force (h->thread_index, ts_crypto_async_reply,
-					  uword_to_pointer (h->opaque, void *));
-  vlib_cli_output (vm, "released %u cert requests", vec_len (sm->held_reqs));
-  vec_reset_length (sm->held_reqs);
+  /* The CLI barrier protects both vectors until the owner resumes. */
+  vec_foreach (wrk, sm->workers)
+    {
+      if (!vec_len (wrk->held_reqs))
+	continue;
+      count += vec_len (wrk->held_reqs);
+      vec_append (wrk->replies, wrk->held_reqs);
+      vec_reset_length (wrk->held_reqs);
+      vlib_node_set_interrupt_pending (vlib_get_main_by_index (wrk - sm->workers),
+				       tls_server_cert_node.index);
+    }
+  vlib_cli_output (vm, "released %u cert requests", count);
   return 0;
 }
 
@@ -534,11 +620,26 @@ show_tls_server_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t
     return clib_error_return (0, "unknown input `%U'", format_unformat_error,
 			      input);
 
-  vlib_cli_output (vm, "accepted connections %u", sm->accepted_count);
-  vlib_cli_output (vm, "received bytes %llu", sm->received_bytes);
-  vlib_cli_output (vm, "async cert requests %u", sm->async_cert_reqs);
-  if (sm->server_name)
-    vlib_cli_output (vm, "server name %v", sm->server_name);
+  u32 requests = 0, accepted = 0;
+  u64 received = 0;
+  tls_server_worker_t *wrk, *latest = NULL;
+  vec_foreach (wrk, sm->workers)
+    {
+      received += wrk->received_bytes;
+      accepted += wrk->accepted_count;
+      requests += wrk->async_cert_reqs;
+      if (wrk->accepted_count && (!latest || wrk->last_accept > latest->last_accept))
+	latest = wrk;
+    }
+  vlib_cli_output (vm, "accepted connections %u", accepted);
+  vlib_cli_output (vm, "received bytes %llu", received);
+  vlib_cli_output (vm, "async cert requests %u", requests);
+  if (latest)
+    {
+      vlib_cli_output (vm, "ALPN selected: %U", format_tls_alpn_proto, latest->alpn);
+      if (latest->server_name)
+	vlib_cli_output (vm, "server name %v", latest->server_name);
+    }
   return 0;
 }
 
@@ -552,7 +653,7 @@ clib_error_t *
 tls_server_main_init (vlib_main_t *vm)
 {
   tls_server_main_t *sm = &tls_server_main;
-  sm->vlib_main = vm;
+  vec_validate_aligned (sm->workers, vlib_num_workers (), CLIB_CACHE_LINE_BYTES);
   sm->ckpair_index = SESSION_INVALID_INDEX;
   return 0;
 }

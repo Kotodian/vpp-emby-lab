@@ -1,53 +1,96 @@
 #ifndef __included_tls_picotls_h__
 #define __included_tls_picotls_h__
 
-#include <picotls.h>
+#include <tlspicotls/pico_vpp_crypto.h>
 #include <picotls/openssl.h>
 #include <vnet/plugin/plugin.h>
 #include <vnet/tls/tls.h>
 #include <vpp/app/version.h>
-
-#define TLS_RX_LEN(x) ((x)->rx_content + (x)->rx_len)
-#define TLS_RX_OFFSET(x) ((x)->rx_content + (x)->rx_offset)
-#define TLS_RX_IS_LEFT(x) ((x)->rx_len != 0 && (x)->rx_len != (x)->rx_offset)
-#define TLS_RX_LEFT_LEN(x) ((x)->rx_len - (x)->rx_offset)
-
-#define TLS_READ_OFFSET(x) ((x)->read_buffer.base + (x)->read_buffer_offset)
-#define TLS_READ_IS_LEFT(x) ((x)->read_buffer.off != 0 && (x)->read_buffer.off != (x)->read_buffer_offset)
-#define TLS_READ_LEFT_LEN(x) ((x)->read_buffer.off - (x)->read_buffer_offset)
+#include <vppinfra/tw_timer_2t_1w_2048sl.h>
 
 #define TLSP_MIN_ENQ_SPACE (1 << 16)
+
+typedef struct
+{
+  ptls_cipher_suite_t *suites[ARRAY_LEN (ptls_vpp_crypto_cipher_suites)];
+  ptls_key_exchange_algorithm_t *groups[5];
+} picotls_profile_t;
+
+typedef struct
+{
+  X509_STORE *store;
+  u8 *ca_chain;
+  u8 *crl;
+} picotls_ca_cache_t;
+
+typedef struct
+{
+  ptls_context_t ptls;
+  picotls_profile_t profile;
+  ptls_verify_certificate_t verify;
+  struct picotls_identity_ *identity;
+} picotls_config_t;
+
+typedef struct
+{
+  picotls_config_t cfg;
+  const char *group;
+  ptls_handshake_properties_t properties;
+  ptls_iovec_t protocols[STRUCT_SIZE_OF (transport_endpt_crypto_cfg_t, alpn_protos)];
+} picotls_client_t;
+
+typedef struct
+{
+  tw_timer_wheel_2t_1w_2048sl_t wheel;
+  u32 active;
+  bool registered;
+} picotls_timers_t;
+
+typedef struct
+{
+  picotls_config_t cfg;
+  u8 *alpn_list;
+  u32 refs;
+  bool stopped;
+} picotls_server_t;
 
 typedef struct tls_ctx_picotls_
 {
   tls_ctx_t ctx;
   u32 ptls_ctx_idx;
+  u32 timer_handle;
   ptls_t *tls;
+  picotls_client_t *client;
+  picotls_server_t *server;
+  /* Verification state belongs to the connection, even for a shared listener. */
+  ptls_openssl_verify_certificate_t verifier;
+  int (*verify_sign) (void *, uint16_t, ptls_iovec_t, ptls_iovec_t);
+  void *verify_data;
+  const char *signature;
+  X509 *peer_cert;
+  STACK_OF (X509) * peer_chain;
+  ptls_buffer_t hs_output;
+  size_t hs_offset;
   u8 *rx_content;
-  int rx_offset;
-  int rx_len;
-  ptls_buffer_t read_buffer;
-  int read_buffer_offset;
+  u32 rx_offset;
+  bool timer_expired;
+  bool close_sent;
 } picotls_ctx_t;
-
-typedef struct tls_listen_ctx_picotls_
-{
-  u32 ptls_lctx_index;
-  ptls_context_t *ptls_ctx;
-} picotls_listen_ctx_t;
 
 typedef struct picotls_main_
 {
   picotls_ctx_t ***ctx_pool;
-  picotls_listen_ctx_t *lctx_pool;
+  picotls_timers_t *timers;
   u8 **tx_bufs;
   u8 **rx_bufs;
-  /* Staging for app plaintext gathered from multiple tx fifo chunks. Must be
-   * distinct from rx_bufs, which can hold not-yet-delivered plaintext across
-   * calls, and from tx_bufs, which may be the record output buffer. */
+  /* Plaintext gathered from multiple app TX chunks before encryption. */
   u8 **app_bufs;
-  ptls_context_t *client_ptls_ctx;
-  clib_rwlock_t crypto_keys_rw_lock;
+  crypto_engine_type_t certkey_engine;
+  picotls_ca_cache_t *ca_cache;
+  X509_STORE *ca_store;
+  clib_rwlock_t ca_lock;
 } picotls_main_t;
 
-#endif /* __included_quic_certs_h__ */
+extern picotls_main_t picotls_main;
+
+#endif /* __included_tls_picotls_h__ */

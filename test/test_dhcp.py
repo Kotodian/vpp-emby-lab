@@ -536,6 +536,10 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
         )
         pkts = [p]
 
+        # A local client on the server-facing interface must leave another
+        # client's chaddr for the relay.
+        local = VppDHCPClient(self, self.pg0.sw_if_index, "relay-wan")
+        local.add_vpp_config()
         self.pg0.add_stream(pkts)
         self.pg_enable_capture(self.pg_interfaces)
         self.pg_start()
@@ -544,6 +548,7 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
         rx = rx[0]
 
         self.verify_dhcp_offer(rx, self.pg3)
+        local.remove_vpp_config()
 
         #
         # Bogus Option 82:
@@ -1289,6 +1294,19 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
     def test_dhcp_client(self):
         """DHCP Client"""
 
+        def check_dns(state, *servers, event=False):
+            (details,) = self.vapi.dhcp_client_dump()
+            lease = details.lease
+            self.assertEqual(lease.state, state)
+            self.assertEqual(str(lease.host_mac), self.pg3.local_mac)
+            self.assertEqual(lease.count, len(servers))
+            self.assertEqual(
+                [str(d.address) for d in lease.domain_server], list(servers)
+            )
+            if event:
+                notification = self.vapi.wait_for_event(1, "dhcp_compl_event")
+                self.assertEqual(notification.lease, lease)
+
         vdscp = VppEnum.vl_api_ip_dscp_t
         hostname = "universal-dp"
 
@@ -1318,18 +1336,26 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
             / DHCP(
                 options=[
                     ("message-type", "offer"),
+                    ("name_server", "192.0.2.99"),
                     ("server_id", self.pg3.remote_ip4),
                     "end",
                 ]
             )
         )
 
-        self.pg3.add_stream(p_offer)
+        # Neither ACK nor NAK in the OFFER batch answers a sent REQUEST.
+        early_ack = p_offer.copy()
+        early_ack[DHCP].options[0] = ("message-type", "ack")
+        nak = p_offer.copy()
+        nak[DHCP].options = [("message-type", "nak"), "end"]
+        self.pg3.add_stream([p_offer, early_ack, nak])
         self.pg_enable_capture(self.pg_interfaces)
         self.pg_start()
 
         rx = self.pg3.get_capture(1)
         self.verify_orig_dhcp_request(rx[0], self.pg3, hostname, self.pg3.local_ip4)
+
+        check_dns(1)  # OFFER is provisional.
 
         #
         # Send an acknowledgment
@@ -1353,16 +1379,22 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
             )
         )
 
-        self.pg3.add_stream(p_ack)
-        self.pg_enable_capture(self.pg_interfaces)
-        self.pg_start()
-
-        #
-        # We'll get an ARP request for the router address
-        #
-        rx = self.pg3.get_capture(1)
-
-        self.assertEqual(rx[0][ARP].pdst, self.pg3.remote_ip4)
+        # A broadcast reply still carries the chaddr sent in the REQUEST.
+        p_ack[Ether].dst = "ff:ff:ff:ff:ff:ff"
+        self.vapi.sw_interface_set_mac_address(
+            self.pg3.sw_if_index, "02:00:00:00:03:fe"
+        )
+        try:
+            self.pg3.add_stream(p_ack)
+            self.pg_enable_capture(self.pg_interfaces)
+            self.pg_start()
+            check_dns(2)  # ACK omitted the DNS option from the OFFER.
+            rx = self.pg3.get_capture(1)
+            self.assertEqual(rx[0][ARP].pdst, self.pg3.remote_ip4)
+        finally:
+            self.vapi.sw_interface_set_mac_address(
+                self.pg3.sw_if_index, self.pg3.local_mac
+            )
         self.pg_enable_capture(self.pg_interfaces)
 
         #
@@ -1474,7 +1506,12 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
         #
         # Configure DHCP client on PG3 and capture the discover sent
         #
-        Client.set_client(self.pg3.sw_if_index, hostname, set_broadcast_flag=False)
+        Client.set_client(
+            self.pg3.sw_if_index,
+            hostname,
+            set_broadcast_flag=False,
+            want_dhcp_event=True,
+        )
         Client.add_vpp_config()
 
         rx = self.pg3.get_capture(1)
@@ -1529,6 +1566,7 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
                     ("server_id", self.pg3.remote_ip4),
                     ("lease_time", 43200),
                     ("renewal_time", 2),
+                    ("name_server", "192.0.2.54", "192.0.2.53"),
                     "end",
                 ]
             )
@@ -1595,6 +1633,32 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
         self.verify_orig_dhcp_request(
             rx[0], self.pg3, hostname, self.pg3.local_ip4, l2_bc=False, broadcast=False
         )
+
+        check_dns(2, "192.0.2.54", "192.0.2.53", event=True)
+
+        # Renew only the DNS list, then withdraw it on the next ACK.
+        long_list = [f"198.51.{i // 250}.{i % 250 + 1}" for i in range(257)]
+        for servers in [["192.0.2.55"], long_list, []]:
+            renewal = p_ack.copy()
+            options = renewal[DHCP].options
+            options.remove(("name_server", "192.0.2.54", "192.0.2.53"))
+            if servers:
+                # PAD puts Option 6 beyond the first default 2 KiB buffer.
+                options.insert(-1, b"\x00" * 2048)
+                # The first fragment splits a single IPv4 address. The last
+                # fragment crosses the API's 255-address limit.
+                data = b"".join(socket.inet_aton(ip) for ip in servers)
+                for start in range(0, len(data), 251):
+                    part = data[start : start + 251]
+                    options.insert(-1, bytes([6, len(part)]) + part)
+            self.pg3.add_stream(renewal)
+            self.pg_enable_capture(self.pg_interfaces)
+            self.pg_start()
+            check_dns(2, *servers[:255], event=True)
+            rx = self.wait_for_captured_packet(self.pg3, 10)
+            self.verify_orig_dhcp_request(
+                rx, self.pg3, hostname, self.pg3.local_ip4, l2_bc=False, broadcast=False
+            )
 
         # send an ACK with different data from the original offer *
         self.pg3.generate_remote_hosts(4)
@@ -1715,6 +1779,7 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
                     ("subnet_mask", "255.255.255.0"),
                     ("router", self.pg3.remote_ip4),
                     ("server_id", self.pg3.remote_ip4),
+                    ("name_server", "192.0.2.56"),
                     ("lease_time", lease_time),
                     "end",
                 ]
@@ -1739,11 +1804,45 @@ class TestDHCP(VirtualTimeMixin, VppTestCase):
         self.assertTrue(find_route(self, self.pg3.local_ip4, 32))
         self.assertTrue(find_route(self, self.pg3.local_ip4, 24))
 
+        check_dns(2, "192.0.2.56")
+
         #
         # the route should be gone after the lease expires
         #
         self.assertTrue(self.wait_for_no_route(self.pg3.local_ip4, 32))
         self.assertTrue(self.wait_for_no_route(self.pg3.local_ip4, 24))
+
+        check_dns(0)
+
+        # A delayed ACK after expiry cannot restore the old lease.
+        self.pg3.add_stream([p_ack, p_offer])
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+        self.verify_orig_dhcp_request(
+            self.pg3.get_capture(1)[0], self.pg3, hostname, self.pg3.local_ip4
+        )
+        check_dns(1)
+
+        # A NAK after REQUEST must restart discovery and clear the lease.
+        self.pg3.add_stream(nak)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+        self.verify_orig_dhcp_discover(
+            self.wait_for_captured_packet(self.pg3, 10), self.pg3, hostname
+        )
+        check_dns(0)
+        self.pg3.add_stream(p_offer)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+        self.verify_orig_dhcp_request(
+            self.pg3.get_capture(1)[0], self.pg3, hostname, self.pg3.local_ip4
+        )
+        p_ack[DHCP].options.remove(("name_server", "192.0.2.56"))
+        p_ack[DHCP].options.insert(-1, ("name_server", "192.0.2.57"))
+        self.pg3.add_stream(p_ack)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+        check_dns(2, "192.0.2.57")
 
         #
         # remove the DHCP config

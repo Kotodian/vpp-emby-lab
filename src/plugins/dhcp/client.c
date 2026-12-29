@@ -191,22 +191,8 @@ dhcp_client_release_address (dhcp_client_main_t * dcm, dhcp_client_t * c)
 }
 
 static void
-dhcp_client_proc_callback (uword * client_index)
+dhcp_client_install_lease (dhcp_client_main_t *dcm, dhcp_client_t *c)
 {
-  vlib_main_t *vm = vlib_get_main ();
-  ASSERT (vlib_get_thread_index () == 0);
-  vlib_process_signal_event (vm, dhcp_client_process_node.index,
-			     EVENT_DHCP_CLIENT_WAKEUP, *client_index);
-}
-
-static void
-dhcp_client_addr_callback (u32 * cindex)
-{
-  dhcp_client_main_t *dcm = &dhcp_client_main;
-  dhcp_client_t *c;
-
-  c = pool_elt_at_index (dcm->clients, *cindex);
-
   /* disable the feature */
   vnet_feature_enable_disable ("ip4-unicast",
 			       "ip4-dhcp-client-detect",
@@ -241,15 +227,28 @@ dhcp_client_reset (dhcp_client_main_t * dcm, dhcp_client_t * c)
       c->client_detect_feature_enabled = 0;
     }
   dhcp_client_release_address (dcm, c);
-  vlib_worker_thread_barrier_release (dcm->vlib_main);
 
   clib_memset (&c->learned, 0, sizeof (c->installed));
   c->state = DHCP_DISCOVER;
   c->next_transmit = vlib_time_now (dcm->vlib_main);
   c->retry_count = 0;
+  c->request_sent = 0;
   c->lease_renewal_interval = 0;
   vec_free (c->domain_server_address);
+  vlib_worker_thread_barrier_release (dcm->vlib_main);
 }
+
+typedef struct
+{
+  u32 sw_if_index, transaction_id;
+  u32 lease_lifetime, lease_renewal_interval;
+  dhcp_client_fwd_addresses_t learned;
+  ip4_address_t *servers;
+  u8 *hostname;
+  u8 message_type;
+} dhcp_client_reply_t;
+
+static void dhcp_client_process_reply (void *data);
 
 /*
  * dhcp_client_for_us - server-to-client callback.
@@ -267,9 +266,8 @@ dhcp_client_for_us (u32 bi, vlib_buffer_t * b,
   vlib_main_t *vm = vlib_get_main ();
   dhcp_client_t *c;
   uword *p;
-  f64 now = vlib_time_now (vm);
-  u8 dhcp_message_type = 0;
-  dhcp_option_t *o;
+  u8 *chain = 0;
+  u32 dns_bytes = 0;
 
   /*
    * Doing dhcp client on this interface?
@@ -283,163 +281,186 @@ dhcp_client_for_us (u32 bi, vlib_buffer_t * b,
 
   c = pool_elt_at_index (dcm->clients, p[0]);
 
-  /* Mixing dhcp relay and dhcp proxy? DGMS... */
-  if (c->state == DHCP_BOUND && c->retry_count == 0)
+  if (!c->client_detect_feature_enabled)
     return 0;
+  bool request_sent = clib_atomic_load_relax_n (&c->request_sent);
 
-  /* Packet not for us? Turf it... */
+  u32 len = clib_net_to_host_u16 (udp->length);
+  u32 chain_len = vlib_buffer_length_in_chain (vm, b);
+  if (len < sizeof (*udp) + sizeof (*dhcp) || sizeof (*ip) + len > chain_len)
+    return 0;
+  if (b->flags & VLIB_BUFFER_NEXT_PRESENT)
+    {
+      vec_validate (chain, chain_len - 1);
+      vlib_buffer_contents (vm, bi, chain);
+      dhcp = (dhcp_header_t *) (chain + sizeof (*ip) + sizeof (*udp));
+    }
+
+  /* Leave replies for other clients to the relay. */
   if (memcmp (dhcp->client_hardware_address, c->client_hardware_address,
 	      sizeof (c->client_hardware_address)))
     {
+      vec_free (chain);
       vlib_node_increment_counter (vm, dhcp_client_process_node.index,
 				   DHCP_STAT_NOT_FOR_US, 1);
       return 0;
     }
 
-  /* parse through the packet, learn what we can */
+  /* Only accepted offers and ACKs update these fields, under the barrier. */
+  dhcp_client_reply_t r = {
+    .sw_if_index = c->sw_if_index,
+    .transaction_id = c->transaction_id,
+    .learned = c->learned,
+    .lease_lifetime = c->lease_lifetime,
+    .lease_renewal_interval = c->lease_renewal_interval,
+  };
   if (dhcp->your_ip_address.as_u32)
-    c->learned.leased_address.as_u32 = dhcp->your_ip_address.as_u32;
+    r.learned.leased_address = dhcp->your_ip_address;
+  r.learned.dhcp_server = dhcp->server_ip_address;
 
-  c->learned.dhcp_server.as_u32 = dhcp->server_ip_address.as_u32;
-
-  o = (dhcp_option_t *) dhcp->options;
-
-  while (o->option != 0xFF /* end of options */  &&
-	 (u8 *) o < (b->data + b->current_data + b->current_length))
+  u8 *end = (u8 *) dhcp + (len - sizeof (*udp));
+  for (u8 *pos = (u8 *) dhcp->options; pos < end && *pos != DHCP_PACKET_OPTION_END;)
     {
+      if (*pos == 0) /* PAD */
+	{
+	  pos++;
+	  continue;
+	}
+      dhcp_option_t *o = (dhcp_option_t *) pos;
+      if (end - pos < sizeof (*o) || end - o->data < o->length)
+	goto discard;
+      pos = o->data + o->length;
+      if (!o->length || (o->length < sizeof (u32) && o->option != DHCP_PACKET_OPTION_MSG_TYPE &&
+			 o->option != 6 && o->option != 12))
+	continue;
+
       switch (o->option)
 	{
-	case 53:		/* dhcp message type */
-	  dhcp_message_type = o->data[0];
+	case DHCP_PACKET_OPTION_MSG_TYPE:
+	  r.message_type = o->data[0];
 	  break;
-
-	case 51:		/* lease time */
+	case 51: /* lease time */
+	  r.lease_lifetime = clib_net_to_host_u32 (o->data_as_u32[0]);
+	  r.lease_renewal_interval = r.lease_lifetime / 2;
+	  break;
+	case 58: /* renewal time */
+	  r.lease_renewal_interval = clib_net_to_host_u32 (o->data_as_u32[0]);
+	  break;
+	case 54: /* DHCP server */
+	  r.learned.dhcp_server.as_u32 = o->data_as_u32[0];
+	  break;
+	case 1: /* subnet mask */
+	  r.learned.subnet_mask_width = count_set_bits (o->data_as_u32[0]);
+	  break;
+	case 3: /* router */
+	  r.learned.router_address.as_u32 = o->data_as_u32[0];
+	  break;
+	case 6:
 	  {
-	    u32 lease_time_in_seconds =
-	      clib_host_to_net_u32 (o->data_as_u32[0]);
-	    // for debug: lease_time_in_seconds = 20; /*$$$$*/
-	    c->lease_expires = now + (f64) lease_time_in_seconds;
-	    c->lease_lifetime = lease_time_in_seconds;
-	    /* Set a sensible default, in case we don't get opt 58 */
-	    c->lease_renewal_interval = lease_time_in_seconds / 2;
+	    /* Fragments may split an address. Retain the first u8-count
+	     * addresses representable by dhcp_lease. */
+	    u32 n = clib_min (o->length, 255 * sizeof (ip4_address_t) - dns_bytes);
+	    if (request_sent && n)
+	      {
+		vec_validate (r.servers, (dns_bytes + n - 1) / sizeof (ip4_address_t));
+		clib_memcpy ((u8 *) r.servers + dns_bytes, o->data, n);
+		dns_bytes += n;
+	      }
 	  }
 	  break;
-
-	case 58:		/* lease renew time in seconds */
-	  {
-	    u32 lease_renew_time_in_seconds =
-	      clib_host_to_net_u32 (o->data_as_u32[0]);
-	    c->lease_renewal_interval = lease_renew_time_in_seconds;
-	  }
-	  break;
-
-	case 54:		/* dhcp server address */
-	  c->learned.dhcp_server.as_u32 = o->data_as_u32[0];
-	  break;
-
-	case 1:		/* subnet mask */
-	  {
-	    u32 subnet_mask = clib_host_to_net_u32 (o->data_as_u32[0]);
-	    c->learned.subnet_mask_width = count_set_bits (subnet_mask);
-	  }
-	  break;
-	case 3:		/* router address */
-	  {
-	    u32 router_address = o->data_as_u32[0];
-	    c->learned.router_address.as_u32 = router_address;
-	  }
-	  break;
-	case 6:		/* domain server address */
-	  {
-	    vec_free (c->domain_server_address);
-	    vec_validate (c->domain_server_address,
-			  o->length / sizeof (ip4_address_t) - 1);
-	    clib_memcpy (c->domain_server_address, o->data, o->length);
-	  }
-	  break;
-	case 12:		/* hostname */
-	  {
-	    /* Replace the existing hostname if necessary */
-	    vec_free (c->hostname);
-	    vec_validate (c->hostname, o->length - 1);
-	    clib_memcpy (c->hostname, o->data, o->length);
-	  }
-	  break;
-
-	  /* $$$$ Your message in this space, parse more options */
-	default:
+	case 12: /* hostname */
+	  vec_reset_length (r.hostname);
+	  vec_add (r.hostname, o->data, o->length);
 	  break;
 	}
-
-      o = (dhcp_option_t *) (((uword) o) + (o->length + 2));
     }
 
-  switch (c->state)
+  /* Never queue an ACK/NAK that arrived before the first request. */
+  if ((r.message_type == DHCP_PACKET_ACK || r.message_type == DHCP_PACKET_NAK) && !request_sent)
+    goto discard;
+  if (dns_bytes % sizeof (ip4_address_t))
+    vec_free (r.servers);
+  vec_free (chain);
+  vlib_force_rpc_call_main_thread (dhcp_client_process_reply, (u8 *) &r, sizeof (r));
+  return 1;
+
+discard:
+  vec_free (chain);
+  vec_free (r.servers);
+  vec_free (r.hostname);
+  return 1;
+}
+
+/* The RPC payload is byte-aligned. Its vectors belong to this callback
+ * until transferred to the client. */
+static void
+dhcp_client_process_reply (void *data)
+{
+  dhcp_client_main_t *dcm = &dhcp_client_main;
+  vlib_main_t *vm = dcm->vlib_main;
+  dhcp_client_reply_t r;
+  clib_memcpy (&r, data, sizeof (r));
+
+  uword *p = hash_get (dcm->client_by_sw_if_index, r.sw_if_index);
+  if (!p)
+    goto done;
+  dhcp_client_t *c = pool_elt_at_index (dcm->clients, p[0]);
+  /* Local identity protects against delete/re-add while the RPC was queued. */
+  if (c->transaction_id != r.transaction_id)
+    goto done;
+
+  /* An earlier RPC may have completed or reset the lease. */
+  if (c->state != DHCP_DISCOVER && !c->request_sent)
+    goto done;
+  if (c->request_sent && r.message_type == DHCP_PACKET_NAK)
     {
-    case DHCP_DISCOVER:
-      if (dhcp_message_type != DHCP_PACKET_OFFER)
-	{
-	  vlib_node_increment_counter (vm, dhcp_client_process_node.index,
-				       DHCP_STAT_NON_OFFER_DISCOVER, 1);
-	  c->next_transmit = now + 5.0;
-	  break;
-	}
+      vlib_node_increment_counter (vm, dhcp_client_process_node.index, DHCP_STAT_NAK, 1);
+      dhcp_client_reset (dcm, c);
+      goto done;
+    }
 
-      /* Received an offer, go send a request */
+  bool discover = c->state == DHCP_DISCOVER;
+  if (r.message_type != (discover ? DHCP_PACKET_OFFER : DHCP_PACKET_ACK))
+    {
+      vlib_node_increment_counter (vm, dhcp_client_process_node.index,
+				   discover ? DHCP_STAT_NON_OFFER_DISCOVER : DHCP_STAT_ODDBALL, 1);
+      goto done;
+    }
+
+  c->learned = r.learned;
+  c->lease_lifetime = r.lease_lifetime;
+  c->lease_renewal_interval = r.lease_renewal_interval;
+  if (r.hostname)
+    {
+      vec_free (c->hostname);
+      c->hostname = r.hostname;
+      r.hostname = 0;
+    }
+  c->retry_count = 0;
+  c->request_sent = 0;
+  if (discover)
+    {
       c->state = DHCP_REQUEST;
-      c->retry_count = 0;
-      c->next_transmit = 0;	/* send right now... */
-      /* Poke the client process, which will send the request */
-      uword client_id = c - dcm->clients;
-      vlib_rpc_call_main_thread (dhcp_client_proc_callback, (u8 *) &client_id, sizeof (uword));
-      break;
-
-    case DHCP_BOUND:
-    case DHCP_REQUEST:
-      if (dhcp_message_type == DHCP_PACKET_NAK)
-	{
-	  vlib_node_increment_counter (vm, dhcp_client_process_node.index,
-				       DHCP_STAT_NAK, 1);
-	  /* Probably never happens in bound state, but anyhow...
-	     Wipe out any memory of the address we had... */
-	  dhcp_client_reset (dcm, c);
-	  break;
-	}
-
-      if (dhcp_message_type != DHCP_PACKET_ACK &&
-	  dhcp_message_type != DHCP_PACKET_OFFER)
-	{
-	  vlib_node_increment_counter (vm, dhcp_client_process_node.index,
-				       DHCP_STAT_NON_OFFER_DISCOVER, 1);
-	  clib_warning ("sw_if_index %d state %U message type %d",
-			c->sw_if_index, format_dhcp_client_state,
-			c->state, dhcp_message_type);
-	  c->next_transmit = now + 5.0;
-	  break;
-	}
-      /* OK, we own the address (etc), add to the routing table(s) */
-      {
-	/* Send the index over to the main thread, where it can retrieve
-	 * the original client */
-	u32 cindex = c - dcm->clients;
-	vlib_force_rpc_call_main_thread (dhcp_client_addr_callback, (u8 *) &cindex, sizeof (u32));
-      }
-
+      c->next_transmit = 0;
+      vlib_process_signal_event (vm, dhcp_client_process_node.index, EVENT_DHCP_CLIENT_WAKEUP,
+				 c - dcm->clients);
+    }
+  else
+    {
+      f64 now = vlib_time_now (vm);
+      vec_free (c->domain_server_address);
+      c->domain_server_address = r.servers;
+      r.servers = 0;
       c->state = DHCP_BOUND;
-      c->retry_count = 0;
       c->next_transmit = now + (f64) c->lease_renewal_interval;
       c->lease_expires = now + (f64) c->lease_lifetime;
-      vlib_node_increment_counter (vm, dhcp_client_process_node.index,
-				   DHCP_STAT_BOUND, 1);
-      break;
-
-    default:
-      clib_warning ("client %wd bogus state %d", c - dcm->clients, c->state);
-      break;
+      dhcp_client_install_lease (dcm, c);
+      vlib_node_increment_counter (vm, dhcp_client_process_node.index, DHCP_STAT_BOUND, 1);
     }
 
-  /* return 1 so the call disposes of this packet */
-  return 1;
+done:
+  vec_free (r.servers);
+  vec_free (r.hostname);
 }
 
 static void
@@ -502,13 +523,6 @@ send_dhcp_pkt (dhcp_client_main_t * dcm, dhcp_client_t * c,
 	fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4, c->sw_if_index);
     }
 
-  /* Enqueue the packet right now */
-  f = vlib_get_frame_to_node (vm, node_index);
-  to_next = vlib_frame_vector_args (f);
-  to_next[0] = bi;
-  f->n_vectors = 1;
-  vlib_put_frame_to_node (vm, node_index, f);
-
   /* build the headers */
   ip = vlib_buffer_get_current (b);
   udp = (udp_header_t *) (ip + 1);
@@ -551,11 +565,23 @@ send_dhcp_pkt (dhcp_client_main_t * dcm, dhcp_client_t * c,
 
   /* Send the interface MAC address */
   clib_memcpy (dhcp->client_hardware_address,
-	       vnet_sw_interface_get_hw_address (vnm, c->sw_if_index), 6);
+	       vnet_sw_interface_get_hw_address (vnm, c->sw_if_index), sizeof (mac_address_t));
 
-  /* And remember it for rx-packet-for-us checking */
-  clib_memcpy (c->client_hardware_address, dhcp->client_hardware_address,
-	       sizeof (c->client_hardware_address));
+  /* Direct broadcast and unicast replies to ip4-local until we bind.
+   * Publish the transmitted chaddr to RX workers under the same barrier. */
+  if (!c->client_detect_feature_enabled ||
+      memcmp (c->client_hardware_address, dhcp->client_hardware_address,
+	      sizeof (c->client_hardware_address)))
+    {
+      vlib_worker_thread_barrier_sync (vm);
+      clib_memcpy (c->client_hardware_address, dhcp->client_hardware_address,
+		   sizeof (c->client_hardware_address));
+      if (!c->client_detect_feature_enabled)
+	vnet_feature_enable_disable ("ip4-unicast", "ip4-dhcp-client-detect", c->sw_if_index, 1, 0,
+				     0);
+      c->client_detect_feature_enabled = 1;
+      vlib_worker_thread_barrier_release (vm);
+    }
 
   /* Lease renewal, set up client_ip_address */
   if (is_broadcast == 0)
@@ -563,7 +589,7 @@ send_dhcp_pkt (dhcp_client_main_t * dcm, dhcp_client_t * c,
 
   dhcp->opcode = 1;		/* request, all we send */
   dhcp->hardware_type = 1;	/* ethernet */
-  dhcp->hardware_address_length = 6;
+  dhcp->hardware_address_length = sizeof (mac_address_t);
   dhcp->transaction_identifier = c->transaction_id;
   dhcp->flags =
     clib_host_to_net_u16 (is_broadcast && c->set_broadcast_flag ?
@@ -661,6 +687,13 @@ send_dhcp_pkt (dhcp_client_main_t * dcm, dhcp_client_t * c,
   udp_length = ip_length - (sizeof (*ip));
   udp->length = clib_host_to_net_u16 (udp_length);
 
+  f = vlib_get_frame_to_node (vm, node_index);
+  to_next = vlib_frame_vector_args (f);
+  to_next[0] = bi;
+  f->n_vectors = 1;
+  vlib_put_frame_to_node (vm, node_index, f);
+  clib_atomic_store_relax_n (&c->request_sent, type == DHCP_PACKET_REQUEST);
+
   switch (type)
     {
 #define _(a,b) case DHCP_PACKET_##a: {counter_index = DHCP_STAT_##a; break;}
@@ -682,25 +715,6 @@ dhcp_discover_state (dhcp_client_main_t * dcm, dhcp_client_t * c, f64 now)
    * State machine "DISCOVER" state. Send a dhcp discover packet,
    * eventually back off the retry rate.
    */
-  /*
-   * In order to accept any OFFER, whether broadcasted or unicasted, we
-   * need to configure the dhcp-client-detect feature as an input feature
-   * so the DHCP OFFER is sent to the ip4-local node. Without this a
-   * broadcasted OFFER hits the 255.255.255.255/32 address and a unicast
-   * hits 0.0.0.0/0 both of which default to drop and the latter may forward
-   * of box - not what we want. Nor to we want to change these route for
-   * all interfaces in this table
-   */
-  if (c->client_detect_feature_enabled == 0)
-    {
-      vlib_worker_thread_barrier_sync (dcm->vlib_main);
-      vnet_feature_enable_disable ("ip4-unicast",
-				   "ip4-dhcp-client-detect",
-				   c->sw_if_index, 1 /* enable */ , 0, 0);
-      vlib_worker_thread_barrier_release (dcm->vlib_main);
-      c->client_detect_feature_enabled = 1;
-    }
-
   send_dhcp_pkt (dcm, c, DHCP_PACKET_DISCOVER, 1 /* is_broadcast */ );
 
   c->retry_count++;
@@ -727,6 +741,7 @@ dhcp_request_state (dhcp_client_main_t * dcm, dhcp_client_t * c, f64 now)
   if (c->retry_count > 7 /* lucky you */ )
     {
       c->state = DHCP_DISCOVER;
+      clib_atomic_store_relax_n (&c->request_sent, 0);
       c->next_transmit = now;
       c->retry_count = 0;
       return 1;
@@ -738,21 +753,6 @@ dhcp_request_state (dhcp_client_main_t * dcm, dhcp_client_t * c, f64 now)
 static int
 dhcp_bound_state (dhcp_client_main_t * dcm, dhcp_client_t * c, f64 now)
 {
-  /*
-   * We disable the client detect feature when we bind a
-   * DHCP address. Turn it back on again on first renew attempt.
-   * Otherwise, if the DHCP server replies we'll never see it.
-   */
-  if (c->client_detect_feature_enabled == 0)
-    {
-      vlib_worker_thread_barrier_sync (dcm->vlib_main);
-      vnet_feature_enable_disable ("ip4-unicast",
-				   "ip4-dhcp-client-detect",
-				   c->sw_if_index, 1 /* enable */ , 0, 0);
-      vlib_worker_thread_barrier_release (dcm->vlib_main);
-      c->client_detect_feature_enabled = 1;
-    }
-
   /*
    * State machine "BOUND" state. Send a dhcp request packet to renew
    * the lease.
@@ -996,7 +996,6 @@ dhcp_client_add_del (dhcp_client_add_del_args_t * a)
 
       adj_unlock (c->ai_bcast);
 
-      vec_free (c->domain_server_address);
       vec_free (c->option_55_data);
       vec_free (c->hostname);
       vec_free (c->client_identifier);

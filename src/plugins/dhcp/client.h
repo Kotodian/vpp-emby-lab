@@ -77,6 +77,7 @@ typedef struct dhcp_client_t_
   dhcp_client_fwd_addresses_t installed;
   /* have local Addresses and default route been installed */
   u8 addresses_installed;
+  u8 request_sent; /* Retry attempts can fail before enqueue. */
 
   ip4_address_t *domain_server_address;	/* option 6 */
   u32 lease_renewal_interval;	/* option 51 */

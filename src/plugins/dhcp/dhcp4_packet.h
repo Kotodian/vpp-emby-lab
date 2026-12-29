@@ -39,7 +39,7 @@ typedef struct
   u8 boot_filename[128];
   ip4_address_t magic_cookie;
   dhcp_option_t options[0];
-} dhcp_header_t;
+} __clib_packed dhcp_header_t;
 
 extern u8 *format_dhcp_header (u8 * s, va_list * args);
 

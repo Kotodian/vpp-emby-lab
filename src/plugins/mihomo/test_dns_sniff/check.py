@@ -5,7 +5,7 @@
 PYTHONPATH=src/vpp-api/python python3 -B src/plugins/mihomo/test_dns_sniff/check.py \
     build-root/build-dsqa5 /path/to/mihomod /path/to/xray /path/to/work
 
-The VPP build must include acl, sfdp_services, dpdk, http, tlsopenssl, mihomo,
+The VPP build must include acl, sfdp_services, dpdk, http, tlspicotls, mihomo,
 mihomo_dns, mihomo_session and mihomo_vless. All VPP traffic stays on PG.
 The Xray peer uses loopback only.
 """

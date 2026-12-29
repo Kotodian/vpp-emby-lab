@@ -31,7 +31,7 @@ enum mihomo_dns_transport : u8
     Port zero selects 53, 853 or 443. Encrypted transports require a
     certificate hostname. DoH negotiates HTTP/2 or HTTP/1.1. DoH3 uses HTTP/3.
     Both require the http plugin and default to POST /dns-query.
-    Load tlsopenssl for DoT and DoH, quic and quic_quicly for DoQ and DoH3.
+    Load tlspicotls for DoT and DoH, quic and quic_quicly for DoQ and DoH3.
     Configure trusted roots for the corresponding TLS engine. */
 autoreply define mihomo_dns_upstream
 {

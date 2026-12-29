@@ -256,7 +256,7 @@ attach_direct (void)
     .connections = PROBE_LIMIT,
     .half_opens = PROBE_LIMIT,
     .streams = PROBE_LIMIT,
-    .crypto_engine = CRYPTO_ENGINE_OPENSSL,
+    .crypto_engine = CRYPTO_ENGINE_PICOTLS,
   };
   if (transport_reserve_client (TRANSPORT_PROTO_HTTP, &capacity))
     return VNET_API_ERROR_UNSUPPORTED;
@@ -423,7 +423,7 @@ dispatch (probe_t *p)
       ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
 					  sizeof (transport_endpt_crypto_cfg_t));
       transport_endpt_crypto_cfg_t *c = &ext->crypto;
-      c->crypto_engine = CRYPTO_ENGINE_OPENSSL;
+      c->crypto_engine = CRYPTO_ENGINE_PICOTLS;
       c->tls_profile_index = ~0;
       c->verify_cfg = TLS_VERIFY_F_PEER | TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT;
       c->alpn_protos[0] = TLS_ALPN_PROTO_HTTP_1_1;

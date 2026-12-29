@@ -8,7 +8,7 @@ features:
   - Pin live mapping slots across workers and quarantine revoked leases until expiry
   - Resolve IPv4 A records via VPP Session in table 0 (enable Session first)
   - UDP with TCP retry on truncation, or persistent TCP
-  - DoT and DoH over HTTP/2 or HTTP/1.1 with tlsopenssl, DoQ and DoH3 with quic and quic_quicly
+  - DoT and DoH over HTTP/2 or HTTP/1.1 with tlspicotls, DoQ and DoH3 with quic and quic_quicly
   - HTTPS POST via the http plugin, with DNS TTL adjusted for HTTP Age
   - Verify encrypted upstream identity against the configured hostname and engine trust store
   - Share one bounded worker cache across eight isolated resolver groups keyed by ID and name

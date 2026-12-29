@@ -19,7 +19,7 @@ mihomo_dns_init (vlib_main_t *vm)
   dm->fakeip_route = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_route");
 
   bool http = vlib_get_plugin_symbol ("http_plugin.so", "vlib_plugin_registration");
-  bool tls = vlib_get_plugin_symbol ("tlsopenssl_plugin.so", "vlib_plugin_registration");
+  bool tls = vlib_get_plugin_symbol ("tlspicotls_plugin.so", "vlib_plugin_registration");
   bool quic = vlib_get_plugin_symbol ("quic_plugin.so", "vlib_plugin_registration") &&
 	      vlib_get_plugin_symbol ("quic_quicly_plugin.so", "vlib_plugin_registration");
   dm->transport_supported[DNS_UPSTREAM_UDP] = true;

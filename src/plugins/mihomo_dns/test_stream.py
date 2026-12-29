@@ -482,7 +482,7 @@ buffers {{ page-size 4K }}
 plugins {{ path {plugins}:{build}/dns-test-plugins plugin default {{ disable }}
           plugin mihomo_dns_test_plugin.so {{ enable }}
           plugin dpdk_plugin.so {{ enable }} plugin http_plugin.so {{ enable }}
-          plugin tlsopenssl_plugin.so {{ enable }} plugin mihomo_dns_plugin.so {{ enable }}
+          plugin tlspicotls_plugin.so {{ enable }} plugin mihomo_dns_plugin.so {{ enable }}
           plugin quic_plugin.so {{ enable }} plugin quic_quicly_plugin.so {{ enable }} }}
 dpdk {{ no-pci no-vmbus no-hugetlb file-prefix {root.name} }}
 tls {{ ca-cert-path {ca} }}

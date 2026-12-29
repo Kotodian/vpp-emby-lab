@@ -427,9 +427,7 @@ dial (exchange_t *x)
       ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
 					  sizeof (transport_endpt_crypto_cfg_t));
       transport_endpt_crypto_cfg_t *c = &ext->crypto;
-      c->crypto_engine = ep->transport == DNS_UPSTREAM_DOQ || ep->transport == DNS_UPSTREAM_DOH3 ?
-			   CRYPTO_ENGINE_PICOTLS :
-			   CRYPTO_ENGINE_OPENSSL;
+      c->crypto_engine = CRYPTO_ENGINE_PICOTLS;
       c->tls_profile_index = ~0;
       c->verify_cfg = TLS_VERIFY_F_PEER | TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT;
       clib_memcpy (c->hostname, ep->hostname, sizeof (ep->hostname));

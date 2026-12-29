@@ -69,7 +69,7 @@ if __name__ == "__main__":
         check_config,
         extra_plugins=" ".join(
             f"plugin {name}_plugin.so {{ enable }}"
-            for name in ("http", "tlsopenssl", "mihomo_session", "mihomo_vless")
+            for name in ("http", "tlspicotls", "mihomo_session", "mihomo_vless")
         ),
         description=__doc__,
     )

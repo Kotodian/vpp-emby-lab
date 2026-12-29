@@ -314,8 +314,8 @@ dial (u32 id)
   transport_endpt_ext_cfg_t *ext = session_endpoint_add_ext_cfg (
     &a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO, sizeof (transport_endpt_crypto_cfg_t));
   transport_endpt_crypto_cfg_t *c = &ext->crypto;
-  c->crypto_engine = CRYPTO_ENGINE_OPENSSL;
-  /* Zero selects the configured OpenSSL CA store and no client key. */
+  c->crypto_engine = CRYPTO_ENGINE_PICOTLS;
+  /* Use the configured trust store without a client key. */
   c->tls_profile_index = ~0;
   c->verify_cfg = TLS_VERIFY_F_PEER | TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT;
   c->alpn_protos[0] = TLS_ALPN_PROTO_HTTP_2;
@@ -530,7 +530,7 @@ mihomo_xhttp_attach (void)
     .connections = XH_PARENTS,
     .half_opens = XH_FLOWS,
     .streams = 2 * XH_FLOWS + XH_BATCH,
-    .crypto_engine = CRYPTO_ENGINE_OPENSSL,
+    .crypto_engine = CRYPTO_ENGINE_PICOTLS,
   };
   int rv = transport_reserve_client (TRANSPORT_PROTO_HTTP, &capacity);
   if (rv)
@@ -542,7 +542,7 @@ mihomo_xhttp_attach (void)
     [APP_OPTIONS_PREALLOC_FIFO_PAIRS] = pairs,
     [APP_OPTIONS_RX_FIFO_SIZE] = XH_FIFO,
     [APP_OPTIONS_TX_FIFO_SIZE] = XH_FIFO,
-    [APP_OPTIONS_TLS_ENGINE] = CRYPTO_ENGINE_OPENSSL,
+    [APP_OPTIONS_TLS_ENGINE] = CRYPTO_ENGINE_PICOTLS,
   };
   vnet_app_attach_args_t a = { .api_client_index = ~0,
 			       .name = format (0, "mihomo-xhttp"),

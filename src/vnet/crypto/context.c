@@ -300,15 +300,17 @@ vnet_crypto_ctx_alloc (const vnet_crypto_ctx_layout_t *kl)
   tmpl.total_data_sz = key_data_base + kl->total_key_data_size;
   key_sz = sizeof (*ctx) + tmpl.total_data_sz;
 
+  ctx = clib_mem_alloc_aligned (key_sz, alignof (vnet_crypto_ctx_t));
+  clib_memset_u8 (ctx, 0, key_sz);
+  *ctx = tmpl;
+
+  /* A concurrent pool_get can move the vector. Publish the initialized
+   * context and compute its index while the slot is still stable. */
   CLIB_SPINLOCK_LOCK (cm->ctx_pool_lock);
   pool_get (cm->ctxs, ctxp);
+  ctx->index = ctxp - cm->ctxs;
+  *ctxp = ctx;
   CLIB_SPINLOCK_UNLOCK (cm->ctx_pool_lock);
-
-  ctx = clib_mem_alloc_aligned (key_sz, alignof (vnet_crypto_ctx_t));
-  ctxp[0] = ctx;
-  clib_memset_u8 (ctx, 0, key_sz);
-  tmpl.index = ctxp - cm->ctxs;
-  *ctx = tmpl;
 
   return ctx;
 }

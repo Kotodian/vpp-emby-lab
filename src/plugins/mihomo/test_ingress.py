@@ -95,12 +95,25 @@ def check(api, workers, capacity):
         "ip", "rule", "add", "pref", "5100", "fwmark", "0x100/0x100", "table", "101"
     )
     with ExitStack() as stack:
-        groups = []
-        for service in ("tailscaled", "magpie"):
-            group = Path("/sys/fs/cgroup") / f"vpp-{os.getpid()}-{service}"
+        root = Path("/sys/fs/cgroup")
+        # Mirror systemd system and user units without touching live slices.
+        prefix = f"vpp-{os.getpid()}"
+
+        def subgroup(parent, name):
+            group = parent / name
             group.mkdir()
             stack.callback(group.rmdir)
-            groups.append(group)
+            return group
+
+        system = subgroup(root, f"{prefix}-system.slice")
+        apps = subgroup(root, f"{prefix}-user.slice")
+        for name in ("user-1000.slice", "user@1000.service", "app.slice"):
+            apps = subgroup(apps, name)
+        groups = [
+            subgroup(system, "tailscaled.service"),
+            subgroup(apps, "magpie.service"),
+        ]
+        sibling = subgroup(apps, "ordinary.service")
         existing = [stack.enter_context(service_socket(group)) for group in groups]
         for sock in existing:
             sock.send(b"before")
@@ -113,8 +126,8 @@ def check(api, workers, capacity):
 table ip vpp_ingress {{
   chain output {{
     type route hook output priority mangle; policy accept;
-    socket cgroupv2 level 1 "{groups[0].name}" counter return
-    socket cgroupv2 level 1 "{groups[1].name}" counter return
+    socket cgroupv2 level 2 "{groups[0].relative_to(root)}" counter return
+    socket cgroupv2 level 5 "{groups[1].relative_to(root)}" counter return
     meta mark set meta mark | 0x100
   }}
 }}
@@ -128,22 +141,25 @@ table ip vpp_ingress {{
             with service_socket(group) as sock:
                 sock.send(b"reconnected")
         verify(6, 0)
+        with service_socket(sibling) as sock:
+            sock.send(b"ordinary")
+        verify(6, 1)
         rules = command("nft", "list", "chain", "ip", "vpp_ingress", "output")
         assert rules.count("counter packets 2 ") == 2, rules
 
         send_udp(53, QUERY)
-        verify(6, 1)
-        send_udp()
         verify(6, 2)
+        send_udp()
+        verify(6, 3)
         with socket.socket() as tcp:
             tcp.setblocking(False)
             assert tcp.connect_ex((DESTINATION, 443)) == errno.EINPROGRESS
-        verify(6, 3)
+        verify(6, 4)
     command("ip", "rule", "del", "pref", "5100")
     command("ip", "route", "flush", "table", "101")
     assert command("ip", "route", "show", "default") == before
     send_udp()
-    verify(7, 3)
+    verify(7, 4)
 
 
 if __name__ == "__main__":

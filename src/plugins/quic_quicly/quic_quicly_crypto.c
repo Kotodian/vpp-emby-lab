@@ -1329,13 +1329,13 @@ ptls_aead_algorithm_t quic_quicly_crypto_aes256gcm = {
 };
 
 ptls_cipher_suite_t quic_quicly_crypto_aes128gcmsha256 = {
-  PTLS_CIPHER_SUITE_AES_128_GCM_SHA256, &quic_quicly_crypto_aes128gcm,
-  &ptls_openssl_sha256
+  PTLS_CIPHER_SUITE_AES_128_GCM_SHA256, &quic_quicly_crypto_aes128gcm, &ptls_openssl_sha256,
+  PTLS_CIPHER_SUITE_NAME_AES_128_GCM_SHA256
 };
 
 ptls_cipher_suite_t quic_quicly_crypto_aes256gcmsha384 = {
-  PTLS_CIPHER_SUITE_AES_256_GCM_SHA384, &quic_quicly_crypto_aes256gcm,
-  &ptls_openssl_sha384
+  PTLS_CIPHER_SUITE_AES_256_GCM_SHA384, &quic_quicly_crypto_aes256gcm, &ptls_openssl_sha384,
+  PTLS_CIPHER_SUITE_NAME_AES_256_GCM_SHA384
 };
 
 ptls_cipher_suite_t *quic_quicly_crypto_cipher_suites[] = {

@@ -14,6 +14,7 @@ func init() {
 		TlsProfileNegotiatedParamsTest, TlsProfileNegotiatedVersionTest, TlsProfileX25519EcdsaTest)
 	RegisterQuicSuite("QuicSuiteTlsProfile", QuicTlsProfileNegotiatedParamsTest,
 		QuicTlsProfileCipherFilterTest, QuicTlsProfileGroupRestrictionTest)
+	RegisterVethStartupTests(QuicVppCryptoCipherTest)
 }
 
 // Create profile with minimal config (cipher-list only)
@@ -439,6 +440,32 @@ func QuicTlsProfileNegotiatedParamsTest(s *QuicSuite) {
 			}
 		}
 	}
+}
+
+func QuicVppCryptoCipherTest(s *VethsSuite) {
+	var config Stanza
+	config.NewStanza("quic").Append("enable-vnet-crypto").Close()
+	s.SetupTest(config)
+
+	server := s.Containers.ServerVpp.VppInstance
+	client := s.Containers.ClientVpp.VppInstance
+	AssertEmpty(server.Vppctl("quic set crypto api vpp"))
+	AssertEmpty(client.Vppctl("quic set crypto api vpp"))
+	ip := s.Interfaces.Server.Ip4AddressString()
+	first := "quic://" + JoinHostPort(ip, s.Ports.Port1)
+	second := "quic://" + JoinHostPort(ip, s.Ports.Port2)
+	AssertContains(server.Vppctl("test tls server alpn-proto1 3 uri "+first), "server started")
+	AssertContains(server.Vppctl("app crypto add tls-profile app test_tls_server ciphersuites TLS_AES_128_GCM_SHA256"), "profile 0")
+	AssertContains(server.Vppctl("test tls server alpn-proto1 3 profile-index 0 uri "+second), "server started")
+
+	// Both peers prefer AES-256 by default. The second listener only offers AES-128.
+	check := func(uri, cipher string) {
+		o := client.Vppctl("test tls client alpn-proto1 3 uri " + uri)
+		AssertContains(o, "ALPN selected: h3")
+		AssertContains(o, "Cipher: "+cipher)
+	}
+	check(first, "TLS_AES_256_GCM_SHA384")
+	check(second, "TLS_AES_128_GCM_SHA256")
 }
 
 // QuicTlsProfileCipherFilterTest verifies that a QUIC TLS profile with a

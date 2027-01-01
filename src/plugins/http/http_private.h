@@ -12,6 +12,7 @@
 #include <vnet/session/session.h>
 #include <vnet/session/transport.h>
 #include <http/http.h>
+#include <http/http_access_log.h>
 #include <http/http_buffer.h>
 #include <http/http_stats.h>
 #include <http/http1/chunked.h>
@@ -88,6 +89,12 @@ http_req_state_is_udp_tunnel (http_req_state_t state)
   return state == HTTP_REQ_STATE_UDP_TUNNEL || state == HTTP_REQ_STATE_UDP_TUNNEL_DRAFT03;
 }
 
+static_always_inline bool
+http_req_state_is_tunnel (http_req_state_t state)
+{
+  return state == HTTP_REQ_STATE_TUNNEL || http_req_state_is_udp_tunnel (state);
+}
+
 #define foreach_http_req_flags                                                                     \
   _ (APP_CLOSED, "app-closed")                                                                     \
   _ (SHUTDOWN_TUNNEL, "shutdown-tunnel")                                                           \
@@ -119,7 +126,8 @@ http_req_state_is_udp_tunnel (http_req_state_t state)
   _ (AS_RX_FIFO_BLOCKED, "as-rx-fifo-blocked")                                                     \
   _ (TX_WINDOW_BLOCKED, "tx-window-blocked")                                                       \
   _ (RX_BODY_PENDING, "rx-body-pending")                                                           \
-  _ (TX_BODY_PENDING, "tx-body-pending")
+  _ (TX_BODY_PENDING, "tx-body-pending")                                                           \
+  _ (H2_TUNNEL_CLOSE_PENDING, "h2-tunnel-close-pending")
 
 typedef enum http_req_flags_bit_
 {
@@ -428,9 +436,18 @@ typedef struct
   u32 refcnt;
   u32 tcp_connect_rx_deq_threshold;
   http_endpt_cfg_flags_t endpt_flags;
+  session_handle_t app_listener_handle;
   u8 *app_name;
   u8 *h3_alt_svc_port;
 } http_listener_metadata_t;
+
+/* Pending datagram lengths stay local to the logged request. */
+typedef struct
+{
+  u32 udp_rx_staged_bytes;
+  u32 udp_tx_payload_len;
+  http_access_log_record_t record;
+} http_access_log_t;
 
 typedef enum : u8
 {
@@ -530,6 +547,9 @@ typedef struct http_ctx_
 #define hr_hc_index	     c_http_ctx_id.hc_index
 #define hr_req_handle	     connection.c_index
 
+  /* HTTP/3 connection list head or pending request link. */
+  clib_llist_anchor_t access_log_requests;
+
   union
   {
     struct
@@ -555,6 +575,8 @@ typedef struct http_ctx_
 #define hc_listener_metadata  listener_data.metadata
 #define hl_metadata_by_thread listener_data.metadata_by_thread
 #define hc_h3_alt_svc_port    listener_data.metadata->h3_alt_svc_port
+      u64 access_log_connection_id;
+      u64 access_log_request_id;
       http_conn_settings_t peer_settings;
       http_conn_settings_t settings;
       union
@@ -616,6 +638,8 @@ typedef struct http_ctx_
       u16 target_query_len;
       u8 *target;
       http_field_line_t *headers;
+      http_access_log_t *access_log;
+      f64 access_log_start_time;
       /* Receive state for ordinary HTTP messages and capsule tunnels. */
       union
       {
@@ -688,6 +712,13 @@ typedef struct http_ctx_
     };
   };
 } http_ctx_t;
+
+static_always_inline bool
+http_access_log_is_enabled (const http_ctx_t *hc)
+{
+  return (hc->flags & HTTP_CONN_F_IS_SERVER) &&
+	 (hc->hc_listener_metadata->endpt_flags & HTTP_ENDPT_CFG_F_ACCESS_LOG);
+}
 
 static_always_inline void
 http_conn_stat_inc_for_ctx (const http_ctx_t *hc, http_conn_stat_t stat)
@@ -838,6 +869,7 @@ typedef struct http_main_
   u64 first_seg_size;
   u64 add_seg_size;
   u32 fifo_size;
+  u32 access_log_backlog_limit; /* queued collector chunks per worker */
 
   /* http/1 */
   u32 h1_max_header_list_size;
@@ -896,7 +928,7 @@ typedef http_sm_result_t (*http_sm_handler) (http_ctx_t *hc, http_ctx_t *req,
 #define expect_char(c)                                                                             \
   if (*p++ != (c))                                                                                 \
     {                                                                                              \
-      clib_warning ("unexpected character");                                                       \
+      HTTP_DBG_DETAIL ("unexpected character");                                                    \
       return -1;                                                                                   \
     }
 
@@ -905,7 +937,7 @@ typedef http_sm_result_t (*http_sm_handler) (http_ctx_t *hc, http_ctx_t *req,
     {                                                                                              \
       if (!isdigit (*p))                                                                           \
 	{                                                                                          \
-	  clib_warning ("expected digit");                                                         \
+	  HTTP_DBG_DETAIL ("expected digit");                                                      \
 	  return -1;                                                                               \
 	}                                                                                          \
       (val) += (mul) * (*p++ - '0');                                                               \
@@ -929,6 +961,25 @@ http_worker_get_stats (clib_thread_index_t thread_index)
 {
   return &http_worker_get (thread_index)->stats;
 }
+
+/* Log worker-pool indices as decimal thread:index pairs. A missing index prints as '-'. */
+static inline u8 *__clib_va_args ("u32, u32") format_http_ctx_index (u8 *s, va_list *va)
+{
+  u32 thread_index = va_arg (*va, u32);
+  u32 index = va_arg (*va, u32);
+
+  if (index == SESSION_INVALID_INDEX)
+    return format (s, "-");
+  return format (s, "%u:%u", thread_index, index);
+}
+
+#define HTTP_CTX_INDEX_FMT_ARGS(_thread, _index)                                                   \
+  format_http_ctx_index, (u32) (_thread), (u32) (_index)
+#define HTTP_CTX_FMT_ARGS(_ctx)                                                                    \
+  HTTP_CTX_INDEX_FMT_ARGS ((_ctx)->c_thread_index, (_ctx)->hc_hc_index)
+#define HTTP_REQ_FMT_ARGS(_req)                                                                    \
+  HTTP_CTX_INDEX_FMT_ARGS ((_req)->c_thread_index,                                                 \
+			   ((http_req_handle_t) (_req)->hr_req_handle).req_index)
 
 u8 *format_http_req_state (u8 *s, va_list *va);
 u8 *format_http_conn_state (u8 *s, va_list *args);
@@ -1093,6 +1144,54 @@ http_body_stat_add (const http_ctx_t *hc, http_stat_direction_t direction, http_
 }
 
 static_always_inline void
+http_access_log_body_bytes_add (http_ctx_t *req, http_stat_direction_t direction, u32 bytes)
+{
+  if (PREDICT_FALSE (req->access_log != 0))
+    {
+      http_access_log_record_t *record = &req->access_log->record;
+      if (record->flags & HTTP_ACCESS_LOG_F_UDP_PAYLOAD_UNAVAILABLE)
+	return;
+      if (direction == HTTP_STAT_RECEIVED)
+	record->request_body_bytes += bytes;
+      else
+	record->response_body_bytes += bytes;
+    }
+}
+
+static_always_inline void
+http_access_log_set_udp_format (http_ctx_t *req, bool draft03)
+{
+  if (PREDICT_FALSE (req->access_log != 0))
+    req->access_log->record.flags |=
+      draft03 ? HTTP_ACCESS_LOG_F_UDP_CAPSULE_DRAFT03 : HTTP_ACCESS_LOG_F_UDP_CAPSULE_RFC9297;
+}
+
+static_always_inline void
+http_access_log_accept_tunnel (http_ctx_t *req, http_req_state_t state)
+{
+  if (PREDICT_FALSE (req->access_log != 0) && state == HTTP_REQ_STATE_TUNNEL &&
+      (req->access_log->record.flags & HTTP_ACCESS_LOG_F_UDP_CAPSULE_FORMAT))
+    req->access_log->record.flags |= HTTP_ACCESS_LOG_F_UDP_PAYLOAD_UNAVAILABLE;
+}
+
+static_always_inline void
+http_body_bytes_add (const http_ctx_t *hc, http_ctx_t *req, http_stat_direction_t direction,
+		     u32 bytes)
+{
+  http_body_stat_add (hc, direction, HTTP_BODY_STAT_BYTES, bytes);
+  http_access_log_body_bytes_add (req, direction, bytes);
+}
+
+static_always_inline void
+http_access_log_response_end (http_ctx_t *req, bool aborted)
+{
+  if (PREDICT_FALSE (req->access_log != 0))
+    http_access_log_finish (req, aborted || !req->access_log->record.status_code ?
+				   HTTP_ACCESS_LOG_OUTCOME_ABORTED :
+				   HTTP_ACCESS_LOG_OUTCOME_COMPLETED);
+}
+
+static_always_inline void
 http_body_start_rx (http_ctx_t *req)
 {
   if (!(req->req_flags & HTTP_REQ_F_IS_TUNNEL) &&
@@ -1190,8 +1289,8 @@ void http_half_close_transport_stream (http_ctx_t *stream);
 always_inline void
 http_req_state_change (http_ctx_t *req, http_req_state_t state)
 {
-  HTTP_DBG (1, "changing http req state: %U -> %U", format_http_req_state,
-	    req->state, format_http_req_state, state);
+  HTTP_DBG_LIFECYCLE ("req=%U changing http req state: %U -> %U", HTTP_REQ_FMT_ARGS (req),
+		      format_http_req_state, req->req_state, format_http_req_state, state);
   ASSERT (req->req_state != HTTP_REQ_STATE_TUNNEL);
   req->req_state = state;
 }
@@ -1380,7 +1479,7 @@ http_parse_content_length (http_ctx_t *req, u8 *rx_buf)
   field_line = vec_elt_at_index (req->headers, req->content_len_header_index);
   if (!field_line->value_len)
     {
-      HTTP_DBG (1, "empty content-length value");
+      HTTP_DBG_DETAIL ("empty content-length value");
       return -1;
     }
   p = rx_buf + req->headers_offset + field_line->value_offset;
@@ -1389,14 +1488,14 @@ http_parse_content_length (http_ctx_t *req, u8 *rx_buf)
       /* check for digit */
       if (!isdigit (*p))
 	{
-	  HTTP_DBG (1, "expected digit");
+	  HTTP_DBG_DETAIL ("expected digit");
 	  return -1;
 	}
       digit = *p - '0';
       /* check for overflow before multiplication */
       if (body_len > (CLIB_U64_MAX - digit) / 10)
 	{
-	  HTTP_DBG (1, "content-length value too big number, overflow");
+	  HTTP_DBG_DETAIL ("content-length value too big number, overflow");
 	  return -1;
 	}
       body_len = body_len * 10 + digit;
@@ -2041,12 +2140,12 @@ http_conn_prepare_request (http_ctx_t *hc, http_ctx_t *req, u8 is_stream)
   session_t *as, *asl, *asp;
   int rv;
 
-  HTTP_DBG (1, "hc [%u]%x req %x", hc->c_thread_index, hc->hc_hc_index,
-	    req->hr_req_handle);
+  HTTP_DBG_LIFECYCLE ("transport=%U req=%U preparing request", HTTP_CTX_FMT_ARGS (hc),
+		      HTTP_REQ_FMT_ARGS (req));
 
   /* allocate app session and initialize */
   as = session_alloc (hc->c_thread_index);
-  HTTP_DBG (1, "allocated session 0x%lx", session_handle (as));
+  HTTP_DBG_LIFECYCLE ("allocated session 0x%lx", session_handle (as));
   req->c_s_index = as->session_index;
   as->connection_index = req->hr_req_handle;
   as->session_state = SESSION_STATE_ACCEPTING;
@@ -2075,7 +2174,7 @@ http_conn_prepare_request (http_ctx_t *hc, http_ctx_t *req, u8 is_stream)
   /* initialize session FIFOs; the caller decides when to notify the app */
   if ((rv = app_worker_init_accepted (as)))
     {
-      HTTP_DBG (1, "failed to allocate fifos");
+      HTTP_DBG_LIFECYCLE ("failed to allocate fifos");
       req->c_s_index = SESSION_INVALID_INDEX;
       session_free (as);
       return rv;
@@ -2111,7 +2210,7 @@ http_conn_accept_request (http_ctx_t *hc, http_ctx_t *req, u8 is_stream)
 
   if ((rv = http_conn_notify_accept (req)))
     {
-      HTTP_DBG (1, "app accept returned");
+      HTTP_DBG_LIFECYCLE ("app accept returned");
       as = session_get (req->c_s_index, req->c_thread_index);
       if (!is_stream)
 	hc->hc_pa_session_handle = as->listener_handle;
@@ -2142,7 +2241,7 @@ http_conn_established (http_ctx_t *hc, http_ctx_t *req, u32 parent_app_api_ctx)
   app_wrk = app_worker_get_if_valid (hc->hc_pa_wrk_index);
   if (!app_wrk || (ho_flags & HTTP_CONN_F_NO_APP_SESSION))
     {
-      HTTP_DBG (1, "no app worker");
+      HTTP_DBG_LIFECYCLE ("no app worker");
       req->c_s_index = SESSION_INVALID_INDEX;
       http_conn_stat_inc_for_ctx (hc, HTTP_CONN_STAT_SETUP_FAILED_APP);
       return -1;
@@ -2150,7 +2249,7 @@ http_conn_established (http_ctx_t *hc, http_ctx_t *req, u32 parent_app_api_ctx)
 
   /* allocate app session and initialize */
   as = session_alloc (hc->c_thread_index);
-  HTTP_DBG (1, "allocated session 0x%lx", session_handle (as));
+  HTTP_DBG_LIFECYCLE ("allocated session 0x%lx", session_handle (as));
   req->c_s_index = as->session_index;
   as->app_wrk_index = hc->hc_pa_wrk_index;
   as->connection_index = req->hr_req_handle;
@@ -2164,7 +2263,7 @@ http_conn_established (http_ctx_t *hc, http_ctx_t *req, u32 parent_app_api_ctx)
   /* init session fifos and notify app */
   if ((rv = app_worker_init_connected (app_wrk, as)))
     {
-      HTTP_DBG (1, "failed to allocate fifos");
+      HTTP_DBG_LIFECYCLE ("failed to allocate fifos");
       session_free (as);
       req->c_s_index = SESSION_INVALID_INDEX;
       http_conn_stat_inc_for_ctx (hc, HTTP_CONN_STAT_SETUP_FAILED_APP);

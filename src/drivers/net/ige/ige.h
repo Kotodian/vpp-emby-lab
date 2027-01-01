@@ -151,20 +151,28 @@ typedef enum
 {
   IGE_PHY_TYPE_UNKNOWN = 0,
   IGE_PHY_TYPE_I210_INTERNAL,
+  IGE_PHY_TYPE_I350_INTERNAL,
   IGE_PHY_TYPE_GPY211,
 } __clib_packed ige_phy_type_t;
 
 typedef enum
 {
+  IGE_DEV_TYPE_I210,
   IGE_DEV_TYPE_I211,
   IGE_DEV_TYPE_I225,
   IGE_DEV_TYPE_I226,
+  IGE_DEV_TYPE_I350,
 } __clib_packed ige_dev_type_t;
 
 typedef struct
 {
   ige_phy_type_t phy_type;
+  u8 n_queues;
+  u8 phy_addr;
   u8 supports_2_5g : 1;
+  u8 check_link_mode : 1;
+  u128 pmd_supported;
+  u128 pmd_supported_half_duplex;
 } ige_dev_config_t;
 
 typedef struct
@@ -174,6 +182,7 @@ typedef struct
   u8 avail_txq_bmp;
   ige_phy_type_t phy_type;
   ige_dev_config_t config;
+  ige_reg_sw_fw_sync_t sw_phy_sm, fw_phy_sm; /* PHY semaphore of this function */
 } ige_device_t;
 
 #define IGE_RSS_KEY_SIZE 40
@@ -235,6 +244,7 @@ format_function_t format_ige_reg_write __clib_va_args ("u32, u32");
 format_function_t format_ige_reg_read __clib_va_args ("u32, u32");
 format_function_t format_ige_reg_diff __clib_va_args ("u32, u32, u32");
 styled_format_fn_t styled_format_ige_port_status;
+vnet_dev_port_op_with_ptr_t ige_port_get_eth_link_info;
 format_function_t format_ige_rx_desc __clib_va_args ("const ige_rx_desc_t *");
 format_function_t
   format_ige_rx_trace __clib_va_args ("vlib_main_t *, vlib_node_t *, ige_rx_trace_t *");

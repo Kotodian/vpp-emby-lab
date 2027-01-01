@@ -184,7 +184,7 @@ jobs:
       CCACHE_DIR: /scratch/ccache/${{ matrix.os }}-${{ matrix.executor_arch }}
       BUILD_TYPE: ${{ matrix.build_type }}
       MAKE_PARALLEL_JOBS: 16
-      TEST_JOBS: 4
+      TEST_JOBS: 6
       TEST_RETRIES: 3
       MAKE_TEST_OS: ${{ matrix.os == 'ubuntu2404' && 'ubuntu-24.04' || 'ubuntu-26.04'  }}
       MAKE_TEST_MULTIWORKER_OS: 'debian-12'
@@ -227,6 +227,20 @@ jobs:
           WORKSPACE: ${{ env.WORKSPACE }}
           GERRIT_BRANCH: ${{ env.GERRIT_BRANCH }}
           GERRIT_REFSPEC: ${{ env.GERRIT_REFSPEC }}
+          TUI_LINE: ${{ env.TUI_LINE }}
+
+      - name: Install VPP dependencies
+        # yamllint disable-line rule:line-length
+        uses: fdio/vpp/.github/actions/vpp-install-deps@be4c10d674fb302334b14c217d69f9cb18eb7785
+        with:
+          WORKSPACE: ${{ env.WORKSPACE }}
+          TUI_LINE: ${{ env.TUI_LINE }}
+
+      - name: Install VPP external dependencies
+        # yamllint disable-line rule:line-length
+        uses: fdio/vpp/.github/actions/vpp-install-ext-deps@be4c10d674fb302334b14c217d69f9cb18eb7785
+        with:
+          WORKSPACE: ${{ env.WORKSPACE }}
           TUI_LINE: ${{ env.TUI_LINE }}
 
       - name: Build VPP Packages

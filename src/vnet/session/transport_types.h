@@ -38,6 +38,7 @@ typedef enum transport_service_type_
  *        have fifos associated to them
  * SPLICED: Connection handed over to a tracker, e.g., hsi, that splices it to a
  *          peer connection. Transport state is no longer used
+ * TXF_NO_TUNE: Tx fifo is not autotuned, or can no longer grow
  */
 #define foreach_transport_connection_flag                                                          \
   _ (IS_TX_PACED, "tx_paced")                                                                      \
@@ -45,8 +46,9 @@ typedef enum transport_service_type_
   _ (DESCHED, "descheduled")                                                                       \
   _ (CLESS, "connectionless")                                                                      \
   _ (ERROR, "error")                                                                               \
-  _ (SPLICED, "spliced") \
-  _ (TX_PACER_WAIT, "tx-pacer-wait")
+  _ (SPLICED, "spliced")                                                                           \
+  _ (TX_PACER_WAIT, "tx-pacer-wait")                                                               \
+  _ (TXF_NO_TUNE, "txf_no_tune")
 
 typedef enum transport_connection_flags_bits_
 {
@@ -116,6 +118,7 @@ typedef struct _transport_connection
   u32 c_index;			    /**< Connection index in transport pool */
   clib_thread_index_t thread_index; /**< Worker-thread index */
   transport_connection_flags_t flags; /**< Transport specific flags */
+  u32 rx_tune; /**< Rx fifo autotuning epoch start, us (24 bits), and tail fifo block (8 bits) */
 
   /*fib_node_index_t rmt_fei;
      dpo_id_t rmt_dpo; */
@@ -163,6 +166,10 @@ typedef struct _transport_connection
 
 STATIC_ASSERT (STRUCT_OFFSET_OF (transport_connection_t, is_ip4) == TRANSPORT_CONN_ID_LEN,
 	       "update conn id len");
+#if !TRANSPORT_DEBUG
+STATIC_ASSERT (sizeof (transport_connection_t) == 128,
+	       "transport state of derived connections should start at 128");
+#endif
 STATIC_ASSERT (STRUCT_OFFSET_OF (transport_connection_t, s_index) == TRANSPORT_CONN_ID_AND_TYPE_LEN,
 	       "update conn id type len");
 
@@ -569,6 +576,7 @@ transport_endpt_ext_cfgs_get (transport_endpt_ext_cfgs_t *ext_cfgs,
 
 /* TLS_SERVER_NAME is get-only and returns a caller-owned vector without a
  * trailing NUL. A missing SNI hostname is returned as a NULL vector. */
+/* STREAM_ID is get-only and returns the wire stream ID in host byte order. */
 #define foreach_transport_attr_fields                                                              \
   _ (u64, next_output_node, NEXT_OUTPUT_NODE)                                                      \
   _ (u16, mss, MSS)                                                                                \
@@ -586,7 +594,8 @@ transport_endpt_ext_cfgs_get (transport_endpt_ext_cfgs_t *ext_cfgs,
   _ (transport_ao_key_id_t, ao_key_del, AO_KEY_DEL)                                                \
   _ (transport_ao_info_t, ao_info, AO_INFO)                                                        \
   _ (u8, min_ttl, MIN_TTL)                                                                         \
-  _ (u64, peer_app_proto_err_code, PEER_APP_PROTO_ERR_CODE)
+  _ (u64, peer_app_proto_err_code, PEER_APP_PROTO_ERR_CODE)                                        \
+  _ (u64, stream_id, STREAM_ID)
 
 typedef enum transport_endpt_attr_type_
 {

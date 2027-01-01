@@ -240,7 +240,8 @@ typedef enum
   _ (RX_READY, "rx-ready")                                                                         \
   _ (TPT_INIT_CLOSE, "transport-init-close")                                                       \
   _ (STREAM, "stream")                                                                             \
-  _ (BOUNDED_CONNECT, "bounded-connect")
+  _ (BOUNDED_CONNECT, "bounded-connect")                                                           \
+  _ (DIO_RX, "deferred-rx")
 
 typedef enum session_flags_bits_
 {

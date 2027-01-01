@@ -927,8 +927,10 @@ vls_unshare_session (vcl_locked_session_t * vls, vcl_worker_t * wrk)
 {
   vls_shared_data_t *vls_shd;
   int do_disconnect, pos;
+  svm_msg_q_t *vpp_evt_q;
   u32 n_subscribers;
   vcl_session_t *s;
+  u64 vpp_handle;
 
   if (vls->shared_data_index == ~0)
     return 0;
@@ -951,9 +953,9 @@ vls_unshare_session (vcl_locked_session_t * vls, vcl_worker_t * wrk)
     }
 
   /*
-   * Unsubscribe from share data and fifos
+   * Unsubscribe from share data and fifos, unless vpp may have freed the latter
    */
-  if (s->rx_fifo)
+  if (s->rx_fifo && vcl_session_is_open (s))
     {
       svm_fifo_del_subscriber (s->rx_fifo, wrk->vpp_wrk_index);
       svm_fifo_del_subscriber (s->tx_fifo, wrk->vpp_wrk_index);
@@ -965,6 +967,12 @@ vls_unshare_session (vcl_locked_session_t * vls, vcl_worker_t * wrk)
    */
   n_subscribers = vec_len (vls_shd->workers_subscribed);
   do_disconnect = s->session_state == VCL_STATE_LISTEN || !n_subscribers;
+  /* Cleanup frees sessions it doesn't disconnect, so keep what the owner update needs. None for
+   * sessions vpp is done with or cleaning up, as it may reuse their handles */
+  vpp_handle = s->vpp_handle;
+  vpp_evt_q = s->vpp_evt_q;
+  if (s->session_state == VCL_STATE_UPDATED || s->session_state == VCL_STATE_DETACHED)
+    vpp_evt_q = 0;
   vcl_session_cleanup (wrk, s, vcl_session_handle (s), do_disconnect);
 
   /*
@@ -993,8 +1001,8 @@ vls_unshare_session (vcl_locked_session_t * vls, vcl_worker_t * wrk)
    *  Check if we can change owner or close
    */
   vls_shd->owner_wrk_index = vls_shd->workers_subscribed[0];
-  if (s->vpp_evt_q)
-    vcl_send_session_worker_update (wrk, s, vls_shd->owner_wrk_index);
+  if (vpp_evt_q)
+    vcl_send_session_worker_update (wrk, vpp_evt_q, vpp_handle, vls_shd->owner_wrk_index);
 
   /* XXX is this still needed? */
   if (vec_len (vls_shd->workers_subscribed) > 1)
@@ -1061,8 +1069,9 @@ vls_share_session (vls_worker_t * vls_wrk, vcl_locked_session_t * vls)
       s->flags |= VCL_SESSION_F_LISTEN_NO_MQ;
       s->rx_fifo = s->tx_fifo = 0;
     }
-  else if (s->rx_fifo)
+  else if (s->rx_fifo && vcl_session_is_open (s))
     {
+      /* Not once vpp may have freed the fifos, as for unshares */
       vcl_session_share_fifos (s, s->rx_fifo, s->tx_fifo);
     }
 }

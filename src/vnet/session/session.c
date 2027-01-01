@@ -624,6 +624,82 @@ session_fifo_tuning_custom (session_t *s, svm_fifo_t *f, session_ft_action_t act
     }
 }
 
+/**
+ * Double fifo, up to its max size, unless its segment is under memory pressure
+ *
+ * @return new fifo size, 0 if it can't grow, or TRANSPORT_FIFO_AUTOTUNE_RETRY under memory pressure
+ */
+u32
+session_fifo_autotune_grow (svm_fifo_t *f)
+{
+  u32 size = svm_fifo_size (f), max_size;
+  segment_manager_t *sm;
+  fifo_segment_t *fs;
+  int pressure;
+
+  /* Smaller of the app's and the segment's max */
+  sm = segment_manager_get (segment_manager_handle_sm_index (f->segment_handle));
+  max_size = clib_min ((u64) sm->max_fifo_size, 1ULL << f->fs_hdr->max_log2_fifo_size);
+  if (size >= max_size)
+    return 0;
+
+  fs = segment_manager_get_segment_w_lock (
+    sm, segment_manager_handle_segment_index (f->segment_handle));
+  pressure = fifo_segment_get_mem_status (fs) != MEMORY_PRESSURE_NO_PRESSURE;
+  segment_manager_segment_reader_unlock (sm);
+  if (pressure)
+    return TRANSPORT_FIFO_AUTOTUNE_RETRY;
+
+  svm_fifo_set_size (f, clib_min ((u64) size << 1, max_size));
+  return svm_fifo_size (f) != size ? svm_fifo_size (f) : 0;
+}
+
+/**
+ * End rx fifo autotuning epoch, see @ref transport_rx_fifo_autotune
+ *
+ * After at least an rtt, double the fifo if more than half of it surely arrived per rtt and the app
+ * consumed past the epoch's start block. Only blocks after the first surely arrived, as tail may
+ * have started at its end. Start time is 24 bits of us, so a long epoch that ends just after a
+ * wrap, every 16s, may look short once.
+ */
+void
+session_rx_fifo_autotune_epoch (transport_connection_t *tc, svm_fifo_t *f, u32 tail, f64 now,
+				u32 rtt_us)
+{
+  u32 size, elapsed, now_us, n_blocks, head;
+  u8 block, start_block;
+
+  now_us = (u64) (now * 1e6) & SESSION_RX_TUNE_TIME_MASK;
+  elapsed = (now_us - (tc->rx_tune >> 8)) & SESSION_RX_TUNE_TIME_MASK;
+
+  size = svm_fifo_size (f);
+  block = session_rx_fifo_block (tail, size);
+  start_block = tc->rx_tune;
+  n_blocks = (u8) (block - start_block);
+
+  /* Bursts look fast, so at least an rtt, unless block indices could wrap */
+  if (elapsed < rtt_us && n_blocks < 128)
+    return;
+
+  tc->rx_tune = now_us << 8 | block;
+
+  if (!rtt_us || (u64) (n_blocks - 1) * session_rx_fifo_block_size (size) * rtt_us <=
+		   (u64) (size >> 1) * elapsed)
+    return;
+
+  /* App doesn't keep up if it didn't consume past the epoch's start block */
+  head = clib_atomic_load_acq_n (&f->shr->head);
+  if ((i8) (session_rx_fifo_block (head, size) - start_block) <= 0)
+    return;
+
+  size = session_fifo_autotune_grow (f);
+  if (!size || size == TRANSPORT_FIFO_AUTOTUNE_RETRY)
+    return;
+
+  /* Blocks are larger now, start from the current one */
+  tc->rx_tune = now_us << 8 | session_rx_fifo_block (tail, size);
+}
+
 void
 session_wrk_program_app_wrk_evts (session_worker_t *wrk, u32 app_wrk_index)
 {
@@ -1169,7 +1245,8 @@ session_migrate_accept (session_t *s)
   if (s->tx_fifo && svm_fifo_max_dequeue (s->tx_fifo))
     session_program_tx_io_evt (session_handle (s), SESSION_IO_EVT_TX);
 
-  if (s->flags & SESSION_F_RX_EVT)
+  /* Rx events before accept are dropped and the dgram that started the migration has none */
+  if ((s->flags & SESSION_F_RX_EVT) || (s->rx_fifo && svm_fifo_max_dequeue (s->rx_fifo)))
     session_program_rx_io_evt (session_handle (s));
 }
 
@@ -2351,6 +2428,7 @@ session_manager_main_enable (vlib_main_t *vm,
       wrk->evts_pending_main =
 	clib_llist_make_head (wrk->event_elts, evt_list);
       wrk->vm = vlib_get_main_by_index (i);
+      wrk->dio.max_segs = smm->dio_rx_max_segs;
       wrk->last_vlib_time = vlib_time_now (vm);
       wrk->last_vlib_us_time = wrk->last_vlib_time * CLIB_US_TIME_FREQ;
       wrk->timerfd = -1;
@@ -2594,6 +2672,7 @@ session_main_init (vlib_main_t * vm)
   smm->last_transport_proto_type = TRANSPORT_PROTO_FIRST_DYNAMIC - 1;
   smm->port_allocator_min_src_port = 1024;
   smm->port_allocator_max_src_port = 65535;
+  smm->dio_rx_max_segs = SESSION_DIO_RX_MAX_SEGS;
 
   /* default enable app socket api */
   (void) appns_sapi_enable_disable (1 /* is_enable */);

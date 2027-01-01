@@ -46,7 +46,11 @@ from log import (
     colorize,
     single_line_delim,
 )
-from discover_tests import discover_tests
+from discover_tests import (
+    discover_tests,
+    parameterized_family_names,
+    parameterized_variant_pattern,
+)
 import sanity_run_vpp
 from subprocess import check_output, CalledProcessError
 from util import (
@@ -243,6 +247,7 @@ class TestCaseWrapper(object):
                 descriptions,
             ),
         )
+        self.started_ns = time.monotonic_ns()
         self.child.start()
         self.start_time = time.time()
         self.last_test_temp_dir = None
@@ -549,7 +554,7 @@ def process_finished_testsuite(
     return stop_run
 
 
-def run_forked(testcase_suites):
+def run_forked(testcase_suites, attempt):
     # Schedule the longest-running suites first so the long pole starts
     # early. Suites with no recorded wall-time - new ones, or a missing
     # timings file - are treated as long too, and ties fall back to
@@ -814,6 +819,17 @@ def run_forked(testcase_suites):
                 finished_unread_testcases.add(finished_testcase)
                 finished_testcase.stdouterr_queue.put(None)
                 on_suite_finish(finished_testcase)
+                # Use the controller's timestamps. Child output is buffered
+                # and can reach the log long after the suite ran.
+                timing = {
+                    "suite": get_suite_key(finished_testcase.testcase_suite),
+                    "attempt": attempt,
+                    "started_ns": finished_testcase.started_ns,
+                    "finished_ns": time.monotonic_ns(),
+                    "success": finished_testcase.was_successful(),
+                    "cut_short": finished_testcase.result.cut_short,
+                }
+                print(f"TEST SUITE TIMING: {json.dumps(timing)}", file=sys.__stderr__)
                 if stop_run:
                     while testcase_suites:
                         results.append(TestResult(testcase_suites.pop(0)))
@@ -953,8 +969,8 @@ class FilterByTestOption:
                 fn_match = fnmatch.fnmatchcase(file_name, filter_file_name)
                 if not fn_match:
                     return False
-            if filter_class_name and not fnmatch.fnmatchcase(
-                class_name, filter_class_name
+            if filter_class_name and not _class_name_matches(
+                filter_class_name, file_name, class_name
             ):
                 return False
             if filter_func_name and not fnmatch.fnmatchcase(
@@ -1006,8 +1022,31 @@ class FilterByClassList:
 _GLOB_CHARS = set("*?[")
 
 
+def _class_name_matches(filter_class_name, file_name, class_name):
+    """Match a class filter selector against a test's file and class name.
+
+    An exact (glob-free) selector also matches the variants
+    parameterized.parameterized_class generates for the family (Foo
+    matches Foo_0, Foo_1, Foo_0_ip4, ...), so filtering by the family
+    name keeps selecting the whole family even though discovery skips
+    the base class itself. The alias applies only when the test's file
+    contains the family the selector names, so a family in one test
+    file does not alias anything in another, and an unrelated Foo and
+    Foo_256 name pair keeps its exact semantics. A variant-specific
+    selector like Foo_0 still matches exactly that variant, since no
+    class is named Foo_0_<digits> or Foo_0_ip4_<digits>.
+    """
+    if fnmatch.fnmatchcase(class_name, filter_class_name):
+        return True
+    if _GLOB_CHARS.intersection(filter_class_name):
+        return False
+    if (file_name, filter_class_name) not in parameterized_family_names:
+        return False
+    return bool(parameterized_variant_pattern(filter_class_name).fullmatch(class_name))
+
+
 def _selector_kind(raw):
-    """Classify one raw filter selector exactly as the matcher treats it."""
+    """Classify one raw filter selector by its text."""
     if raw in ("", "*"):
         return "all"
     if any(c in _GLOB_CHARS for c in raw):
@@ -1072,16 +1111,41 @@ def list_filtered_tests(config):
         one = FilterByTestOption([triple], skip_filters)
         sub_matched = [t for t in all_tests if one(*t)]
         raw = _split_raw_selectors(sub)
+        # a class selector naming a discovered parameterized family also
+        # matches the generated variants, so it is not just "exact". Look
+        # at the files the file selector can reach: an exact name reaches
+        # one file, a glob or an omitted selector reaches many.
+        class_kind = _selector_kind(raw[1])
+        if class_kind == "exact":
+            reachable = parameterized_family_names
+            if triple[0] is not None:
+                reachable = {
+                    (f, n)
+                    for (f, n) in parameterized_family_names
+                    if fnmatch.fnmatchcase(f, triple[0])
+                }
+            if any(n == triple[1] for (_, n) in reachable):
+                class_kind = "family"
         levels = (
-            ("file    ", raw[0], sorted({t[0] for t in sub_matched})),
-            ("class   ", raw[1], sorted({t[1] for t in sub_matched})),
-            ("function", raw[2], sorted({t[2] for t in sub_matched})),
+            (
+                "file    ",
+                raw[0],
+                sorted({t[0] for t in sub_matched}),
+                _selector_kind(raw[0]),
+            ),
+            ("class   ", raw[1], sorted({t[1] for t in sub_matched}), class_kind),
+            (
+                "function",
+                raw[2],
+                sorted({t[2] for t in sub_matched}),
+                _selector_kind(raw[2]),
+            ),
         )
         print(f"sub-filter {i}: {sub!r}")
-        for label, sel, vals in levels:
+        for label, sel, vals, kind in levels:
             shown = ", ".join(vals[:8]) + (" ..." if len(vals) > 8 else "")
             print(
-                f"  {label} {sel or '(omitted)':<18} [{_selector_kind(sel):<8}] "
+                f"  {label} {sel or '(omitted)':<18} [{kind:<8}] "
                 f"-> {len(vals):>3} matched: {shown}"
             )
         print()
@@ -1090,9 +1154,10 @@ def list_filtered_tests(config):
     if not matched:
         print(
             "\n*** 0 tests matched. If you targeted a parameterized test, its real\n"
-            "    name carries an index/param suffix (test_tcp -> test_tcp_0, class\n"
-            "    Foo -> Foo_0). Selectors are fnmatch globs, so an exact name like\n"
-            "    'test_tcp' won't match them — add a trailing '*': test_tcp* / Foo*."
+            "    name carries an index suffix (test_tcp becomes test_tcp_0). Class\n"
+            "    selectors also match the numbered variants of a family (Foo matches\n"
+            "    Foo_0, Foo_1, ...), but function selectors do not, so add a trailing\n"
+            "    '*': test_tcp*."
         )
         return 0
 
@@ -1546,7 +1611,7 @@ if __name__ == "__main__":
                     f"{get_testcase_dirname(suite._tests[0].__class__.__name__)}",
                 )
                 preserve_failed_attempt(failed_link, config.retries + 1 - attempts)
-            results = run_forked(suites)
+            results = run_forked(suites, config.retries + 2 - attempts)
             # Don't write failed_tests file if there are more attempts remaining
             write_failed_file = attempts == 1
             exit_code, suites = parse_results(

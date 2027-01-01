@@ -136,6 +136,7 @@ typedef enum vcl_session_flags_
   VCL_SESSION_F_APP_CLOSING = 1 << 9,
   VCL_SESSION_F_LISTEN_NO_MQ = 1 << 10,
   VCL_SESSION_F_PENDING_CONNECTED = 1 << 11,
+  VCL_SESSION_F_WRK_UPDATE_PENDING = 1 << 12,
 } __clib_packed vcl_session_flags_t;
 
 typedef enum
@@ -735,18 +736,23 @@ vcl_session_dgram_tx_evt (vcl_session_t *s, session_evt_type_t et)
 static inline void
 vcl_session_add_want_deq_ntf (vcl_session_t *s, svm_fifo_deq_ntf_t evt)
 {
-  if (s->tx_fifo)
-    {
-      svm_fifo_add_want_deq_ntf (s->tx_fifo, evt);
-      /* Request tx notification only if 3% of fifo is empty */
-      svm_fifo_set_deq_thresh (s->tx_fifo, 0.03 * svm_fifo_size (s->tx_fifo));
-    }
+  u32 thresh;
+
+  /* Not for sessions that are no longer open, as vpp may have freed their fifos */
+  if (!s->tx_fifo || !vcl_session_is_open (s))
+    return;
+
+  /* Notify once dgrams are writable, with more than a header free, or once 3% of the fifo is
+   * free. Threshold first, then the request it applies to */
+  thresh = s->is_dgram ? sizeof (session_dgram_hdr_t) + 1 : 0.03 * svm_fifo_size (s->tx_fifo);
+  svm_fifo_set_deq_thresh (s->tx_fifo, thresh);
+  svm_fifo_add_want_deq_ntf (s->tx_fifo, evt);
 }
 
 static inline void
 vcl_session_del_want_deq_ntf (vcl_session_t *s, svm_fifo_deq_ntf_t evt)
 {
-  if (s->tx_fifo)
+  if (s->tx_fifo && vcl_session_is_open (s))
     svm_fifo_del_want_deq_ntf (s->tx_fifo, evt);
 }
 
@@ -810,7 +816,7 @@ vcl_vpp_worker_segment_handle (u32 wrk_index)
   return (VCL_INVALID_SEGMENT_HANDLE - wrk_index - 1);
 }
 
-void vcl_send_session_worker_update (vcl_worker_t * wrk, vcl_session_t * s,
+void vcl_send_session_worker_update (vcl_worker_t *wrk, svm_msg_q_t *mq, u64 vpp_handle,
 				     u32 wrk_index);
 int vcl_send_worker_rpc (u32 dst_wrk_index, void *data, u32 data_len);
 

@@ -2669,7 +2669,9 @@ session_test_mq_speed (vlib_main_t * vm, unformat_input_t * input)
   s.rx_fifo = rx_fifo;
   s.tx_fifo = tx_fifo;
   s.session_state = SESSION_STATE_READY;
-  counter = (u64 *) f_head_cptr (rx_fifo)->data;
+  /* Fifos may have no chunks, allocate one for the counter */
+  svm_fifo_provision_chunks (rx_fifo, 0, 0, sizeof (*counter));
+  counter = (u64 *) f_start_cptr (rx_fifo)->data;
   start = vlib_time_now (vm);
 
   pid = fork ();
@@ -4854,7 +4856,7 @@ session_test_sao_rpc (void *arg)
   session_test_sao_sh = session_handle (s);
   session_test_sao_seg_index = segment_manager_handle_segment_index (rx->segment_handle);
 
-  app_worker_worker_update_notify (app_wrk, session_test_sao_sh);
+  app_worker_worker_update_notify (app_wrk, session_test_sao_sh, 0 /* failed */);
   app_wrk_flush_wrk_events (app_wrk, thread_index);
   session_test_sao_done = 1;
 }
@@ -5007,7 +5009,7 @@ session_test_segment_adds_mq_full (vlib_main_t *vm, unformat_input_t *input)
   s = session_alloc (thread_index);
   s->rx_fifo = rx2;
   s->tx_fifo = tx2;
-  app_worker_worker_update_notify (app_wrk, session_handle (s));
+  app_worker_worker_update_notify (app_wrk, session_handle (s), 0 /* failed */);
 
   /* App doesn't read its ctrl ring */
   for (n_dummies = 0; !svm_msg_q_or_ring_is_full (mq, SESSION_MQ_CTRL_EVT_RING); n_dummies++)
@@ -5140,7 +5142,7 @@ session_test_worker_update (vlib_main_t *vm, unformat_input_t *input)
   SESSION_TEST ((rv == 0 && segment_manager_handle_segment_index (s->rx_fifo->segment_handle) != 0),
 		"fifos moved to a new segment");
 
-  app_worker_worker_update_notify (app_wrk, sh);
+  app_worker_worker_update_notify (app_wrk, sh, 0 /* failed */);
   app_wrk_flush_wrk_events (app_wrk, 0);
 
   SESSION_TEST (
@@ -5174,6 +5176,16 @@ session_test_worker_update (vlib_main_t *vm, unformat_input_t *input)
   SESSION_TEST (
     (rv != 0 && s->rx_fifo == rx && s->tx_fifo == tx && svm_fifo_max_dequeue (rx) == sizeof (data)),
     "session keeps its fifos and data if they can't move: %U", format_session_error, rv);
+
+  /* The worker that asked is told, with a reply that points at no fifos */
+  app_worker_worker_update_notify (app_wrk, sh, 1 /* failed */);
+  app_wrk_flush_wrk_events (app_wrk, 0);
+  SESSION_TEST ((session_test_mq_next_evt (mq, (u8 *) &reply, sizeof (reply)) ==
+		 SESSION_CTRL_EVT_WORKER_UPDATE_REPLY),
+		"app gets the failed worker update reply");
+  SESSION_TEST ((reply.handle == sh && !reply.rx_fifo && !reply.tx_fifo &&
+		 reply.segment_handle == SESSION_INVALID_HANDLE),
+		"failed worker update reply points at no fifos");
 
   segment_manager_dealloc_fifos (s->rx_fifo, s->tx_fifo);
   session_free (s);
@@ -6812,7 +6824,11 @@ session_test_ct_alloc_retry (vlib_main_t *vm, unformat_input_t *input)
       ct_fs = fs;
   SESSION_TEST (ct_fs != 0, "cut-through segment added");
   while ((f = fifo_segment_alloc_fifo_w_slice (ct_fs, 0, 4 << 20, FIFO_SEGMENT_RX_FIFO)))
-    vec_add1 (fifos, f);
+    {
+      /* Provision chunks of lazy fifos, so main's slice caches them */
+      svm_fifo_provision_chunks (f, 0, 0, 4 << 20);
+      vec_add1 (fifos, f);
+    }
   SESSION_TEST (vec_len (fifos) > 0, "segment filled from main's slice: %u", vec_len (fifos));
   vec_foreach (fp, fifos)
     fifo_segment_free_fifo (ct_fs, *fp);

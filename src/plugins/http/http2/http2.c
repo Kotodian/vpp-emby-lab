@@ -147,6 +147,15 @@ http2_ctrl_msg_free (http_worker_t *wrk, const http_ctx_t *hc, http_ctrl_msg_t *
   clib_llist_put (wrk->ctrl_msg_pool, msg);
 }
 
+static_always_inline void
+http2_cancel_end_stream (http_worker_t *wrk, const http_ctx_t *hc, u32 stream_id)
+{
+  uword *fin = hash_get (wrk->h2_pending_end_streams, http2_end_stream_key (hc, stream_id));
+
+  if (fin)
+    http2_ctrl_msg_free (wrk, hc, clib_llist_elt (wrk->ctrl_msg_pool, *fin));
+}
+
 static inline void
 http2_conn_destroy (http_ctx_t *hc)
 {
@@ -200,7 +209,8 @@ http2_conn_alloc_req (u32 hc_index, clib_thread_index_t thread_index, u8 is_pare
   req->stream_state = HTTP2_STREAM_STATE_IDLE;
   req->stream_sched_list.next = CLIB_LLIST_INVALID_INDEX;
   req->stream_sched_list.prev = CLIB_LLIST_INVALID_INDEX;
-  HTTP_DBG (1, "hc [%u]%x req_index %x", hc->c_thread_index, hc->hc_hc_index, req_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U req=%U", HTTP_CTX_FMT_ARGS (hc),
+		      HTTP_CTX_INDEX_FMT_ARGS (hc->c_thread_index, req_index));
   req->peer_stream_window = hc->peer_settings.initial_window_size;
   req->our_stream_window = hc->settings.initial_window_size;
   if (!(is_parent && hc->flags & HTTP_CONN_F_IS_SERVER))
@@ -211,7 +221,7 @@ http2_conn_alloc_req (u32 hc_index, clib_thread_index_t thread_index, u8 is_pare
     }
   if (is_parent)
     {
-      HTTP_DBG (1, "is parent");
+      HTTP_DBG_LIFECYCLE ("is parent");
       ASSERT (hc->hc_parent_req_index == SESSION_INVALID_INDEX);
       req->req_flags |= HTTP_REQ_F_IS_PARENT;
       hc->hc_parent_req_index = req_index;
@@ -279,8 +289,8 @@ http2_conn_maybe_retire (http_ctx_t *hc)
 static_always_inline void
 http2_req_set_stream_id (http_ctx_t *req, http_ctx_t *hc, u32 stream_id, u8 unset_old)
 {
-  HTTP_DBG (1, "req_index [%u]%x stream_id %u", req->c_thread_index,
-	    ((http_req_handle_t) req->hr_req_handle).req_index, clib_net_to_host_u32 (stream_id));
+  HTTP_DBG_LIFECYCLE ("transport=%U req=%U stream_id=%u", HTTP_CTX_FMT_ARGS (hc),
+		      HTTP_REQ_FMT_ARGS (req), clib_net_to_host_u32 (stream_id));
   if (unset_old && (req->stream_id || !(req->req_flags & HTTP_REQ_F_IS_PARENT)))
     hash_unset (hc->req_by_stream_id, http2_req_table_key (req));
   req->stream_id = stream_id;
@@ -304,10 +314,13 @@ http2_conn_free_req (http_ctx_t *hc, http_ctx_t *req, clib_thread_index_t thread
 {
   http_worker_t *wrk = http_worker_get (thread_index);
 
+  if (PREDICT_FALSE (req->req_flags & HTTP_REQ_F_H2_TUNNEL_CLOSE_PENDING))
+    http2_cancel_end_stream (wrk, hc, req->stream_id);
+  if (PREDICT_FALSE (req->access_log != 0))
+    http_access_log_finish (req, HTTP_ACCESS_LOG_OUTCOME_ABORTED);
   http_body_abort (hc, req);
-  HTTP_DBG (1, "h2c [%u]%x req_index %x stream_id %u", thread_index, hc->hc_hc_index,
-	    ((http_req_handle_t) req->hr_req_handle).req_index,
-	    clib_net_to_host_u32 (req->stream_id));
+  HTTP_DBG_LIFECYCLE ("transport=%U req=%U stream_id=%u", HTTP_CTX_FMT_ARGS (hc),
+		      HTTP_REQ_FMT_ARGS (req), clib_net_to_host_u32 (req->stream_id));
   http2_req_unlink_tx (hc, req, wrk);
   if (req->stream_id || !(req->req_flags & HTTP_REQ_F_IS_PARENT))
     hash_unset (hc->req_by_stream_id, http2_req_table_key (req));
@@ -323,6 +336,21 @@ http2_conn_free_req (http_ctx_t *hc, http_ctx_t *req, clib_thread_index_t thread
     session_transport_delete_request (&req->connection, http_req_free);
   else
     http_req_free (&req->connection);
+}
+
+static void
+http2_conn_abort_access_logs (http_ctx_t *hc)
+{
+  u32 stream_id, req_index;
+
+  /* The first access record assigns the connection its log ID. */
+  if (!hc->access_log_connection_id)
+    return;
+
+  hash_foreach (stream_id, req_index, hc->req_by_stream_id, ({
+		  http_ctx_t *req = http_ctx_get_w_thread (req_index, hc->c_thread_index);
+		  http_access_log_finish (req, HTTP_ACCESS_LOG_OUTCOME_ABORTED);
+		}));
 }
 
 always_inline void
@@ -399,8 +427,8 @@ http2_conn_get_req (http_ctx_t *hc, u32 stream_id)
     }
   else
     {
-      HTTP_DBG (1, "hc [%u]%x streamId %u not found", hc->c_thread_index, hc->hc_hc_index,
-		clib_net_to_host_u32 (stream_id));
+      HTTP_DBG_DETAIL ("transport=%U stream_id=%u not found", HTTP_CTX_FMT_ARGS (hc),
+		       clib_net_to_host_u32 (stream_id));
       return 0;
     }
 }
@@ -578,7 +606,7 @@ http2_client_setup_failed (http_ctx_t *hc, session_error_t error)
   http_conn_flags_t ho_flags;
   app_worker_t *app_wrk;
 
-  HTTP_DBG (1, "setup failed before server SETTINGS: %U", format_session_error, error);
+  HTTP_DBG_LIFECYCLE ("setup failed before server SETTINGS: %U", format_session_error, error);
   hc->connect_deadline = 0;
   hc->flags &= ~HTTP_CONN_F_EXPECT_SERVER_SETTINGS;
   http_conn_stat_inc_for_ctx (hc, HTTP_CONN_STAT_SETUP_FAILED_HTTP);
@@ -597,8 +625,9 @@ http2_connection_error (http_ctx_t *hc, http2_error_t error, transport_send_para
   http_ctx_t *req;
   http_error_stat_t stat;
 
-  HTTP_DBG (1, "hc [%u]%x connection error %U (last streamId %u)", hc->c_thread_index,
-	    hc->hc_hc_index, format_http2_error, error, hc->last_processed_stream_id);
+  HTTP_DBG_LIFECYCLE ("transport=%U last_stream_id=%u connection error %U", HTTP_CTX_FMT_ARGS (hc),
+		      clib_net_to_host_u32 (hc->last_processed_stream_id), format_http2_error,
+		      error);
   switch (error)
     {
     case HTTP2_ERROR_ENCODED_HEADER_LIMIT:
@@ -617,6 +646,7 @@ http2_connection_error (http_ctx_t *hc, http2_error_t error, transport_send_para
       break;
     }
   http_error_stat_inc (hc->c_thread_index, HTTP_VERSION_2, stat);
+  http2_conn_abort_access_logs (hc);
   /* check if we have enough space in fifo, otherwise just reset connection */
   if (PREDICT_TRUE (
 	!http_io_ts_provision_chunks (hc, false, HTTP2_FRAME_HEADER_SIZE + HTTP2_GOAWAY_MIN_SIZE)))
@@ -630,7 +660,7 @@ http2_connection_error (http_ctx_t *hc, http2_error_t error, transport_send_para
     }
   else
     {
-      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      HTTP_DBG_IO ("http_io_ts_provision_chunks failed");
       hc->state = HTTP_CONN_STATE_CLOSED;
       session_reset (session_get_from_handle (hc->hc_tc_session_handle));
     }
@@ -742,14 +772,12 @@ http2_stream_close (http_ctx_t *req, http_ctx_t *hc)
   req->stream_state = HTTP2_STREAM_STATE_CLOSED;
   if (req->req_flags & HTTP_REQ_F_APP_CLOSED)
     {
-      HTTP_DBG (1, "req [%u]%x app already closed, confirm", req->c_thread_index,
-		((http_req_handle_t) req->hr_req_handle).req_index);
+      HTTP_DBG_LIFECYCLE ("req=%U app already closed, confirm", HTTP_REQ_FMT_ARGS (req));
       session_transport_closed_notify (&req->connection);
     }
   else
     {
-      HTTP_DBG (1, "req [%u]%x all done closing, notify app", req->c_thread_index,
-		((http_req_handle_t) req->hr_req_handle).req_index);
+      HTTP_DBG_LIFECYCLE ("req=%U all done closing, notify app", HTTP_REQ_FMT_ARGS (req));
       session_transport_closing_notify (&req->connection);
     }
 
@@ -779,7 +807,7 @@ http2_try_send_rst_stream (http_ctx_t *hc, u32 error, u32 stream_id, u32 *fifo_s
       http2_reset_stat_inc (hc->c_thread_index, HTTP_STAT_SENT, error);
       return 0;
     }
-  HTTP_DBG (1, "http_io_ts_write_segs failed");
+  HTTP_DBG_IO ("http_io_ts_write_segs failed");
   return 1;
 }
 
@@ -796,7 +824,7 @@ http2_try_send_window_update (http_ctx_t *hc, u32 increment, u32 stream_id, u32 
       *fifo_space -= HTTP2_WINDOW_UPDATE_FRAME_SIZE;
       return 0;
     }
-  HTTP_DBG (1, "http_io_ts_write_segs failed");
+  HTTP_DBG_IO ("http_io_ts_write_segs failed");
   return 1;
 }
 
@@ -813,7 +841,7 @@ http2_try_send_ack_settings (http_ctx_t *hc, u32 *fifo_space)
       *fifo_space -= HTTP2_FRAME_HEADER_SIZE;
       return 0;
     }
-  HTTP_DBG (1, "http_io_ts_write_segs failed");
+  HTTP_DBG_IO ("http_io_ts_write_segs failed");
   return 1;
 }
 
@@ -830,7 +858,7 @@ http2_try_send_end_stream (http_ctx_t *hc, u32 stream_id, u32 *fifo_space)
       *fifo_space -= HTTP2_FRAME_HEADER_SIZE;
       return 0;
     }
-  HTTP_DBG (1, "http_io_ts_write_segs failed");
+  HTTP_DBG_IO ("http_io_ts_write_segs failed");
   return 1;
 }
 
@@ -847,7 +875,7 @@ http2_try_send_ping_response (http_ctx_t *hc, u8 *payload, u32 *fifo_space)
       *fifo_space -= HTTP2_PING_FRAME_SIZE;
       return 0;
     }
-  HTTP_DBG (1, "http_io_ts_write_segs failed");
+  HTTP_DBG_IO ("http_io_ts_write_segs failed");
   return 1;
 }
 
@@ -885,7 +913,7 @@ http2_req_get_win_increment (http_ctx_t *req)
   max_write = clib_min (max_write, (u32) HTTP2_WIN_SIZE_MAX);
   ASSERT (max_write >= req->our_stream_window);
   increment = max_write - req->our_stream_window;
-  HTTP_DBG (1, "stream %u window increment %u", clib_net_to_host_u32 (req->stream_id), increment);
+  HTTP_DBG_IO ("stream %u window increment %u", clib_net_to_host_u32 (req->stream_id), increment);
   return increment;
 }
 
@@ -922,7 +950,11 @@ http2_req_tx_complete (http_ctx_t *req, http_ctx_t *hc)
   http_buffer_free (&req->tx_buf);
   req->req_flags &= ~HTTP_REQ_F_NEED_WINDOW_UPDATE;
   if (hc->flags & HTTP_CONN_F_IS_SERVER)
-    http2_stream_close (req, hc);
+    {
+      if (PREDICT_FALSE (req->access_log != 0))
+	http_access_log_finish (req, HTTP_ACCESS_LOG_OUTCOME_COMPLETED);
+      http2_stream_close (req, hc);
+    }
   else if (req->req_flags & HTTP_REQ_F_APP_CLOSED)
     {
       u8 is_parent = req->req_flags & HTTP_REQ_F_IS_PARENT;
@@ -990,7 +1022,7 @@ http2_sched_dispatch_data_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissio
   n_read = http_buffer_get_segs (hb, max_write, &app_segs, &n_segs);
   if (n_read == 0)
     {
-      HTTP_DBG (1, "no data to deq");
+      HTTP_DBG_IO ("no data to deq");
       if (transport_connection_is_descheduled (&req->connection))
 	transport_connection_reschedule (&req->connection);
       return 0;
@@ -999,7 +1031,7 @@ http2_sched_dispatch_data_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissio
   /* make sure ts tx fifo can actually buffer frame */
   if (PREDICT_FALSE (http_io_ts_provision_chunks (hc, true, n_read + HTTP2_FRAME_HEADER_SIZE)))
     {
-      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      HTTP_DBG_IO ("http_io_ts_provision_chunks failed");
       http2_req_schedule_data_tx (hc, req);
       return 1;
     }
@@ -1018,7 +1050,7 @@ http2_sched_dispatch_data_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissio
 
   n_written = http_io_ts_write_segs (hc, segs, n_segs + 1, 0, 0);
   n_written -= HTTP2_FRAME_HEADER_SIZE;
-  http_body_stat_add (hc, HTTP_STAT_SENT, HTTP_BODY_STAT_BYTES, n_written);
+  http_body_bytes_add (hc, req, HTTP_STAT_SENT, n_written);
   if (req->req_flags & HTTP_REQ_F_TX_EXPECT_CONTINUE)
     req->req_flags |= HTTP_REQ_F_TX_BODY_STARTED;
   http_buffer_drain (hb, n_written);
@@ -1037,15 +1069,14 @@ http2_sched_dispatch_data_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissio
       if (req->peer_stream_window == 0)
 	{
 	  /* mark that we need window update on stream */
-	  HTTP_DBG (1, "stream window is full");
+	  HTTP_DBG_IO ("stream window is full");
 	  http2_req_wait_for_stream_window (http_worker_get (hc->c_thread_index), req,
 					    http2_req_tx_stream_credit_needed (req) != 0);
 	}
       else
 	{
 	  /* schedule for next round */
-	  HTTP_DBG (1, "adding to data queue req_index %x",
-		    ((http_req_handle_t) req->hr_req_handle).req_index);
+	  HTTP_DBG_IO ("req=%U adding to data queue", HTTP_REQ_FMT_ARGS (req));
 	  http2_req_schedule_data_tx (hc, req);
 	}
     }
@@ -1065,13 +1096,34 @@ http2_sched_dispatch_streaming_data (http_ctx_t *req, http_ctx_t *hc, u8 *n_emis
 }
 
 static_always_inline void
+http2_tunnel_close (http_ctx_t *req, http_ctx_t *hc)
+{
+  if (PREDICT_FALSE (req->access_log != 0))
+    {
+      http_worker_t *wrk = http_worker_get (hc->c_thread_index);
+      bool tx_closed = http2_transport_tx_closed (hc);
+
+      if (!tx_closed &&
+	  hash_get (wrk->h2_pending_end_streams, http2_end_stream_key (hc, req->stream_id)))
+	{
+	  /* Keep the request and its record until the queued FIN is sent or canceled. */
+	  req->req_flags |= HTTP_REQ_F_H2_TUNNEL_CLOSE_PENDING;
+	  req->stream_state = HTTP2_STREAM_STATE_HALF_CLOSED;
+	  return;
+	}
+      http_access_log_response_end (req, tx_closed);
+    }
+  http2_stream_close (req, hc);
+}
+
+static_always_inline void
 http2_req_tunnel_tx_complete (http_ctx_t *req, http_ctx_t *hc)
 {
   req->req_flags &= ~HTTP_REQ_F_NEED_WINDOW_UPDATE;
   if (req->stream_state == HTTP2_STREAM_STATE_OPEN)
     req->stream_state = HTTP2_STREAM_STATE_HALF_CLOSED;
   else
-    http2_stream_close (req, hc);
+    http2_tunnel_close (req, hc);
 }
 
 static_always_inline void
@@ -1095,7 +1147,7 @@ http2_sched_dispatch_tunnel (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissions)
   max_read = http_io_as_max_read (req);
   if (max_read == 0)
     {
-      HTTP_DBG (2, "max_read == 0");
+      HTTP_DBG_IO ("max_read == 0");
       if (req->req_flags & HTTP_REQ_F_APP_CLOSED && req->req_flags & HTTP_REQ_F_PEER_CLOSED)
 	http2_req_tunnel_schedule_fin (req, hc);
       else if (transport_connection_is_descheduled (&req->connection))
@@ -1105,7 +1157,7 @@ http2_sched_dispatch_tunnel (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissions)
   if (req->peer_stream_window <= 0)
     {
       /* mark that we need window update on stream */
-      HTTP_DBG (1, "stream window is full");
+      HTTP_DBG_IO ("stream window is full");
       http2_req_wait_for_stream_window (http_worker_get (hc->c_thread_index), req, true);
       return 0;
     }
@@ -1122,7 +1174,7 @@ http2_sched_dispatch_tunnel (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissions)
   /* make sure ts tx fifo can actually buffer frame */
   if (PREDICT_FALSE (http_io_ts_provision_chunks (hc, true, n_read + HTTP2_FRAME_HEADER_SIZE)))
     {
-      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      HTTP_DBG_IO ("http_io_ts_provision_chunks failed");
       http2_req_schedule_data_tx (hc, req);
       return 1;
     }
@@ -1139,17 +1191,17 @@ http2_sched_dispatch_tunnel (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissions)
   n_written = http_io_ts_write_segs (hc, segs, n_segs + 1, 0, 0);
   ASSERT (n_written == (HTTP2_FRAME_HEADER_SIZE + n_read));
   n_written -= HTTP2_FRAME_HEADER_SIZE;
+  http_access_log_body_bytes_add (req, HTTP_STAT_SENT, n_written);
   http_io_as_drain (req, n_written);
   req->peer_stream_window -= (i32) n_written;
   hc->peer_window -= n_written;
   req->req_flags &= ~HTTP_REQ_F_TX_WINDOW_BLOCKED;
-  HTTP_DBG (1, "written %u", n_written);
+  HTTP_DBG_IO ("written %u", n_written);
 
   if (max_read - n_written)
     {
       /* schedule for next round if we have more data */
-      HTTP_DBG (1, "adding to data queue req_index %x",
-		((http_req_handle_t) req->hr_req_handle).req_index);
+      HTTP_DBG_IO ("req=%U adding to data queue", HTTP_REQ_FMT_ARGS (req));
       http2_req_schedule_data_tx (hc, req);
     }
   else
@@ -1170,8 +1222,7 @@ http2_sched_udp_tunnel_schedule_next (http_ctx_t *req, http_ctx_t *hc, u32 remai
 {
   if (remaining)
     {
-      HTTP_DBG (1, "adding to data queue req_index %x",
-		((http_req_handle_t) req->hr_req_handle).req_index);
+      HTTP_DBG_IO ("req=%U adding to data queue", HTTP_REQ_FMT_ARGS (req));
       http2_req_schedule_data_tx (hc, req);
       /* Local discards can still run when the connection is out of credit. */
       if (!hc->peer_window && http2_req_tx_empty_dgram (req))
@@ -1222,13 +1273,13 @@ http2_sched_dispatch_udp_tunnel_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_e
       /* read datagram header */
       if (max_read < sizeof (hdr))
 	{
-	  HTTP_DBG (2, "max_read < session dgram hdr");
+	  HTTP_DBG_IO ("max_read < session dgram hdr");
 	  if (transport_connection_is_descheduled (&req->connection))
 	    transport_connection_reschedule (&req->connection);
 	  return 0;
 	}
       http_io_as_peek (req, (u8 *) &hdr, sizeof (hdr), 0);
-      HTTP_DBG (1, "datagram len %u", hdr.data_length);
+      HTTP_DBG_IO ("datagram len %u", hdr.data_length);
       if (PREDICT_FALSE (hdr.data_length == 0))
 	{
 	  http_io_as_drain (req, sizeof (hdr));
@@ -1240,7 +1291,7 @@ http2_sched_dispatch_udp_tunnel_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_e
       dgram_size = hdr.data_length + SESSION_CONN_HDR_LEN;
       if (PREDICT_FALSE (max_read < dgram_size))
 	{
-	  HTTP_DBG (2, "datagram incomplete");
+	  HTTP_DBG_IO ("datagram incomplete");
 	  if (transport_connection_is_descheduled (&req->connection))
 	    transport_connection_reschedule (&req->connection);
 	  return 0;
@@ -1248,8 +1299,8 @@ http2_sched_dispatch_udp_tunnel_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_e
       /* check stream level window */
       if ((u32) req->peer_stream_window < http2_dgram_stream_credit_needed (hdr.data_length))
 	{
-	  HTTP_DBG (1, "not enough space in stream window (%d) for capsule",
-		    req->peer_stream_window);
+	  HTTP_DBG_IO ("not enough space in stream window (%d) for capsule",
+		       req->peer_stream_window);
 	  /* mark that we need window update on stream */
 	  http2_req_wait_for_stream_window (http_worker_get (hc->c_thread_index), req, true);
 	  return 0;
@@ -1262,6 +1313,8 @@ http2_sched_dispatch_udp_tunnel_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_e
 	http_encap_udp_payload_datagram (req->capsule_header_tx, hdr.data_length, is_draft03);
       req->capsule_ctx_tx.hdr_left = capsule_hdr_end - req->capsule_header_tx;
       req->capsule_ctx_tx.payload_left = hdr.data_length;
+      if (PREDICT_FALSE (req->access_log != 0))
+	req->access_log->udp_tx_payload_len = hdr.data_length;
       req->capsule_ctx_tx.state = HTTP2_CAPSULE_TX_HEADER;
       /* now we can start building frame(s) */
       __attribute__ ((fallthrough));
@@ -1273,7 +1326,7 @@ http2_sched_dispatch_udp_tunnel_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_e
       if (PREDICT_FALSE (
 	    http_io_ts_provision_chunks (hc, true, HTTP2_FRAME_HEADER_SIZE + frame_size)))
 	{
-	  HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+	  HTTP_DBG_IO ("http_io_ts_provision_chunks failed");
 	  http2_req_schedule_data_tx (hc, req);
 	  return 1;
 	}
@@ -1303,7 +1356,7 @@ http2_sched_dispatch_udp_tunnel_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_e
       /* make sure ts tx fifo can actually buffer capsule payload */
       if (PREDICT_FALSE (http_io_ts_provision_chunks (hc, true, n_read)))
 	{
-	  HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+	  HTTP_DBG_IO ("http_io_ts_provision_chunks failed");
 	  http2_req_schedule_data_tx (hc, req);
 	  return 1;
 	}
@@ -1335,6 +1388,9 @@ http2_sched_dispatch_udp_tunnel_inline (http_ctx_t *req, http_ctx_t *hc, u8 *n_e
   segs[0].data = fh;
   n_written = http_io_ts_write_segs (hc, segs, n_segs, 0, 0);
   ASSERT (n_written == (HTTP2_FRAME_HEADER_SIZE + frame_size));
+  if (PREDICT_FALSE (req->access_log != 0) && req->capsule_ctx_tx.state == HTTP2_CAPSULE_TX_START &&
+      n_written == HTTP2_FRAME_HEADER_SIZE + frame_size)
+    http_access_log_body_bytes_add (req, HTTP_STAT_SENT, req->access_log->udp_tx_payload_len);
 
   if (PREDICT_TRUE (n_read))
     http_io_as_drain (req, n_read);
@@ -1368,7 +1424,7 @@ http2_tunnel_notify_peer_eof (http_ctx_t *req)
    * sending the response headers before it does so. */
   if ((req->req_flags & HTTP_REQ_F_PEER_CLOSED) && !req->dispatch_headers_cb)
     {
-      HTTP_DBG (1, "peer sent tunnel EOF");
+      HTTP_DBG_LIFECYCLE ("peer sent tunnel EOF");
       session_transport_closing_notify (&req->connection);
     }
 }
@@ -1380,8 +1436,8 @@ http2_tunnel_rx_complete (http_ctx_t *hc, http_ctx_t *req)
     http2_tunnel_notify_peer_eof (req);
   else if (req->stream_state == HTTP2_STREAM_STATE_CLOSED)
     {
-      HTTP_DBG (1, "peer closed tunnel");
-      http2_stream_close (req, hc);
+      HTTP_DBG_LIFECYCLE ("peer closed tunnel");
+      http2_tunnel_close (req, hc);
     }
 }
 
@@ -1430,10 +1486,15 @@ http2_sched_finish_headers (http_ctx_t *req, http_ctx_t *hc, clib_llist_index_t 
     }
   if (req->req_flags & HTTP_REQ_F_TX_PTR_WAIT_CONTINUE)
     return;
+  if (PREDICT_FALSE (req->access_log != 0) && req->status_code >= HTTP_STATUS_OK)
+    {
+      http_access_log_set_status (req, req->status_code);
+      if (!has_body && !(req->req_flags & HTTP_REQ_F_IS_TUNNEL))
+	http_access_log_finish (req, HTTP_ACCESS_LOG_OUTCOME_COMPLETED);
+    }
   if (has_body)
     {
-      HTTP_DBG (1, "adding to data queue req_index %x",
-		((http_req_handle_t) req->hr_req_handle).req_index);
+      HTTP_DBG_IO ("req=%U adding to data queue", HTTP_REQ_FMT_ARGS (req));
       http2_req_schedule_data_tx (hc, req);
     }
   else if (hc->flags & HTTP_CONN_F_IS_SERVER)
@@ -1483,7 +1544,7 @@ http2_try_send_continuation (http_ctx_t *hc, u8 *n_emissions)
   n_written = http_io_ts_write_segs (hc, segs, 2, 0, 1);
   if (PREDICT_FALSE (!n_written))
     {
-      HTTP_DBG (1, "http_io_ts_write_segs failed");
+      HTTP_DBG_IO ("http_io_ts_write_segs failed");
       return 1;
     }
 
@@ -1491,7 +1552,7 @@ http2_try_send_continuation (http_ctx_t *hc, u8 *n_emissions)
 
   if (headers_len == headers_left)
     {
-      HTTP_DBG (1, "sent last headers fragment");
+      HTTP_DBG_IO ("sent last headers fragment");
       if (!(hc->flags & HTTP_CONN_F_IS_SERVER))
 	http_message_stat_inc (hc->c_thread_index, HTTP_VERSION_2, HTTP_MESSAGE_STAT_REQUESTS_SENT);
       vec_free (hc->unsent_headers);
@@ -1516,7 +1577,7 @@ http2_sched_dispatch_continuation (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissi
 				req->tx_buf.vft && http_buffer_bytes_left (&req->tx_buf));
   else
     {
-      HTTP_DBG (1, "need another headers fragment");
+      HTTP_DBG_IO ("need another headers fragment");
       *next_ri = clib_llist_entry_index (wrk->ctx_pool, req);
     }
   return 0;
@@ -1546,12 +1607,17 @@ http_sched_dispatch_early_response (http_ctx_t *req, http_ctx_t *hc, u8 *n_emiss
   svm_fifo_seg_t segs[2] = { { fh, HTTP2_FRAME_HEADER_SIZE }, { http_tx_buf (hc), headers_len } };
   if (PREDICT_FALSE (!http_io_ts_write_segs (hc, segs, 2, 0, 1)))
     {
-      HTTP_DBG (1, "http_io_ts_write_segs failed");
+      HTTP_DBG_IO ("http_io_ts_write_segs failed");
       return 1;
     }
   *n_emissions += HTTP2_SCHED_WEIGHT_HEADERS_PTR;
   *next_ri = clib_llist_next_index (req, stream_sched_list);
   http_response_tx_stat_inc (hc->c_thread_index, HTTP_VERSION_2, control_data.sc);
+  if (PREDICT_FALSE (req->access_log != 0))
+    {
+      http_access_log_set_status (req, control_data.sc);
+      http_access_log_finish (req, HTTP_ACCESS_LOG_OUTCOME_COMPLETED);
+    }
   if (!(req->req_flags & HTTP_REQ_F_PEER_CLOSED))
     http2_schedule_rst_stream (hc, req->stream_id, HTTP2_ERROR_NO_ERROR);
   /* notify app that nothing will happen and free request */
@@ -1593,7 +1659,7 @@ http2_sched_send_headers (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissions,
   /* make sure ts tx fifo can actually buffer frame */
   if (PREDICT_FALSE (http_io_ts_provision_chunks (hc, true, to_send + HTTP2_FRAME_HEADER_SIZE)))
     {
-      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      HTTP_DBG_IO ("http_io_ts_provision_chunks failed");
       if (!postponed)
 	{
 	  http2_save_unsent_headers (hc, headers, headers_len);
@@ -1628,7 +1694,7 @@ http2_sched_send_headers (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissions,
     {
       http_worker_t *wrk = http_worker_get (hc->c_thread_index);
 
-      HTTP_DBG (1, "send remaining headers in CONTINUATION");
+      HTTP_DBG_IO ("send remaining headers in CONTINUATION");
       if (postponed)
 	*(u32 *) vec_header (hc->unsent_headers) = to_send;
       else
@@ -1772,18 +1838,18 @@ http2_sched_dispatch_req_headers (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissio
 	    (u8 *) http2_ext_connect_proto[msg.data.upgrade_proto].base;
 	  control_data.protocol_len =
 	    http2_ext_connect_proto[msg.data.upgrade_proto].len;
-	  HTTP_DBG (1, "extended connect %s %U",
-		    http2_ext_connect_proto[msg.data.upgrade_proto].base, format_http_bytes,
-		    control_data.path, (uword) control_data.path_len);
+	  HTTP_DBG_DETAIL ("extended connect %s %U",
+			   http2_ext_connect_proto[msg.data.upgrade_proto].base, format_http_bytes,
+			   control_data.path, (uword) control_data.path_len);
 	}
       else
 	{
 	  /* tunnels to a target connect to it, so it is their authority */
 	  control_data.authority = http_get_app_target (req, &msg, 0, 0);
 	  control_data.authority_len = msg.data.target_path_len;
-	  HTTP_DBG (1, "opening %s tunnel to %U",
-		    msg.method_type == HTTP_REQ_CONNECT_UDP ? "udp" : "tcp", format_http_bytes,
-		    control_data.authority, (uword) control_data.authority_len);
+	  HTTP_DBG_DETAIL (
+	    "opening %s tunnel to %U", msg.method_type == HTTP_REQ_CONNECT_UDP ? "udp" : "tcp",
+	    format_http_bytes, control_data.authority, (uword) control_data.authority_len);
 	  if (msg.method_type == HTTP_REQ_CONNECT_UDP)
 	    {
 	      /* path is always "/", we set it here, app send us just authority part */
@@ -1816,8 +1882,8 @@ http2_sched_dispatch_req_headers (http_ctx_t *req, http_ctx_t *hc, u8 *n_emissio
       control_data.path =
 	http_get_app_target (req, &msg, &control_data.authority, &control_data.authority_len);
       control_data.path_len = msg.data.target_path_len;
-      HTTP_DBG (1, "%U %U", format_http_method, control_data.method, format_http_bytes,
-		control_data.path, (uword) control_data.path_len);
+      HTTP_DBG_DETAIL ("%U %U", format_http_method, control_data.method, format_http_bytes,
+		       control_data.path, (uword) control_data.path_len);
     }
   control_data.user_agent = hc->app_name;
   control_data.user_agent_len = vec_len (hc->app_name);
@@ -2018,9 +2084,20 @@ http2_update_time_callback (f64 now, u8 thread_index)
 	      ctrl_send_failed = true;
 	      goto tx_done;
 	    }
+	  u32 end_stream_id =
+	    ctrl_msg->msg_type == HTTP_CTRL_MSG_END_STREAM ? ctrl_msg->stream_id : 0;
 	  next_ctrl_msg = clib_llist_next (wrk->ctrl_msg_pool, sched_list, ctrl_msg);
 	  http2_ctrl_msg_free (wrk, hc, ctrl_msg);
 	  ctrl_msg = next_ctrl_msg;
+	  if (PREDICT_FALSE (end_stream_id && hc->access_log_connection_id))
+	    {
+	      req = http2_conn_get_req (hc, end_stream_id);
+	      if (req && (req->req_flags & HTTP_REQ_F_H2_TUNNEL_CLOSE_PENDING))
+		{
+		  req->req_flags &= ~HTTP_REQ_F_H2_TUNNEL_CLOSE_PENDING;
+		  http2_tunnel_close (req, hc);
+		}
+	    }
 	  n_ctrl_msgs++;
 	}
 
@@ -2036,8 +2113,7 @@ http2_update_time_callback (f64 now, u8 thread_index)
 	      ri = clib_llist_next_index (req, stream_sched_list);
 	      continue;
 	    }
-	  HTTP_DBG (1, "sending headers req_index %x",
-		    ((http_req_handle_t) req->hr_req_handle).req_index);
+	  HTTP_DBG_IO ("req=%U sending headers", HTTP_REQ_FMT_ARGS (req));
 	  /* Stop if the transport FIFO cannot buffer the next header fragment. */
 	  if (PREDICT_FALSE (req->dispatch_headers_cb (req, hc, &n_emissions, &ri)))
 	    goto tx_done;
@@ -2108,19 +2184,19 @@ http2_req_state_wait_transport_reply (http_ctx_t *hc, http_ctx_t *req, transport
 	  *error = HTTP2_ERROR_NO_ERROR;
 	  return HTTP_SM_STOP;
 	}
-      HTTP_DBG (1, "hpack_parse_response failed");
+      HTTP_DBG_DETAIL ("hpack_parse_response failed");
       return HTTP_SM_ERROR;
     }
 
   if (!(control_data.parsed_bitmap & HPACK_PSEUDO_HEADER_STATUS_PARSED))
     {
-      HTTP_DBG (1, ":status pseudo-header missing in response");
+      HTTP_DBG_DETAIL (":status pseudo-header missing in response");
       http2_stream_error (hc, req, HTTP2_ERROR_PROTOCOL_ERROR);
       return HTTP_SM_STOP;
     }
 
-  HTTP_DBG (1, "decompressed headers size %u", control_data.headers_len);
-  HTTP_DBG (1, "dynamic table size %u", hc->decoder_dynamic_table.used);
+  HTTP_DBG_DETAIL ("decompressed headers size %u", control_data.headers_len);
+  HTTP_DBG_DETAIL ("dynamic table size %u", hc->decoder_dynamic_table.used);
 
   req->control_data_len = control_data.control_data_len;
   req->headers_offset = control_data.headers - wrk->header_list;
@@ -2244,7 +2320,7 @@ http2_req_state_wait_transport_reply (http_ctx_t *hc, http_ctx_t *req, transport
 
   svm_fifo_seg_t segs[2] = { { (u8 *) &msg, sizeof (msg) },
 			     { wrk->header_list, req->control_data_len } };
-  HTTP_DBG (3, "%U", format_http_bytes, wrk->header_list, (uword) req->control_data_len);
+  HTTP_DBG_DETAIL ("%U", format_http_bytes, wrk->header_list, (uword) req->control_data_len);
   http_io_as_write_segs (req, segs, 2, 0);
   req->req_flags |= HTTP_REQ_F_RX_HEADERS_RECEIVED;
   if (http_req_state_is_udp_tunnel (new_state))
@@ -2263,6 +2339,7 @@ http2_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
 {
   hpack_request_control_data_t control_data;
   http_msg_t msg;
+  http_status_code_t early_status;
   http_req_state_t new_state = HTTP_REQ_STATE_WAIT_APP_REPLY;
   http_worker_t *wrk = http_worker_get (hc->c_thread_index);
 
@@ -2284,12 +2361,12 @@ http2_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
 	  http2_respond_early (hc, req, HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE);
 	  return HTTP_SM_STOP;
 	}
-      HTTP_DBG (1, "hpack_parse_request failed");
+      HTTP_DBG_DETAIL ("hpack_parse_request failed");
       return HTTP_SM_ERROR;
     }
 
-  HTTP_DBG (1, "decompressed headers size %u", control_data.headers_len);
-  HTTP_DBG (1, "dynamic table size %u", hc->decoder_dynamic_table.used);
+  HTTP_DBG_DETAIL ("decompressed headers size %u", control_data.headers_len);
+  HTTP_DBG_DETAIL ("dynamic table size %u", hc->decoder_dynamic_table.used);
 
   req->control_data_len = control_data.control_data_len;
   req->headers_offset = control_data.headers - wrk->header_list;
@@ -2315,17 +2392,23 @@ http2_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
     }
   bool body_missing = (req->req_flags & HTTP_REQ_F_PEER_CLOSED) && req->body_len;
   if (!body_missing)
-    http_message_stat_inc (hc->c_thread_index, HTTP_VERSION_2, HTTP_MESSAGE_STAT_REQUESTS_RECEIVED);
+    {
+      http_message_stat_inc (hc->c_thread_index, HTTP_VERSION_2,
+			     HTTP_MESSAGE_STAT_REQUESTS_RECEIVED);
+      if (PREDICT_FALSE (http_access_log_is_enabled (hc)))
+	http_access_log_start_multiplexed (hc, req, clib_net_to_host_u32 (req->stream_id),
+					   &control_data);
+    }
   if ((control_data.parsed_bitmap & HPACK_PSEUDO_HEADER_SCHEME_PARSED) &&
       control_data.scheme == HTTP_URL_SCHEME_UNKNOWN)
     {
-      http2_respond_early (hc, req, HTTP_STATUS_MISDIRECTED_REQUEST);
-      return HTTP_SM_STOP;
+      early_status = HTTP_STATUS_MISDIRECTED_REQUEST;
+      goto early_response;
     }
   if (control_data.method == HTTP_REQ_UNKNOWN)
     {
-      http2_respond_early (hc, req, HTTP_STATUS_NOT_IMPLEMENTED);
-      return HTTP_SM_STOP;
+      early_status = HTTP_STATUS_NOT_IMPLEMENTED;
+      goto early_response;
     }
   if (control_data.method == HTTP_REQ_CONNECT)
     {
@@ -2343,14 +2426,17 @@ http2_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
 #undef _
 	    else
 	  {
-	    HTTP_DBG (1, "unsupported extended connect protocol %U", format_http_bytes,
-		      control_data.protocol, (uword) control_data.protocol_len);
-	    http2_respond_early (hc, req, HTTP_STATUS_NOT_IMPLEMENTED);
-	    return HTTP_SM_STOP;
+	    HTTP_DBG_DETAIL ("unsupported extended connect protocol %U", format_http_bytes,
+			     control_data.protocol, (uword) control_data.protocol_len);
+	    early_status = HTTP_STATUS_NOT_IMPLEMENTED;
+	    goto early_response;
 	  }
-	  if (req->upgrade_proto == HTTP_UPGRADE_PROTO_CONNECT_UDP &&
-	      (hc->flags & HTTP_CONN_F_UDP_TUNNEL_DGRAM))
-	    req->app_reply_next_state = HTTP_REQ_STATE_UDP_TUNNEL;
+	  if (req->upgrade_proto == HTTP_UPGRADE_PROTO_CONNECT_UDP)
+	    {
+	      http_access_log_set_udp_format (req, false);
+	      if (hc->flags & HTTP_CONN_F_UDP_TUNNEL_DGRAM)
+		req->app_reply_next_state = HTTP_REQ_STATE_UDP_TUNNEL;
+	    }
 	}
       else
 	{
@@ -2364,18 +2450,19 @@ http2_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
     {
       if (!(hc->flags & HTTP_CONN_F_CONNECT_UDP_DRAFT03))
 	{
-	  HTTP_DBG (1, "CONNECT-UDP method but masque-connect-udp-draft-03 not enabled");
-	  http2_respond_early (hc, req, HTTP_STATUS_NOT_IMPLEMENTED);
-	  return HTTP_SM_STOP;
+	  HTTP_DBG_DETAIL ("CONNECT-UDP method but masque-connect-udp-draft-03 not enabled");
+	  early_status = HTTP_STATUS_NOT_IMPLEMENTED;
+	  goto early_response;
 	}
       req->req_flags |= HTTP_REQ_F_IS_TUNNEL;
+      bool draft03 = control_data.scheme != HTTP_URL_SCHEME_HTTPS;
+      http_access_log_set_udp_format (req, draft03);
       if (!(hc->flags & HTTP_CONN_F_UDP_TUNNEL_DGRAM))
 	req->app_reply_next_state = HTTP_REQ_STATE_TUNNEL;
       /* HTTPS form uses RFC capsules with authority routing. */
-      else if (control_data.scheme == HTTP_URL_SCHEME_HTTPS)
-	req->app_reply_next_state = HTTP_REQ_STATE_UDP_TUNNEL;
       else
-	req->app_reply_next_state = HTTP_REQ_STATE_UDP_TUNNEL_DRAFT03;
+	req->app_reply_next_state =
+	  draft03 ? HTTP_REQ_STATE_UDP_TUNNEL_DRAFT03 : HTTP_REQ_STATE_UDP_TUNNEL;
       req->upgrade_proto = HTTP_UPGRADE_PROTO_NA;
       http_io_as_add_want_read_ntf (req);
     }
@@ -2441,7 +2528,7 @@ http2_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
 
   svm_fifo_seg_t segs[2] = { { (u8 *) &msg, sizeof (msg) },
 			     { wrk->header_list, req->control_data_len } };
-  HTTP_DBG (3, "%U", format_http_bytes, wrk->header_list, (uword) req->control_data_len);
+  HTTP_DBG_DETAIL ("%U", format_http_bytes, wrk->header_list, (uword) req->control_data_len);
   http_io_as_write_segs (req, segs, 2, 0);
   if (new_state == HTTP_REQ_STATE_WAIT_APP_REPLY)
     http2_req_wait_app_reply (req);
@@ -2450,9 +2537,17 @@ http2_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
   req->req_flags |= HTTP_REQ_F_RX_HEADERS_RECEIVED;
   http_app_worker_rx_notify (req);
 
-  if (req->stream_id > hc->last_processed_stream_id)
+  if (clib_net_to_host_u32 (req->stream_id) > clib_net_to_host_u32 (hc->last_processed_stream_id))
     hc->last_processed_stream_id = req->stream_id;
 
+  return HTTP_SM_STOP;
+
+early_response:
+  /* These responses take precedence over the missing-body stream error. */
+  if (PREDICT_FALSE (body_missing && http_access_log_is_enabled (hc)))
+    http_access_log_start_multiplexed (hc, req, clib_net_to_host_u32 (req->stream_id),
+				       &control_data);
+  http2_respond_early (hc, req, early_status);
   return HTTP_SM_STOP;
 }
 
@@ -2476,8 +2571,8 @@ http2_req_state_transport_io_more_streaming_data (http_ctx_t *hc, http_ctx_t *re
     }
   if (req->payload_len)
     {
-      http_body_stat_add (hc, HTTP_STAT_RECEIVED, HTTP_BODY_STAT_BYTES,
-			  http_io_as_write (req, req->payload, req->payload_len));
+      http_body_bytes_add (hc, req, HTTP_STAT_RECEIVED,
+			   http_io_as_write (req, req->payload, req->payload_len));
       http_app_worker_rx_notify (req);
     }
   if ((req->req_flags & HTTP_REQ_F_PEER_CLOSED) && http_req_rx_mark_eof (req))
@@ -2501,7 +2596,7 @@ http2_req_state_transport_io_more_data (http_ctx_t *hc, http_ctx_t *req,
 
   if (req->payload_len > req->to_recv)
     {
-      HTTP_DBG (1, "received more data than expected");
+      HTTP_DBG_DETAIL ("received more data than expected");
       http2_stream_error (hc, req, HTTP2_ERROR_PROTOCOL_ERROR);
       return HTTP_SM_STOP;
     }
@@ -2511,20 +2606,20 @@ http2_req_state_transport_io_more_data (http_ctx_t *hc, http_ctx_t *req,
   req->to_recv -= req->payload_len;
   if ((req->req_flags & HTTP_REQ_F_PEER_CLOSED) && req->to_recv != 0)
     {
-      HTTP_DBG (1, "peer closed stream but don't send all data");
+      HTTP_DBG_LIFECYCLE ("peer closed stream but don't send all data");
       http2_stream_error (hc, req, HTTP2_ERROR_PROTOCOL_ERROR);
       return HTTP_SM_STOP;
     }
   max_enq = http_io_as_max_write (req);
   if (max_enq < req->payload_len)
     {
-      HTTP_DBG (1, "app's rx fifo full");
+      HTTP_DBG_IO ("app's rx fifo full");
       http2_stream_error (hc, req, HTTP2_ERROR_INTERNAL_ERROR);
       return HTTP_SM_STOP;
     }
   if (req->payload_len)
-    http_body_stat_add (hc, HTTP_STAT_RECEIVED, HTTP_BODY_STAT_BYTES,
-			http_io_as_write (req, req->payload, req->payload_len));
+    http_body_bytes_add (hc, req, HTTP_STAT_RECEIVED,
+			 http_io_as_write (req, req->payload, req->payload_len));
   if (req->to_recv == 0)
     {
       http_body_finish (hc, req, HTTP_STAT_RECEIVED, HTTP_BODY_STAT_COMPLETED);
@@ -2569,10 +2664,10 @@ http2_req_state_tunnel_rx (http_ctx_t *hc, http_ctx_t *req, transport_send_param
 {
   u32 max_enq;
 
-  HTTP_DBG (1, "tunnel received data from peer %u", req->payload_len);
+  HTTP_DBG_IO ("tunnel received data from peer %u", req->payload_len);
   if (req->req_flags & HTTP_REQ_F_APP_CLOSED && !(req->req_flags & HTTP_REQ_F_SHUTDOWN_TUNNEL))
     {
-      HTTP_DBG (1, "proxy app closed, going to reset stream");
+      HTTP_DBG_LIFECYCLE ("proxy app closed, going to reset stream");
       http2_stream_error (hc, req, HTTP2_ERROR_CONNECT_ERROR);
       return HTTP_SM_STOP;
     }
@@ -2580,11 +2675,12 @@ http2_req_state_tunnel_rx (http_ctx_t *hc, http_ctx_t *req, transport_send_param
   max_enq = http_io_as_max_write (req);
   if (max_enq < req->payload_len)
     {
-      HTTP_DBG (1, "not enough space in app fifo (%u)", max_enq);
+      HTTP_DBG_IO ("not enough space in app fifo (%u)", max_enq);
       http2_stream_error (hc, req, HTTP2_ERROR_INTERNAL_ERROR);
       return HTTP_SM_STOP;
     }
-  http_io_as_write (req, req->payload, req->payload_len);
+  http_access_log_body_bytes_add (req, HTTP_STAT_RECEIVED,
+				  http_io_as_write (req, req->payload, req->payload_len));
   if (http2_req_uses_tunnel_rx_watermark (hc, req))
     http2_req_check_tunnel_win_update (hc, req);
   http_app_worker_rx_notify (req);
@@ -2600,7 +2696,7 @@ http2_req_state_udp_tunnel_rx_inline (http_ctx_t *hc, http_ctx_t *req, u8 is_dra
   u8 *p = req->payload;
   u8 update_window = 0;
 
-  HTTP_DBG (1, "udp tunnel received data from peer");
+  HTTP_DBG_IO ("udp tunnel received data from peer");
 
   if (req->payload_len == 0)
     goto check_fin;
@@ -2617,7 +2713,7 @@ http2_req_state_udp_tunnel_rx_inline (http_ctx_t *hc, http_ctx_t *req, u8 is_dra
 	      update_window |= req->our_stream_window == 0;
 	      goto check_fin;
 	    case HTTP_CAPSULE_INVALID:
-	      HTTP_DBG (1, "invalid capsule");
+	      HTTP_DBG_DETAIL ("invalid capsule");
 	      http2_stream_error (hc, req, HTTP2_ERROR_PROTOCOL_ERROR);
 	      return HTTP_SM_STOP;
 	    case HTTP_CAPSULE_SKIP:
@@ -2637,7 +2733,7 @@ http2_req_state_udp_tunnel_rx_inline (http_ctx_t *hc, http_ctx_t *req, u8 is_dra
 	  if (PREDICT_FALSE (space < staged_len || space - staged_len < dgram_size ||
 			     http_io_as_rx_stage (req, offset, p, n_read)))
 	    {
-	      HTTP_DBG (1, "skip datagram that cannot fit in app rx fifo (%u)", dgram_size);
+	      HTTP_DBG_IO ("skip datagram that cannot fit in app rx fifo (%u)", dgram_size);
 	      rx->state = HTTP_CAPSULE_RX_SKIP;
 	    }
 	}
@@ -2658,7 +2754,11 @@ http2_req_state_udp_tunnel_rx_inline (http_ctx_t *hc, http_ctx_t *req, u8 is_dra
 	    {
 	      u32 staged_len = req->tunnel_rx_staged_len;
 	      if (!http_io_as_rx_stage (req, staged_len, (const u8 *) &hdr, sizeof (hdr)))
-		req->tunnel_rx_staged_len += sizeof (hdr) + rx->payload_len;
+		{
+		  req->tunnel_rx_staged_len += sizeof (hdr) + rx->payload_len;
+		  if (PREDICT_FALSE (req->access_log != 0))
+		    req->access_log->udp_rx_staged_bytes += rx->payload_len;
+		}
 	      continue;
 	    }
 	  if (PREDICT_FALSE (
@@ -2667,6 +2767,7 @@ http2_req_state_udp_tunnel_rx_inline (http_ctx_t *hc, http_ctx_t *req, u8 is_dra
 	      update_window = 1;
 	      continue;
 	    }
+	  http_access_log_body_bytes_add (req, HTTP_STAT_RECEIVED, hdr.data_length);
 	  http_app_worker_rx_notify (req);
 	}
     }
@@ -2675,7 +2776,7 @@ check_fin:
   if (PREDICT_FALSE ((req->req_flags & HTTP_REQ_F_PEER_CLOSED) &&
 		     !http_capsule_rx_at_boundary (rx)))
     {
-      HTTP_DBG (1, "END_STREAM truncates capsule");
+      HTTP_DBG_DETAIL ("END_STREAM truncates capsule");
       http2_stream_error (hc, req, HTTP2_ERROR_PROTOCOL_ERROR);
       return HTTP_SM_STOP;
     }
@@ -2754,12 +2855,12 @@ http2_req_state_wait_app_reply (http_ctx_t *hc, http_ctx_t *req, transport_send_
 	      return HTTP_SM_STOP;
 	    }
 	}
+      http_access_log_accept_tunnel (req, next_state);
     }
 
   req->tunnel_rx_staged_len = 0;
   /* add response to stream scheduler */
-  HTTP_DBG (1, "adding to headers queue req_index %x",
-	    ((http_req_handle_t) req->hr_req_handle).req_index);
+  HTTP_DBG_IO ("req=%U adding to headers queue", HTTP_REQ_FMT_ARGS (req));
   he = clib_llist_elt (wrk->ctx_pool, hc->new_tx_streams);
   clib_llist_add_tail (wrk->ctx_pool, stream_sched_list, req, he);
   req->dispatch_headers_cb = http2_sched_dispatch_resp_headers;
@@ -2773,6 +2874,11 @@ http2_req_state_wait_app_reply (http_ctx_t *hc, http_ctx_t *req, transport_send_
       session_t *as = session_get (req->c_s_index, req->c_thread_index);
       /* For UDP, a partial datagram stays unpublished at the new tail. */
       svm_fifo_enqueue_nocopy (as->rx_fifo, staged_len);
+      if (PREDICT_FALSE (req->access_log != 0))
+	http_access_log_body_bytes_add (req, HTTP_STAT_RECEIVED,
+					http_req_state_is_udp_tunnel (next_state) ?
+					  req->access_log->udp_rx_staged_bytes :
+					  staged_len);
       http_app_worker_rx_notify (req);
     }
   if (http2_req_uses_tunnel_rx_watermark (hc, req))
@@ -2790,8 +2896,7 @@ http2_req_state_app_io_more_data (http_ctx_t *hc, http_ctx_t *req, transport_sen
   ASSERT (!clib_llist_elt_is_linked (req, stream_sched_list));
 
   /* add data back to stream scheduler */
-  HTTP_DBG (1, "adding to data queue req_index %x",
-	    ((http_req_handle_t) req->hr_req_handle).req_index);
+  HTTP_DBG_IO ("req=%U adding to data queue", HTTP_REQ_FMT_ARGS (req));
   http2_req_schedule_data_tx (hc, req);
   if (hc->peer_window > 0)
     http2_conn_schedule (hc, hc->c_thread_index);
@@ -2808,8 +2913,7 @@ http2_req_state_app_io_more_streaming_data (http_ctx_t *hc, http_ctx_t *req,
   /* shutdown can queue stream before pending app TX event is handled */
   if (!clib_llist_elt_is_linked (req, stream_sched_list))
     {
-      HTTP_DBG (1, "adding to data queue req_index %x",
-		((http_req_handle_t) req->hr_req_handle).req_index);
+      HTTP_DBG_IO ("req=%U adding to data queue", HTTP_REQ_FMT_ARGS (req));
       http2_req_schedule_data_tx (hc, req);
       if (hc->peer_window > 0 || http2_req_tx_empty_eof (req))
 	http2_conn_schedule (hc, hc->c_thread_index);
@@ -2839,8 +2943,7 @@ http2_req_state_wait_app_method (http_ctx_t *hc, http_ctx_t *req, transport_send
   ASSERT (!clib_llist_elt_is_linked (req, stream_sched_list));
 
   /* add response to stream scheduler */
-  HTTP_DBG (1, "adding to headers queue req_index %x",
-	    ((http_req_handle_t) req->hr_req_handle).req_index);
+  HTTP_DBG_IO ("req=%U adding to headers queue", HTTP_REQ_FMT_ARGS (req));
   he = clib_llist_elt (wrk->ctx_pool, hc->new_tx_streams);
   clib_llist_add_tail (wrk->ctx_pool, stream_sched_list, req, he);
   http2_conn_schedule (hc, hc->c_thread_index);
@@ -2859,7 +2962,7 @@ static http_sm_result_t
 http2_req_state_tunnel_tx (http_ctx_t *hc, http_ctx_t *req, transport_send_params_t *sp,
 			   http2_error_t *error)
 {
-  HTTP_DBG (1, "tunnel received data from app");
+  HTTP_DBG_IO ("tunnel received data from app");
 
   /* zero-copy proxy app can program new tx event before we were able to send
    * previous payload, because fifos are shared, UDP/TCP clears evt on rx and
@@ -2873,8 +2976,7 @@ http2_req_state_tunnel_tx (http_ctx_t *hc, http_ctx_t *req, transport_send_param
     }
 
   /* add data back to stream scheduler */
-  HTTP_DBG (1, "adding to data queue req_index %x",
-	    ((http_req_handle_t) req->hr_req_handle).req_index);
+  HTTP_DBG_IO ("req=%U adding to data queue", HTTP_REQ_FMT_ARGS (req));
   http2_req_schedule_data_tx (hc, req);
   if (hc->peer_window > 0 || http2_req_tx_empty_dgram (req))
     http2_conn_schedule (hc, hc->c_thread_index);
@@ -2949,7 +3051,7 @@ http2_req_run_state_machine (http_ctx_t *hc, http_ctx_t *req, transport_send_par
 
       if (res == HTTP_SM_ERROR)
 	{
-	  HTTP_DBG (1, "protocol error %U", format_http2_error, error);
+	  HTTP_DBG_DETAIL ("protocol error %U", format_http2_error, error);
 	  return error;
 	}
     }
@@ -3042,19 +3144,19 @@ http2_handle_headers_frame (http_ctx_t *hc, http2_frame_header_t *fh)
       /* streams initiated by client must use odd-numbered stream id */
       if ((stream_id_ho & 1) == 0)
 	{
-	  HTTP_DBG (1, "invalid stream id %u", stream_id_ho);
+	  HTTP_DBG_DETAIL ("invalid stream id %u", stream_id_ho);
 	  return HTTP2_ERROR_PROTOCOL_ERROR;
 	}
       /* stream id must be greater than all streams that client has opened */
       if (stream_id_ho <= hc->last_opened_stream_id)
 	{
-	  HTTP_DBG (1, "closed stream id %u", stream_id_ho);
+	  HTTP_DBG_DETAIL ("closed stream id %u", stream_id_ho);
 	  return HTTP2_ERROR_STREAM_CLOSED;
 	}
       hc->last_opened_stream_id = stream_id_ho;
       if (hc->req_num == hc->settings.max_concurrent_streams)
 	{
-	  HTTP_DBG (1, "SETTINGS_MAX_CONCURRENT_STREAMS exceeded");
+	  HTTP_DBG_DETAIL ("SETTINGS_MAX_CONCURRENT_STREAMS exceeded");
 	  http_stream_stat_inc (hc->c_thread_index, HTTP_VERSION_2,
 				HTTP_STREAM_STAT_PEER_STREAM_REFUSED);
 	  http2_schedule_rst_stream (hc, fh->stream_id, HTTP2_ERROR_REFUSED_STREAM);
@@ -3103,7 +3205,7 @@ http2_handle_headers_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 	    {
 	      /* client can receive error response from server when still
 	       * sending content */
-	      HTTP_DBG (1, "server send response while client sending data");
+	      HTTP_DBG_IO ("server send response while client sending data");
 	      http_io_as_drain_all (req);
 	      hc->state = HTTP_CONN_STATE_CLOSED;
 	      http_req_state_change (req, HTTP_REQ_STATE_WAIT_TRANSPORT_REPLY);
@@ -3123,7 +3225,7 @@ http2_handle_headers_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 read_headers:
   if (!(fh->flags & HTTP2_FRAME_FLAG_END_HEADERS))
     {
-      HTTP_DBG (1, "fragmented headers stream id %u", clib_net_to_host_u32 (fh->stream_id));
+      HTTP_DBG_IO ("fragmented headers stream id %u", clib_net_to_host_u32 (fh->stream_id));
       hc->rx_expect = HTTP2_RX_EXPECT_CONTINUATION;
       hc->continuation_stream_id = fh->stream_id;
       vec_validate (hc->unparsed_headers, clib_max (fh->length, 1) - 1);
@@ -3168,7 +3270,7 @@ http2_handle_continuation_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   if (fh->stream_id != hc->continuation_stream_id)
     {
-      HTTP_DBG (1, "invalid stream id %u", clib_net_to_host_u32 (fh->stream_id));
+      HTTP_DBG_DETAIL ("invalid stream id %u", clib_net_to_host_u32 (fh->stream_id));
       return HTTP2_ERROR_PROTOCOL_ERROR;
     }
 
@@ -3210,7 +3312,7 @@ http2_handle_data_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   if (fh->stream_id == 0)
     {
-      HTTP_DBG (1, "DATA frame with stream id 0");
+      HTTP_DBG_DETAIL ("DATA frame with stream id 0");
       return HTTP2_ERROR_PROTOCOL_ERROR;
     }
 
@@ -3225,7 +3327,7 @@ http2_handle_data_frame (http_ctx_t *hc, http2_frame_header_t *fh)
     {
       if (clib_net_to_host_u32 (fh->stream_id) <= hc->last_opened_stream_id)
 	{
-	  HTTP_DBG (1, "stream %u closed, ignoring frame", clib_net_to_host_u32 (fh->stream_id));
+	  HTTP_DBG_IO ("stream %u closed, ignoring frame", clib_net_to_host_u32 (fh->stream_id));
 	  http_io_ts_drain (hc, fh->length);
 	  http2_schedule_protocol_rst_stream (hc, fh->stream_id, HTTP2_ERROR_STREAM_CLOSED);
 	  return HTTP2_ERROR_NO_ERROR;
@@ -3241,7 +3343,7 @@ http2_handle_data_frame (http_ctx_t *hc, http2_frame_header_t *fh)
       ((pending_tunnel || !(req->req_flags & HTTP_REQ_F_IS_TUNNEL)) &&
        (hc->flags & HTTP_CONN_F_IS_SERVER) && req->stream_state != HTTP2_STREAM_STATE_OPEN))
     {
-      HTTP_DBG (1, "error: stream already half-closed");
+      HTTP_DBG_DETAIL ("error: stream already half-closed");
       http_io_ts_drain (hc, fh->length);
       http2_stream_error (hc, req, HTTP2_ERROR_STREAM_CLOSED);
       return HTTP2_ERROR_NO_ERROR;
@@ -3258,8 +3360,8 @@ http2_handle_data_frame (http_ctx_t *hc, http2_frame_header_t *fh)
     {
       /* RFC 9113 section 6.9.3 permits a stream error while the peer applies
        * a reduction in SETTINGS_INITIAL_WINDOW_SIZE. */
-      HTTP_DBG (1, "error: peer violated stream flow control, stream window %u exceeded",
-		req->our_stream_window);
+      HTTP_DBG_DETAIL ("error: peer violated stream flow control, stream window %u exceeded",
+		       req->our_stream_window);
       http_io_ts_drain (hc, fh->length);
       http2_stream_error (hc, req, HTTP2_ERROR_FLOW_CONTROL_ERROR);
       return HTTP2_ERROR_NO_ERROR;
@@ -3283,7 +3385,7 @@ http2_handle_data_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   if (fh->flags & HTTP2_FRAME_FLAG_END_STREAM)
     {
-      HTTP_DBG (1, "END_STREAM flag set");
+      HTTP_DBG_LIFECYCLE ("END_STREAM flag set");
       req->req_flags |= HTTP_REQ_F_PEER_CLOSED;
       if (req->req_flags & HTTP_REQ_F_IS_TUNNEL)
 	{
@@ -3317,7 +3419,7 @@ http2_handle_data_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   if (fh->length == 0)
     {
-      HTTP_DBG (1, "zero length payload");
+      HTTP_DBG_IO ("zero length payload");
       if (fh->flags & HTTP2_FRAME_FLAG_END_STREAM)
 	return http2_req_rx_empty_eof (hc, req);
       return HTTP2_ERROR_NO_ERROR;
@@ -3325,7 +3427,7 @@ http2_handle_data_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   if (!pending_tunnel && !http2_req_state_is_rx_valid (req))
     {
-      HTTP_DBG (1, "unexpected DATA frame");
+      HTTP_DBG_DETAIL ("unexpected DATA frame");
       return HTTP2_ERROR_PROTOCOL_ERROR;
     }
 
@@ -3355,8 +3457,8 @@ http2_handle_data_frame (http_ctx_t *hc, http2_frame_header_t *fh)
       !http2_req_uses_tunnel_rx_watermark (hc, req))
     http2_req_schedule_win_update (hc, req);
 
-  HTTP_DBG (1, "run state machine '%U' req_index %x", format_http_req_state, req->req_state,
-	    ((http_req_handle_t) req->hr_req_handle).req_index);
+  HTTP_DBG_IO ("req=%U run state machine '%U'", HTTP_REQ_FMT_ARGS (req), format_http_req_state,
+	       req->req_state);
   bool window_exhausted = !req->our_stream_window && !(req->req_flags & HTTP_REQ_F_PEER_CLOSED);
   rv = http2_req_run_state_machine (hc, req, 0, 0);
   if (PREDICT_FALSE (window_exhausted && rv == HTTP2_ERROR_NO_ERROR))
@@ -3382,7 +3484,7 @@ http2_handle_window_update_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   if (fh->length != HTTP2_WINDOW_UPDATE_LENGTH)
     {
-      HTTP_DBG (1, "invalid payload length");
+      HTTP_DBG_DETAIL ("invalid payload length");
       return HTTP2_ERROR_FRAME_SIZE_ERROR;
     }
 
@@ -3392,8 +3494,8 @@ http2_handle_window_update_frame (http_ctx_t *hc, http2_frame_header_t *fh)
   rv = http2_frame_read_window_update (&win_increment, rx_buf, fh->length);
   if (rv != HTTP2_ERROR_NO_ERROR)
     {
-      HTTP_DBG (1, "invalid WINDOW_UPDATE frame (stream id %u)",
-		clib_net_to_host_u32 (fh->stream_id));
+      HTTP_DBG_DETAIL ("invalid WINDOW_UPDATE frame (stream id %u)",
+		       clib_net_to_host_u32 (fh->stream_id));
       /* error on the connection flow-control window is connection error */
       if (fh->stream_id == 0)
 	return rv;
@@ -3406,8 +3508,8 @@ http2_handle_window_update_frame (http_ctx_t *hc, http2_frame_header_t *fh)
       return HTTP2_ERROR_NO_ERROR;
     }
 
-  HTTP_DBG (1, "WINDOW_UPDATE %u (stream id %u)", win_increment,
-	    clib_net_to_host_u32 (fh->stream_id));
+  HTTP_DBG_IO ("WINDOW_UPDATE %u (stream id %u)", win_increment,
+	       clib_net_to_host_u32 (fh->stream_id));
   if (fh->stream_id == 0)
     {
       if (win_increment > (HTTP2_WIN_SIZE_MAX - hc->peer_window))
@@ -3426,8 +3528,8 @@ http2_handle_window_update_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 	{
 	  if (clib_net_to_host_u32 (fh->stream_id) > hc->last_opened_stream_id)
 	    {
-	      HTTP_DBG (1, "received WINDOW_UPDATE frame on idle stream (stream id %u)",
-			clib_net_to_host_u32 (fh->stream_id));
+	      HTTP_DBG_DETAIL ("received WINDOW_UPDATE frame on idle stream (stream id %u)",
+			       clib_net_to_host_u32 (fh->stream_id));
 	      return HTTP2_ERROR_PROTOCOL_ERROR;
 	    }
 	  /* ignore window update on closed stream */
@@ -3531,7 +3633,7 @@ http2_handle_settings_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 	      hc->connect_deadline = 0;
 	      http_conn_timer_update (hc);
 	    }
-	  HTTP_DBG (1, "client connection established");
+	  HTTP_DBG_LIFECYCLE ("client connection established");
 	  u32 hc_index = hc->hc_hc_index;
 	  clib_thread_index_t thread_index = hc->c_thread_index;
 	  req = http2_conn_alloc_req (hc_index, thread_index, 1);
@@ -3559,7 +3661,7 @@ http2_handle_rst_stream_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   if (fh->length != HTTP2_RST_STREAM_LENGTH)
     {
-      HTTP_DBG (1, "invalid payload length");
+      HTTP_DBG_DETAIL ("invalid payload length");
       return HTTP2_ERROR_FRAME_SIZE_ERROR;
     }
 
@@ -3568,16 +3670,14 @@ http2_handle_rst_stream_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   http_io_ts_read (hc, (u8 *) &error, sizeof (error), 0);
 
-  /* An empty END_STREAM can still be queued after the request is freed. */
+  /* A pending END_STREAM can belong to a stream that has already retired. */
   http_worker_t *wrk = http_worker_get (hc->c_thread_index);
-  uword *fin = hash_get (wrk->h2_pending_end_streams, http2_end_stream_key (hc, fh->stream_id));
-  if (fin)
-    http2_ctrl_msg_free (wrk, hc, clib_llist_elt (wrk->ctrl_msg_pool, *fin));
+  http2_cancel_end_stream (wrk, hc, fh->stream_id);
 
   req = http2_conn_get_req (hc, fh->stream_id);
   if (!req && clib_net_to_host_u32 (fh->stream_id) > hc->last_opened_stream_id)
     {
-      HTTP_DBG (1, "invalid stream-id");
+      HTTP_DBG_DETAIL ("invalid stream-id");
       return HTTP2_ERROR_PROTOCOL_ERROR;
     }
 
@@ -3585,7 +3685,7 @@ http2_handle_rst_stream_frame (http_ctx_t *hc, http2_frame_header_t *fh)
   http2_reset_stat_inc (hc->c_thread_index, HTTP_STAT_RECEIVED, clib_net_to_host_u32 (error));
   if (!req)
     {
-      HTTP_DBG (1, "stream %u closed, ignoring frame", clib_net_to_host_u32 (fh->stream_id));
+      HTTP_DBG_IO ("stream %u closed, ignoring frame", clib_net_to_host_u32 (fh->stream_id));
       return HTTP2_ERROR_NO_ERROR;
     }
 
@@ -3646,7 +3746,7 @@ http2_handle_goaway_frame (http_ctx_t *hc, http2_frame_header_t *fh)
 
   if (fh->length < HTTP2_GOAWAY_MIN_SIZE)
     {
-      HTTP_DBG (1, "invalid payload length");
+      HTTP_DBG_DETAIL ("invalid payload length");
       return HTTP2_ERROR_FRAME_SIZE_ERROR;
     }
 
@@ -3661,8 +3761,8 @@ http2_handle_goaway_frame (http_ctx_t *hc, http2_frame_header_t *fh)
   if (rv != HTTP2_ERROR_NO_ERROR)
     return rv;
 
-  HTTP_DBG (1, "received GOAWAY %U, last stream id %u", format_http2_error,
-	    error_code, last_stream_id);
+  HTTP_DBG_LIFECYCLE ("transport=%U last_stream_id=%u received GOAWAY %U", HTTP_CTX_FMT_ARGS (hc),
+		      last_stream_id, format_http2_error, error_code);
   http2_goaway_stat_inc (hc->c_thread_index, HTTP_STAT_RECEIVED, error_code);
 
   if (error_code == HTTP2_ERROR_NO_ERROR)
@@ -3682,12 +3782,14 @@ http2_handle_goaway_frame (http_ctx_t *hc, http2_frame_header_t *fh)
     {
       if (hc->state != HTTP_CONN_STATE_CLOSED)
 	http_conn_stat_inc_for_ctx (hc, HTTP_CONN_STAT_RESET_BY_PEER);
-#if HTTP_DEBUG
+#if HTTP_DEBUG >= HTTP_DEBUG_LEVEL_DETAIL
       if (fh->length > HTTP2_GOAWAY_MIN_SIZE)
-	clib_warning ("additional debug data: %U", format_http_bytes,
-		      rx_buf + HTTP2_GOAWAY_MIN_SIZE, (uword) (fh->length - HTTP2_GOAWAY_MIN_SIZE));
+	HTTP_DBG_DETAIL ("additional debug data: %U", format_http_bytes,
+			 rx_buf + HTTP2_GOAWAY_MIN_SIZE,
+			 (uword) (fh->length - HTTP2_GOAWAY_MIN_SIZE));
 #endif
       /* connection error */
+      http2_conn_abort_access_logs (hc);
       if (hc->flags & HTTP_CONN_F_IS_SERVER)
 	{
 	  hash_foreach (stream_id, req_index, hc->req_by_stream_id, ({
@@ -3735,7 +3837,7 @@ http2_handle_push_promise (http_ctx_t *hc, http2_frame_header_t *fh)
 {
   if (hc->flags & HTTP_CONN_F_IS_SERVER)
     {
-      HTTP_DBG (1, "error: server received PUSH_PROMISE");
+      HTTP_DBG_DETAIL ("error: server received PUSH_PROMISE");
       return HTTP2_ERROR_PROTOCOL_ERROR;
     }
   /* TODO: client */
@@ -3881,8 +3983,8 @@ http2_app_tx_callback (http_ctx_t *hc, u32 req_index, transport_send_params_t *s
   http_ctx_t *req;
   http2_error_t rv;
 
-  HTTP_DBG (1, "hc [%u]%x req_index %x", hc->c_thread_index, hc->hc_hc_index,
-	    req_index);
+  HTTP_DBG_IO ("transport=%U req=%U", HTTP_CTX_FMT_ARGS (hc),
+	       HTTP_CTX_INDEX_FMT_ARGS (hc->c_thread_index, req_index));
   req = http_ctx_get_w_thread (req_index, hc->c_thread_index);
 
   /* After pointer cancellation, a fully delivered response can leave a new request queued. */
@@ -3948,17 +4050,16 @@ http2_app_tx_callback (http_ctx_t *hc, u32 req_index, transport_send_params_t *s
 	}
       else
 	{
-	  HTTP_DBG (1,
-		    "hc [%u]%x invalid tx state: http req state "
-		    "'%U', session state '%U'",
-		    hc->c_thread_index, hc->hc_hc_index, format_http_req_state, req->req_state,
-		    format_http_conn_state, hc);
+	  HTTP_DBG_DETAIL ("transport=%U req=%U invalid tx state: http req state "
+			   "'%U', session state '%U'",
+			   HTTP_CTX_FMT_ARGS (hc), HTTP_REQ_FMT_ARGS (req), format_http_req_state,
+			   req->req_state, format_http_conn_state, hc);
 	  http2_stream_error (hc, req, HTTP2_ERROR_INTERNAL_ERROR);
 	  return;
 	}
     }
 
-  HTTP_DBG (1, "run state machine");
+  HTTP_DBG_IO ("run state machine");
   rv = http2_req_run_state_machine (hc, req, sp, 1);
   if (rv != HTTP2_ERROR_NO_ERROR)
     {
@@ -3980,8 +4081,8 @@ http2_app_rx_evt_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t th
     return;
 
   req = http_ctx_get_w_thread (req_index, thread_index);
-  HTTP_DBG (1, "received app read notification stream id %u",
-	    clib_net_to_host_u32 (req->stream_id));
+  HTTP_DBG_IO ("received app read notification stream id %u",
+	       clib_net_to_host_u32 (req->stream_id));
   /* send stream window update if app read data in rx fifo and we expect more
    * data (we don't receive frame with END_STREAM flag set) */
   if (!(req->req_flags & HTTP_REQ_F_PEER_CLOSED))
@@ -4006,14 +4107,17 @@ http2_app_close_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t thr
   http_ctx_t *req;
   u8 close_streaming_client;
 
-  HTTP_DBG (1, "hc [%u]%x req_index %x", hc->c_thread_index, hc->hc_hc_index,
-	    req_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U req=%U", HTTP_CTX_FMT_ARGS (hc),
+		      HTTP_CTX_INDEX_FMT_ARGS (hc->c_thread_index, req_index));
   req = http_ctx_get_w_thread (req_index, thread_index);
   if (!req)
     {
-      HTTP_DBG (1, "req already deleted");
+      HTTP_DBG_LIFECYCLE ("req already deleted");
       return;
     }
+
+  if (req->req_flags & HTTP_REQ_F_H2_TUNNEL_CLOSE_PENDING)
+    return;
 
   if (req->req_flags & HTTP_REQ_F_IS_TUNNEL)
     req->req_flags |= HTTP_REQ_F_APP_CLOSED;
@@ -4089,7 +4193,7 @@ http2_app_close_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t thr
       (!is_shutdown && !(hc->flags & HTTP_CONN_F_IS_SERVER) && http2_req_body_received (req)))
     {
       u8 is_parent = req->req_flags & HTTP_REQ_F_IS_PARENT;
-      HTTP_DBG (1, "nothing more to send, confirm close");
+      HTTP_DBG_LIFECYCLE ("nothing more to send, confirm close");
       if (tunnel_tx_closed && !is_parent)
 	http2_schedule_rst_stream (hc, req->stream_id,
 				   hc->flags & HTTP_CONN_F_IS_SERVER ? HTTP2_ERROR_NO_ERROR :
@@ -4097,7 +4201,8 @@ http2_app_close_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t thr
       http2_stream_close (req, hc);
       if (is_parent)
 	{
-	  HTTP_DBG (1, "app closed parent, closing connection");
+	  HTTP_DBG_LIFECYCLE ("app closed parent, closing connection");
+	  http2_conn_abort_access_logs (hc);
 	  if (clib_llist_elt_is_linked (hc, sched_list))
 	    clib_llist_remove (http_worker_get (hc->c_thread_index)->ctx_pool, sched_list, hc);
 	  http_shutdown_transport (hc);
@@ -4117,7 +4222,7 @@ http2_app_close_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t thr
 	  if (req->stream_state == HTTP2_STREAM_STATE_OPEN && !req->our_stream_window &&
 	      !is_shutdown)
 	    {
-	      HTTP_DBG (1, "app has unread data, going to reset stream");
+	      HTTP_DBG_LIFECYCLE ("app has unread data, going to reset stream");
 	      http2_stream_error (hc, req, HTTP2_ERROR_CONNECT_ERROR);
 	    }
 	  else if (!req->dispatch_headers_cb)
@@ -4127,14 +4232,13 @@ http2_app_close_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t thr
       if (!clib_llist_elt_is_linked (req, stream_sched_list) &&
 	  req->req_state == HTTP_REQ_STATE_TUNNEL)
 	{
-	  HTTP_DBG (1, "adding to data queue req_index %x",
-		    ((http_req_handle_t) req->hr_req_handle).req_index);
+	  HTTP_DBG_IO ("req=%U adding to data queue", HTTP_REQ_FMT_ARGS (req));
 	  http2_req_schedule_data_tx (hc, req);
 	  if (hc->peer_window > 0)
 	    http2_conn_schedule (hc, hc->c_thread_index);
 	}
     }
-  HTTP_DBG (1, "wait for all data to be written to ts");
+  HTTP_DBG_IO ("wait for all data to be written to ts");
 }
 
 static void
@@ -4143,8 +4247,8 @@ http2_app_reset_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t thr
   http_worker_t *wrk = http_worker_get (thread_index);
   http_ctx_t *req;
 
-  HTTP_DBG (1, "hc [%u]%x req_index %x", hc->c_thread_index, hc->hc_hc_index,
-	    req_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U req=%U", HTTP_CTX_FMT_ARGS (hc),
+		      HTTP_CTX_INDEX_FMT_ARGS (hc->c_thread_index, req_index));
   req = http_ctx_get_w_thread (req_index, thread_index);
   req->req_flags |= HTTP_REQ_F_APP_CLOSED;
   http_stream_stat_inc (thread_index, HTTP_VERSION_2, HTTP_STREAM_STAT_STREAM_RESET_BY_APP);
@@ -4156,8 +4260,9 @@ http2_app_reset_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t thr
 				 HTTP2_ERROR_INTERNAL_ERROR);
   if (req->req_flags & HTTP_REQ_F_IS_PARENT)
     {
-      HTTP_DBG (1, "app closed parent, closing connection");
+      HTTP_DBG_LIFECYCLE ("app closed parent, closing connection");
       http_conn_stat_inc_for_ctx (hc, HTTP_CONN_STAT_RESET_BY_APP);
+      http2_conn_abort_access_logs (hc);
       http_disconnect_transport (hc);
       if (clib_llist_elt_is_linked (hc, sched_list))
 	clib_llist_remove (wrk->ctx_pool, sched_list, hc);
@@ -4169,7 +4274,7 @@ http2_app_reset_callback (http_ctx_t *hc, u32 req_index, clib_thread_index_t thr
 static int
 http2_transport_connected_callback (http_ctx_t *hc)
 {
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
   hc->flags |= HTTP_CONN_F_EXPECT_SERVER_SETTINGS;
   http2_conn_init (hc, 1);
   return 0;
@@ -4195,7 +4300,7 @@ http2_rx_expect_client_preface (http_ctx_t *hc)
   u32 hc_index = hc->hc_hc_index;
   clib_thread_index_t thread_index = hc->c_thread_index;
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_IO ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
 
   if (hc->flags & HTTP_CONN_F_NEED_REINIT)
     {
@@ -4208,7 +4313,7 @@ http2_rx_expect_client_preface (http_ctx_t *hc)
   to_deq = http_io_ts_max_read (hc);
   if (PREDICT_FALSE (to_deq < http2_conn_preface.len))
     {
-      HTTP_DBG (1, "to_deq %u is less than conn preface size", to_deq);
+      HTTP_DBG_IO ("to_deq %u is less than conn preface size", to_deq);
       http_conn_stat_inc_for_ctx (hc, HTTP_CONN_STAT_SETUP_FAILED_HTTP);
       http_error_stat_inc (thread_index, HTTP_VERSION_2, HTTP_ERROR_STAT_CONNECTION_PROTOCOL);
       http_disconnect_transport (hc);
@@ -4217,7 +4322,7 @@ http2_rx_expect_client_preface (http_ctx_t *hc)
 
   if (http2_expect_preface (hc))
     {
-      HTTP_DBG (1, "conn preface verification failed");
+      HTTP_DBG_DETAIL ("conn preface verification failed");
       http_conn_stat_inc_for_ctx (hc, HTTP_CONN_STAT_SETUP_FAILED_HTTP);
       http_error_stat_inc (thread_index, HTTP_VERSION_2, HTTP_ERROR_STAT_CONNECTION_PROTOCOL);
       http_disconnect_transport (hc);
@@ -4260,12 +4365,12 @@ http2_rx_expect_peer_settings (http_ctx_t *hc)
   clib_thread_index_t thread_index = hc->c_thread_index;
   u32 hc_index = hc->hc_hc_index;
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_IO ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
 
   to_deq = http_io_ts_max_read (hc);
   if (PREDICT_FALSE (to_deq < HTTP2_FRAME_HEADER_SIZE))
     {
-      HTTP_DBG (1, "to_deq %u is less than frame header size", to_deq);
+      HTTP_DBG_IO ("to_deq %u is less than frame header size", to_deq);
       return;
     }
 
@@ -4275,24 +4380,24 @@ http2_rx_expect_peer_settings (http_ctx_t *hc)
   http2_frame_header_read (rx_buf, &fh);
   if (PREDICT_FALSE (fh.type != HTTP2_FRAME_TYPE_SETTINGS))
     {
-      HTTP_DBG (1, "expected SETTINGS frame in peer preface");
+      HTTP_DBG_DETAIL ("expected SETTINGS frame in peer preface");
       http2_connection_error (hc, HTTP2_ERROR_PROTOCOL_ERROR, 0);
       return;
     }
   if (PREDICT_FALSE (fh.length > hc->settings.max_frame_size))
     {
-      HTTP_DBG (1, "frame length %u exceeded SETTINGS_MAX_FRAME_SIZE %u", fh.length,
-		hc->settings.max_frame_size);
+      HTTP_DBG_DETAIL ("frame length %u exceeded SETTINGS_MAX_FRAME_SIZE %u", fh.length,
+		       hc->settings.max_frame_size);
       http2_connection_error (hc, HTTP2_ERROR_FRAME_SIZE_ERROR, 0);
       return;
     }
   if (PREDICT_FALSE (fh.length > to_deq))
     {
-      HTTP_DBG (1, "frame payload not yet received, to deq %u, frame length %u", to_deq, fh.length);
+      HTTP_DBG_IO ("frame payload not yet received, to deq %u, frame length %u", to_deq, fh.length);
       if (http_io_ts_fifo_size (hc, 1) < (fh.length + HTTP2_FRAME_HEADER_SIZE))
 	{
-	  HTTP_DBG (1, "ts rx fifo too small to hold frame (%u)",
-		    fh.length + HTTP2_FRAME_HEADER_SIZE);
+	  HTTP_DBG_IO ("ts rx fifo too small to hold frame (%u)",
+		       fh.length + HTTP2_FRAME_HEADER_SIZE);
 	  http2_connection_error (hc, HTTP2_ERROR_PROTOCOL_ERROR, 0);
 	}
       return;
@@ -4321,12 +4426,12 @@ http2_rx_expect_continuation (http_ctx_t *hc)
   u8 *rx_buf;
   http2_frame_header_t fh;
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_IO ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
 
   to_deq = http_io_ts_max_read (hc);
   if (PREDICT_FALSE (to_deq < HTTP2_FRAME_HEADER_SIZE))
     {
-      HTTP_DBG (1, "to_deq %u is less than frame header size", to_deq);
+      HTTP_DBG_IO ("to_deq %u is less than frame header size", to_deq);
       return;
     }
 
@@ -4336,24 +4441,24 @@ http2_rx_expect_continuation (http_ctx_t *hc)
   http2_frame_header_read (rx_buf, &fh);
   if (PREDICT_FALSE (fh.type != HTTP2_FRAME_TYPE_CONTINUATION))
     {
-      HTTP_DBG (1, "expected CONTINUATION frame");
+      HTTP_DBG_DETAIL ("expected CONTINUATION frame");
       http2_connection_error (hc, HTTP2_ERROR_PROTOCOL_ERROR, 0);
       return;
     }
   if (PREDICT_FALSE (fh.length > hc->settings.max_frame_size))
     {
-      HTTP_DBG (1, "frame length %u exceeded SETTINGS_MAX_FRAME_SIZE %u", fh.length,
-		hc->settings.max_frame_size);
+      HTTP_DBG_DETAIL ("frame length %u exceeded SETTINGS_MAX_FRAME_SIZE %u", fh.length,
+		       hc->settings.max_frame_size);
       http2_connection_error (hc, HTTP2_ERROR_FRAME_SIZE_ERROR, 0);
       return;
     }
   if (fh.length > to_deq)
     {
-      HTTP_DBG (1, "frame payload not yet received, to deq %u, frame length %u", to_deq, fh.length);
+      HTTP_DBG_IO ("frame payload not yet received, to deq %u, frame length %u", to_deq, fh.length);
       if (PREDICT_FALSE (http_io_ts_fifo_size (hc, 1) < (fh.length + HTTP2_FRAME_HEADER_SIZE)))
 	{
-	  HTTP_DBG (1, "ts rx fifo too small to hold frame (%u)",
-		    fh.length + HTTP2_FRAME_HEADER_SIZE);
+	  HTTP_DBG_IO ("ts rx fifo too small to hold frame (%u)",
+		       fh.length + HTTP2_FRAME_HEADER_SIZE);
 	  http2_connection_error (hc, HTTP2_ERROR_PROTOCOL_ERROR, 0);
 	}
       return;
@@ -4394,19 +4499,19 @@ http2_rx_expect_default (http_ctx_t *hc)
       http2_frame_header_read (fh_buf, &fh);
       if (PREDICT_FALSE (fh.length > hc->settings.max_frame_size))
 	{
-	  HTTP_DBG (1, "frame length %u exceeded SETTINGS_MAX_FRAME_SIZE %u", fh.length,
-		    hc->settings.max_frame_size);
+	  HTTP_DBG_DETAIL ("frame length %u exceeded SETTINGS_MAX_FRAME_SIZE %u", fh.length,
+			   hc->settings.max_frame_size);
 	  http2_connection_error (hc, HTTP2_ERROR_FRAME_SIZE_ERROR, 0);
 	  return;
 	}
       if (fh.length > to_deq)
 	{
-	  HTTP_DBG (1, "frame payload not yet received, to deq %u, frame length %u", to_deq,
-		    fh.length);
+	  HTTP_DBG_IO ("frame payload not yet received, to deq %u, frame length %u", to_deq,
+		       fh.length);
 	  if (PREDICT_FALSE (http_io_ts_fifo_size (hc, 1) < (fh.length + HTTP2_FRAME_HEADER_SIZE)))
 	    {
-	      HTTP_DBG (1, "ts rx fifo too small to hold frame (%u)",
-			fh.length + HTTP2_FRAME_HEADER_SIZE);
+	      HTTP_DBG_IO ("ts rx fifo too small to hold frame (%u)",
+			   fh.length + HTTP2_FRAME_HEADER_SIZE);
 	      http2_connection_error (hc, HTTP2_ERROR_PROTOCOL_ERROR, 0);
 	    }
 	  return;
@@ -4414,8 +4519,8 @@ http2_rx_expect_default (http_ctx_t *hc)
       http_io_ts_drain (hc, HTTP2_FRAME_HEADER_SIZE);
       to_deq -= fh.length;
 
-      HTTP_DBG (1, "frame type 0x%02x len %u stream-id %u flags 0x%01x", fh.type, fh.length,
-		clib_net_to_host_u32 (fh.stream_id), fh.flags);
+      HTTP_DBG_IO ("frame type 0x%02x len %u stream-id %u flags 0x%01x", fh.type, fh.length,
+		   clib_net_to_host_u32 (fh.stream_id), fh.flags);
 
       switch (fh.type)
 	{
@@ -4442,14 +4547,14 @@ http2_rx_expect_default (http_ctx_t *hc)
 	   * endpoint and is expected to be sent with higher priority */
 	  if (to_deq && to_deq < HTTP2_FRAME_HEADER_SIZE)
 	    {
-	      HTTP_DBG (1, "to_deq %u is less than frame header size", to_deq);
+	      HTTP_DBG_IO ("to_deq %u is less than frame header size", to_deq);
 	      http2_connection_error (hc, HTTP2_ERROR_PROTOCOL_ERROR, 0);
 	      return;
 	    }
 	  rv = http2_handle_ping_frame (hc, &fh);
 	  break;
 	case HTTP2_FRAME_TYPE_CONTINUATION:
-	  HTTP_DBG (1, "unexpected CONTINUATION frame");
+	  HTTP_DBG_DETAIL ("unexpected CONTINUATION frame");
 	  rv = HTTP2_ERROR_PROTOCOL_ERROR;
 	  break;
 	case HTTP2_FRAME_TYPE_PUSH_PROMISE:
@@ -4458,7 +4563,7 @@ http2_rx_expect_default (http_ctx_t *hc)
 	case HTTP2_FRAME_TYPE_PRIORITY: /* deprecated */
 	default:
 	  /* ignore unknown frame type */
-	  HTTP_DBG (1, "unknown frame type, dropped");
+	  HTTP_DBG_DETAIL ("unknown frame type, dropped");
 	  http_io_ts_drain (hc, fh.length);
 	  rv = HTTP2_ERROR_NO_ERROR;
 	  break;
@@ -4489,7 +4594,7 @@ http2_transport_rx_callback (http_ctx_t *hc)
   u32 prev_window = hc->our_window;
   clib_thread_index_t thread_index = hc->c_thread_index;
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_IO ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
   http2_rx_expect_funcs[hc->rx_expect](hc);
 
   /* pool might grow, regrab connection */
@@ -4515,7 +4620,7 @@ http2_transport_close_callback (http_ctx_t *hc, bool is_timeout)
   clib_thread_index_t thread_index = hc->c_thread_index;
   http_ctx_t *req;
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
 
   /* Buffered SETTINGS or END_STREAM can complete setup or a response before
    * close. During drain, skip buffered input and notify active streams below. */
@@ -4539,18 +4644,30 @@ http2_transport_close_callback (http_ctx_t *hc, bool is_timeout)
   if (http2_conn_maybe_retire (hc))
     return;
 
+  /* A peer FIN leaves TX open, so pending responses can still complete. */
+  bool tx_closed = is_timeout || http2_transport_tx_closed (hc);
   hash_foreach (stream_id, req_index, hc->req_by_stream_id, ({
 		  req = http_ctx_get_w_thread (req_index, hc->c_thread_index);
-		  if (req->stream_id && req->stream_state != HTTP2_STREAM_STATE_CLOSED)
+		  bool stream_open =
+		    req->stream_id && req->stream_state != HTTP2_STREAM_STATE_CLOSED;
+		  bool rx_incomplete = (req->req_flags & HTTP_REQ_F_RX_STREAMING) &&
+				       !(req->req_flags & HTTP_REQ_F_RX_EOF);
+		  if (PREDICT_FALSE (req->access_log != 0) &&
+		      (tx_closed || (stream_open && rx_incomplete)))
+		    http_access_log_finish (req, HTTP_ACCESS_LOG_OUTCOME_ABORTED);
+		  if (stream_open)
 		    {
-		      HTTP_DBG (1, "req_index %x", req_index);
+		      HTTP_DBG_LIFECYCLE ("req=%U",
+					  HTTP_CTX_INDEX_FMT_ARGS (hc->c_thread_index, req_index));
 		      if (!(hc->flags & HTTP_CONN_F_IS_SERVER) && req->tx_buf.vft &&
 			  (req->req_flags & HTTP_REQ_F_TX_EXPECT_CONTINUE) &&
 			  !req->dispatch_headers_cb)
 			http2_req_cancel_tx (hc, req);
-		      http_body_abort (hc, req);
-		      if ((req->req_flags & HTTP_REQ_F_RX_STREAMING) &&
-			  !(req->req_flags & HTTP_REQ_F_RX_EOF))
+		      if (tx_closed || rx_incomplete)
+			http_body_abort (hc, req);
+		      else
+			http_body_finish (hc, req, HTTP_STAT_RECEIVED, HTTP_BODY_STAT_ABORTED);
+		      if (rx_incomplete)
 			{
 			  req->stream_state = HTTP2_STREAM_STATE_CLOSED;
 			  session_transport_reset_notify (&req->connection);
@@ -4561,8 +4678,7 @@ http2_transport_close_callback (http_ctx_t *hc, bool is_timeout)
 		      n_open_streams++;
 		    }
 		}));
-  /* we can't send anymore */
-  if (clib_llist_elt_is_linked (hc, sched_list))
+  if ((tx_closed || !n_open_streams) && clib_llist_elt_is_linked (hc, sched_list))
     clib_llist_remove (wrk->ctx_pool, sched_list, hc);
   if (n_open_streams == 0)
     {
@@ -4586,17 +4702,20 @@ http2_transport_reset_callback (http_ctx_t *hc)
   u32 req_index, stream_id;
   http_ctx_t *req;
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
 
   if (hc->flags & HTTP_CONN_F_EXPECT_SERVER_SETTINGS)
     http2_client_setup_failed (hc, SESSION_E_UNKNOWN);
 
   hash_foreach (stream_id, req_index, hc->req_by_stream_id, ({
 		  req = http_ctx_get_w_thread (req_index, hc->c_thread_index);
+		  if (PREDICT_FALSE (req->access_log != 0))
+		    http_access_log_finish (req, HTTP_ACCESS_LOG_OUTCOME_ABORTED);
 		  http_body_abort (hc, req);
 		  if (req->stream_state != HTTP2_STREAM_STATE_CLOSED)
 		    {
-		      HTTP_DBG (1, "req_index %x", req_index);
+		      HTTP_DBG_LIFECYCLE ("req=%U",
+					  HTTP_CTX_INDEX_FMT_ARGS (hc->c_thread_index, req_index));
 		      if (!(hc->flags & HTTP_CONN_F_IS_SERVER) &&
 			  (req->req_flags & HTTP_REQ_F_RX_EOF))
 			{
@@ -4632,7 +4751,7 @@ http2_transport_conn_reschedule_callback (http_ctx_t *hc)
 {
   http_worker_t *wrk = http_worker_get (hc->c_thread_index);
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_IO ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
 
   /* last reschedule data sending */
   if (hc->flags & HTTP_CONN_F_TS_DESCHED)
@@ -4653,7 +4772,7 @@ http2_transport_conn_reschedule_callback (http_ctx_t *hc)
 static void
 http2_conn_accept_callback (http_ctx_t *hc)
 {
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
   http2_conn_init (hc, 0);
 }
 
@@ -4664,7 +4783,7 @@ http2_conn_connect_stream_callback (http_ctx_t *hc, u32 *req_index)
   u32 hc_index = hc->hc_hc_index;
   clib_thread_index_t thread_index = hc->c_thread_index;
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
   ASSERT (!(hc->flags & HTTP_CONN_F_IS_SERVER));
   ASSERT (!(hc->flags & HTTP_CONN_F_EXPECT_SERVER_SETTINGS));
   if (hc->last_opened_stream_id == HTTP2_MAX_STREAM_ID)
@@ -4691,7 +4810,7 @@ http2_conn_cleanup_callback (http_ctx_t *hc)
   u32 req_index, stream_id, *req_index_p, *req_indices = 0;
   http_ctx_t *req;
 
-  HTTP_DBG (1, "hc [%u]%x", hc->c_thread_index, hc->hc_hc_index);
+  HTTP_DBG_LIFECYCLE ("transport=%U", HTTP_CTX_FMT_ARGS (hc));
 
   if (hc->flags & HTTP_CONN_F_NEED_REINIT)
     return;

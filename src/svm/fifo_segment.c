@@ -63,6 +63,21 @@ fsh_n_free_bytes (fifo_segment_header_t * fsh)
   return fsh->max_byte_index - cur_pos;
 }
 
+/** Reserve n_bytes if free bytes exceed other reservations by more than need. Added before the
+ * check, so concurrent claims see each other */
+static int
+fsh_try_claim_rsv_bytes (fifo_segment_header_t *fsh, uword n_bytes, uword need)
+{
+  uword rsv;
+
+  rsv = clib_atomic_add_fetch (&fsh->n_first_rsv_bytes, n_bytes);
+  if (fsh_n_free_bytes (fsh) > rsv - n_bytes + need)
+    return 1;
+
+  clib_atomic_fetch_sub_relax (&fsh->n_first_rsv_bytes, n_bytes);
+  return 0;
+}
+
 static inline void
 fsh_cached_bytes_add (fifo_segment_header_t * fsh, uword size)
 {
@@ -552,7 +567,11 @@ fsh_try_alloc_fifo_hdr_batch (fifo_segment_header_t * fsh,
 
   size = (uword) sizeof (*f) * batch_size;
 
+  /* Headers only use unreserved bytes */
+  if (!fsh_try_claim_rsv_bytes (fsh, FS_HDR_BYTES (batch_size), FS_HDR_BYTES (batch_size)))
+    return -1;
   fmem = fsh_alloc_aligned (fsh, size, CLIB_CACHE_LINE_BYTES);
+  clib_atomic_fetch_sub_rel (&fsh->n_first_rsv_bytes, FS_HDR_BYTES (batch_size));
   if (fmem == 0)
     return -1;
 
@@ -572,13 +591,14 @@ fsh_try_alloc_fifo_hdr_batch (fifo_segment_header_t * fsh,
   return 0;
 }
 
+/** Carve chunks for a slice's free list. Up to credit bytes may be reserved ones, the rest, which
+ * stay cached by the slice, must be unreserved */
 static int
-fsh_try_alloc_chunk_batch (fifo_segment_header_t * fsh,
-			   fifo_segment_slice_t * fss,
-			   u32 fl_index, u32 batch_size)
+fsh_try_alloc_chunk_batch (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss, u32 fl_index,
+			   u32 batch_size, uword credit)
 {
   svm_fifo_chunk_t *c, *head = 0, *tail;
-  uword size, total_chunk_bytes;
+  uword size, total_chunk_bytes, n_claim;
   u32 rounded_data_size;
   u8 *cmem;
   int i;
@@ -589,7 +609,13 @@ fsh_try_alloc_chunk_batch (fifo_segment_header_t * fsh,
   total_chunk_bytes = (uword) batch_size *rounded_data_size;
   size = (uword) (sizeof (*c) + rounded_data_size) * batch_size;
 
+  /* Claimed while carving, so concurrent claims see it, plus 8B of alignment */
+  n_claim = size > credit ? size - credit + 8 : 0;
+  if (n_claim && !fsh_try_claim_rsv_bytes (fsh, n_claim, n_claim))
+    return -1;
   cmem = fsh_alloc_aligned (fsh, size, 8 /* chunk hdr is 24B */);
+  if (n_claim)
+    clib_atomic_fetch_sub_rel (&fsh->n_first_rsv_bytes, n_claim);
   if (cmem == 0)
     return -1;
 
@@ -620,7 +646,7 @@ fs_try_alloc_fifo_batch (fifo_segment_header_t * fsh,
 {
   if (fsh_try_alloc_fifo_hdr_batch (fsh, fss, batch_size))
     return 0;
-  return fsh_try_alloc_chunk_batch (fsh, fss, fl_index, batch_size);
+  return fsh_try_alloc_chunk_batch (fsh, fss, fl_index, batch_size, FS_RSV_CREDIT_ALL);
 }
 
 static svm_fifo_shared_t *
@@ -646,11 +672,12 @@ fs_try_alloc_chunk_slow (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss, 
 			 u32 data_bytes)
 {
   u32 batch = FIFO_SEGMENT_ALLOC_BATCH_SIZE, chunk_sz;
+  uword n_free, n_rsv, chunk_bytes;
   svm_fifo_chunk_t *c = 0;
-  uword n_free;
 
   n_free = fsh_n_free_bytes (fsh);
   chunk_sz = fs_freelist_index_to_size (fl_index);
+  chunk_bytes = chunk_sz + sizeof (svm_fifo_chunk_t);
 
   if (data_bytes > chunk_sz && data_bytes <= fss_fl_chunk_bytes (fss))
     {
@@ -663,8 +690,9 @@ fs_try_alloc_chunk_slow (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss, 
    * usable chunks. They're not necessarily large enough */
   if (chunk_sz <= n_free)
     {
-      batch = chunk_sz * batch <= n_free ? batch : 1;
-      if (fsh_try_alloc_chunk_batch (fsh, fss, fl_index, batch))
+      /* Only the chunk asked for if spares don't fit in unreserved bytes */
+      if (fsh_try_alloc_chunk_batch (fsh, fss, fl_index, batch, chunk_bytes) &&
+	  fsh_try_alloc_chunk_batch (fsh, fss, fl_index, 1, chunk_bytes))
 	goto multi_chunk;
 
       if (data_bytes > chunk_sz)
@@ -690,20 +718,28 @@ multi_chunk:
       c = fss_fl_try_alloc_multi_chunk (fsh, fss, data_bytes);
       if (c)
 	return c;
-      batch = n_free / FIFO_SEGMENT_MIN_FIFO_SIZE;
-      if (!batch || fsh_try_alloc_chunk_batch (fsh, fss, 0, batch))
+      /* All stay cached, so only from unreserved bytes */
+      n_rsv = clib_atomic_load_relax_n (&fsh->n_first_rsv_bytes);
+      batch = n_free > n_rsv ? (n_free - n_rsv) / FIFO_SEGMENT_MIN_FIFO_SIZE : 0;
+      if (!batch || fsh_try_alloc_chunk_batch (fsh, fss, 0, batch, FS_RSV_CREDIT_NONE))
 	return 0;
     }
 
   if (data_bytes <= fss_fl_chunk_bytes (fss) + n_free)
     {
       u32 min_size = FIFO_SEGMENT_MIN_FIFO_SIZE;
+      uword n_cached = fss_fl_chunk_bytes (fss);
+
       if (n_free < min_size)
 	return 0;
-      batch = (data_bytes - fss_fl_chunk_bytes (fss)) / min_size;
-      batch = clib_min (batch + 1, n_free / min_size);
-      if (fsh_try_alloc_chunk_batch (fsh, fss, 0, batch))
-	return 0;
+
+      /* Exactly the chunks missing, or none, as leftovers would stay cached in reserved bytes */
+      if (data_bytes > n_cached)
+	{
+	  batch = (data_bytes - n_cached + min_size - 1) / min_size;
+	  if (fsh_try_alloc_chunk_batch (fsh, fss, 0, batch, FS_RSV_CREDIT_ALL))
+	    return 0;
+	}
       c = fss_fl_try_alloc_multi_chunk (fsh, fss, data_bytes);
     }
 
@@ -735,22 +771,34 @@ fsh_try_alloc_chunk (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss, u32 
   return fs_try_alloc_chunk_slow (fsh, fss, fl_index, data_bytes);
 }
 
-/**
- * Try to allocate new fifo
- *
- * Tries the following steps in order:
- * - grab fifo and chunk from freelists
- * - batch fifo and chunk allocation
- * - single fifo allocation
- * - grab multiple fifo chunks from freelists
- */
+/** Chunk from the slice's cache only: one of the size's class, several smaller or one larger */
+static svm_fifo_chunk_t *
+fss_try_alloc_cached_chunk (fifo_segment_header_t *fsh, fifo_segment_slice_t *fss, u32 data_bytes)
+{
+  u32 fl_index, chunk_sz;
+  svm_fifo_chunk_t *c;
+
+  fl_index = fs_freelist_for_size (data_bytes);
+  chunk_sz = fs_freelist_index_to_size (fl_index);
+  if (data_bytes <= chunk_sz && (c = fss_chunk_free_list_pop (fsh, fss, fl_index)))
+    {
+      c->next = 0;
+      fss_fl_chunk_bytes_sub (fss, chunk_sz);
+      fsh_cached_bytes_sub (fsh, chunk_sz);
+      return c;
+    }
+
+  return fss_fl_try_alloc_multi_chunk (fsh, fss, data_bytes);
+}
+
+/** Try to allocate new fifo. Lazy fifos reserve their first chunk, allocated on first enqueue */
 static svm_fifo_shared_t *
-fs_try_alloc_fifo (fifo_segment_header_t *fsh, u32 slice_index, u32 data_bytes)
+fs_try_alloc_fifo (fifo_segment_header_t *fsh, u32 slice_index, u32 data_bytes, u8 lazy)
 {
   fifo_segment_slice_t *fss;
   u32 fl_index, min_size;
-  svm_fifo_chunk_t *c;
   svm_fifo_shared_t *sf = 0;
+  svm_fifo_chunk_t *c;
 
   fss = fsh_slice_get (fsh, slice_index);
   min_size = fs_first_chunk_size (fsh->pct_first_alloc, data_bytes);
@@ -759,21 +807,59 @@ fs_try_alloc_fifo (fifo_segment_header_t *fsh, u32 slice_index, u32 data_bytes)
   if (!fss_chunk_fl_index_is_valid (fss, fl_index))
     return 0;
 
+  /* Segments that aren't lazy, or size first chunks by pct, allocate them now and reserve none */
+  if (!lazy || fsh->pct_first_alloc)
+    {
+      sf = fsh_try_alloc_fifo_hdr (fsh, fss);
+      if (!sf)
+	return 0;
+      c = fsh_try_alloc_chunk (fsh, fss, min_size);
+      if (!c)
+	{
+	  fss_fifo_free_list_push (fsh, fss, sf);
+	  return 0;
+	}
+      goto first_chunk;
+    }
+
+  /* Reserve a minimal first chunk until the fifo gets its first chunk or is freed */
+  if (!fsh_try_claim_rsv_bytes (fsh, FS_FIRST_CHUNK_RSV, min_size + sizeof (svm_fifo_chunk_t)))
+    goto cached_chunk;
+
+  sf = fsh_try_alloc_fifo_hdr (fsh, fss);
+  if (!sf)
+    {
+      /* Headers may only fit without the reservation */
+      clib_atomic_fetch_sub_relax (&fsh->n_first_rsv_bytes, FS_FIRST_CHUNK_RSV);
+      goto cached_chunk;
+    }
+
+  /* Zeroed header, so the anchor is a zero length chunk at 0 */
+  sf->start_chunk = sf->end_chunk = fs_chunk_sptr (fsh, &sf->anchor);
+  goto done;
+
+cached_chunk:
+
+  /* Short of unreserved bytes, take the first chunk now from the slice's cache, which may lack one
+   * later. Header first, it stays cached if no chunk fits */
   sf = fsh_try_alloc_fifo_hdr (fsh, fss);
   if (!sf)
     return 0;
 
-  c = fsh_try_alloc_chunk (fsh, fss, min_size);
+  c = fss_try_alloc_cached_chunk (fsh, fss, min_size);
   if (!c)
     {
       fss_fifo_free_list_push (fsh, fss, sf);
       return 0;
     }
 
+first_chunk:
   sf->start_chunk = fs_chunk_sptr (fsh, c);
   while (c->next)
     c = fs_chunk_ptr (fsh, c->next);
   sf->end_chunk = fs_chunk_sptr (fsh, c);
+
+done:
   sf->size = data_bytes;
   sf->slice_index = slice_index;
 
@@ -882,7 +968,8 @@ fifo_segment_alloc_fifo_w_slice (fifo_segment_t * fs, u32 slice_index,
   if (PREDICT_FALSE (data_bytes > (1ULL << fsh->max_log2_fifo_size)))
     return 0;
 
-  sf = fs_try_alloc_fifo (fsh, slice_index, data_bytes);
+  sf = fs_try_alloc_fifo (fsh, slice_index, data_bytes,
+			  fifo_segment_flags (fs) & FIFO_SEGMENT_F_LAZY_FIRST_CHUNK);
   if (!sf)
     goto done;
 
@@ -933,8 +1020,12 @@ fifo_segment_alloc_fifo_w_offset (fifo_segment_t *fs, uword offset)
 svm_fifo_t *
 fifo_segment_duplicate_fifo (fifo_segment_t *fs, svm_fifo_t *f)
 {
-  svm_fifo_t *nf = fs_fifo_alloc (fs, 0);
+  svm_fifo_t *nf;
+
+  ASSERT (!svm_fifo_n_async_segments (f));
+  nf = fs_fifo_alloc (fs, 0);
   clib_memcpy (nf, f, sizeof (*f));
+  nf->async_state = 0;
   return nf;
 }
 
@@ -948,6 +1039,7 @@ fifo_segment_free_fifo (fifo_segment_t * fs, svm_fifo_t * f)
   fifo_slice_private_t *pfss;
   fifo_segment_slice_t *fss;
   svm_fifo_shared_t *sf;
+  svm_fifo_chunk_t *c;
 
   ASSERT (f->refcnt > 0);
 
@@ -962,8 +1054,14 @@ fifo_segment_free_fifo (fifo_segment_t * fs, svm_fifo_t * f)
   fss = fsh_slice_get (fsh, sf->slice_index);
   pfss = fs_slice_private_get (fs, sf->slice_index);
 
-  /* Free fifo chunks */
-  fsh_slice_collect_chunks (fsh, fss, fs_chunk_ptr (fsh, f->shr->start_chunk));
+  /* Free chunks but not the anchor. Fifos still starting with it hold their reservation */
+  c = fs_chunk_ptr (fsh, f->shr->start_chunk);
+  if (c && !c->length)
+    {
+      clib_atomic_fetch_sub_rel (&fsh->n_first_rsv_bytes, FS_FIRST_CHUNK_RSV);
+      c = fs_chunk_ptr (fsh, c->next);
+    }
+  fsh_slice_collect_chunks (fsh, fss, c);
 
   sf->start_chunk = sf->end_chunk = 0;
   sf->head_chunk = sf->tail_chunk = 0;
@@ -986,6 +1084,7 @@ fifo_segment_free_fifo (fifo_segment_t * fs, svm_fifo_t * f)
 
   svm_fifo_free_chunk_lookup (f);
   svm_fifo_free_ooo_data (f);
+  svm_fifo_free_async_data (f);
 
   if (CLIB_DEBUG)
     {
@@ -1004,6 +1103,7 @@ fifo_segment_free_fifo (fifo_segment_t * fs, svm_fifo_t * f)
 void
 fifo_segment_free_client_fifo (fifo_segment_t *fs, svm_fifo_t *f)
 {
+  svm_fifo_free_async_data (f);
   fs_fifo_free (fs, f, 0 /* clients attach fifos in slice 0 */);
 }
 
@@ -1026,10 +1126,12 @@ fifo_segment_detach_fifo (fifo_segment_t *fs, svm_fifo_t **f)
   fsh_slice_collect_chunks (fs->h, fss, svm_fifo_chunks_at_attach (of));
   svm_fifo_chunks_at_attach (of) = 0;
 
-  /* Collect hdr that was provided in return for the detached */
-  fss_fifo_free_list_push (fs->h, fss, svm_fifo_hdr_at_attach (of));
+  /* Collect hdr that was provided in return for the detached, if attach could allocate one */
+  if (svm_fifo_hdr_at_attach (of))
+    fss_fifo_free_list_push (fs->h, fss, svm_fifo_hdr_at_attach (of));
   svm_fifo_hdr_at_attach (of) = 0;
 
+  svm_fifo_free_async_data (of);
   clib_mem_bulk_free (pfss->fifos, *f);
   *f = 0;
 }
@@ -1042,8 +1144,10 @@ fifo_segment_attach_fifo (fifo_segment_t *fs, svm_fifo_t **f, u32 slice_index)
   fifo_segment_slice_t *fss;
   svm_fifo_t *nf, *of;
 
+  of = *f;
   nf = fs_fifo_alloc (fs, slice_index);
   clib_memcpy_fast (nf, *f, sizeof (*nf));
+  of->async_state = 0;
 
   fss = fsh_slice_get (fs->h, slice_index);
   pfss = fs_slice_private_get (fs, slice_index);
@@ -1052,20 +1156,36 @@ fifo_segment_attach_fifo (fifo_segment_t *fs, svm_fifo_t **f, u32 slice_index)
   if (nf->flags & SVM_FIFO_F_LL_TRACKED)
     pfss_fifo_add_active_list (pfss, nf);
 
-  /* Allocate shared hdr and chunks to be collected at detach in return
-   * for those that are being attached now */
-  of = *f;
-  svm_fifo_hdr_at_attach (of) = fsh_try_alloc_fifo_hdr (fs->h, fss);
+  /* Allocate shared hdr and chunks to be collected at detach in return for those that are being
+   * attached now. If the slice runs out of memory, detach returns what could be allocated.
+   * Replacements only use unreserved bytes */
+  if (!fss->free_fifos && fsh_try_alloc_fifo_hdr_batch (fs->h, fss, FIFO_SEGMENT_ALLOC_BATCH_SIZE))
+    fsh_try_alloc_fifo_hdr_batch (fs->h, fss, 1);
+  svm_fifo_hdr_at_attach (of) = fss->free_fifos ? fsh_try_alloc_fifo_hdr (fs->h, fss) : 0;
+  svm_fifo_chunks_at_attach (of) = 0;
 
   c = fs_chunk_ptr (fs->h, nf->shr->start_chunk);
-  svm_fifo_chunks_at_attach (of) = pc =
-    fsh_try_alloc_chunk (fs->h, fss, c->length);
-
-  while ((c = fs_chunk_ptr (fs->h, c->next)))
+  if (!c->length)
+    c = fs_chunk_ptr (fs->h, c->next);
+  while (c)
     {
-      nc = fsh_try_alloc_chunk (fs->h, fss, c->length);
-      pc->next = fs_chunk_sptr (fs->h, nc);
+      nc = fss_try_alloc_cached_chunk (fs->h, fss, c->length);
+      if (!nc && !fsh_try_alloc_chunk_batch (fs->h, fss, fs_freelist_for_size (c->length), 1,
+					     FS_RSV_CREDIT_NONE))
+	nc = fss_try_alloc_cached_chunk (fs->h, fss, c->length);
+      if (!nc)
+	break;
+      if (pc)
+	pc->next = fs_chunk_sptr (fs->h, nc);
+      else
+	svm_fifo_chunks_at_attach (of) = nc;
+
+      /* Allocations can return chains of smaller chunks */
       pc = nc;
+      while (pc->next)
+	pc = fs_chunk_ptr (fs->h, pc->next);
+
+      c = fs_chunk_ptr (fs->h, c->next);
     }
 
   nf->shr->slice_index = slice_index;
@@ -1230,7 +1350,7 @@ fifo_segment_prealloc_fifo_chunks (fifo_segment_t * fs, u32 slice_index,
   fl_index = fs_freelist_for_size (chunk_size);
   fss = fsh_slice_get (fsh, slice_index);
 
-  return fsh_try_alloc_chunk_batch (fsh, fss, fl_index, batch_size);
+  return fsh_try_alloc_chunk_batch (fsh, fss, fl_index, batch_size, FS_RSV_CREDIT_ALL);
 }
 
 /**
@@ -1445,7 +1565,11 @@ fifo_segment_cached_bytes (fifo_segment_t * fs)
 uword
 fifo_segment_available_bytes (fifo_segment_t * fs)
 {
-  return fsh_n_free_bytes (fs->h) + fsh_n_cached_bytes (fs->h);
+  uword avail = fsh_n_free_bytes (fs->h) + fsh_n_cached_bytes (fs->h);
+  uword rsv = clib_atomic_load_relax_n (&fs->h->n_first_rsv_bytes);
+
+  /* Reserved first chunks aren't available */
+  return avail > rsv ? avail - rsv : 0;
 }
 
 uword
@@ -1485,9 +1609,9 @@ fifo_segment_get_mem_usage (fifo_segment_t * fs)
 {
   uword size, in_use;
 
+  /* Reserved first chunks count as used */
   size = fifo_segment_size (fs);
-  in_use =
-    size - fifo_segment_free_bytes (fs) - fifo_segment_cached_bytes (fs);
+  in_use = size - clib_min (fifo_segment_available_bytes (fs), size);
   return (in_use * 100) / size;
 }
 

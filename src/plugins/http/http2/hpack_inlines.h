@@ -531,6 +531,24 @@ hpack_validate_request_pseudo_headers (hpack_request_control_data_t *cd, u8 enab
   return HPACK_ERROR_NONE;
 }
 
+static_always_inline void
+http_access_log_start_multiplexed (http_ctx_t *hc, http_ctx_t *req, u64 request_id,
+				   const hpack_request_control_data_t *cd)
+{
+  bool extended = cd->parsed_bitmap & HPACK_PSEUDO_HEADER_PROTOCOL_PARSED;
+
+  if (cd->method == HTTP_REQ_CONNECT_UDP || (cd->method == HTTP_REQ_CONNECT && !extended))
+    {
+      /* A validated authority can contain userinfo when the scheme is unknown. */
+      const u8 *userinfo_end = memchr (cd->authority, '@', cd->authority_len);
+      const u8 *host = userinfo_end ? userinfo_end + 1 : cd->authority;
+      http_access_log_start (hc, req, request_id, host, cd->authority_len - (host - cd->authority),
+			     false);
+      return;
+    }
+  http_access_log_start (hc, req, request_id, cd->path, cd->query_offset, false);
+}
+
 always_inline hpack_error_t
 hpack_parse_status_code (u8 *value, u32 value_len, u16 *wire_status)
 {
@@ -546,10 +564,10 @@ hpack_parse_status_code (u8 *value, u32 value_len, u16 *wire_status)
   parse_int (status_code, 1);
   if (status_code < 100 || status_code > 599 || status_code == 101)
     {
-      HTTP_DBG (1, "invalid status code %d", status_code);
+      HTTP_DBG_DETAIL ("invalid status code %d", status_code);
       return HPACK_ERROR_PROTOCOL;
     }
-  HTTP_DBG (1, "status code: %d", status_code);
+  HTTP_DBG_LIFECYCLE ("status code: %d", status_code);
   *wire_status = status_code;
 
   return HPACK_ERROR_NONE;
@@ -560,8 +578,8 @@ hpack_parse_req_pseudo_header (u8 *name, u32 name_len, u8 *value,
 			       u32 value_len,
 			       hpack_request_control_data_t *control_data)
 {
-  HTTP_DBG (2, "%U: %U", format_http_bytes, name, (uword) name_len, format_http_bytes, value,
-	    (uword) value_len);
+  HTTP_DBG_DETAIL ("%U: %U", format_http_bytes, name, (uword) name_len, format_http_bytes, value,
+		   (uword) value_len);
   switch (name_len)
     {
     case 5:
@@ -642,8 +660,8 @@ hpack_parse_resp_pseudo_header (u8 *name, u32 name_len, u8 *value,
 				u32 value_len,
 				hpack_response_control_data_t *control_data)
 {
-  HTTP_DBG (2, "%U: %U", format_http_bytes, name, (uword) name_len, format_http_bytes, value,
-	    (uword) value_len);
+  HTTP_DBG_DETAIL ("%U: %U", format_http_bytes, name, (uword) name_len, format_http_bytes, value,
+		   (uword) value_len);
   switch (name_len)
     {
     case 7:

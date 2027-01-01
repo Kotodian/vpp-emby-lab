@@ -8,6 +8,7 @@
 
 #include <vppinfra/llist.h>
 #include <vnet/session/session_types.h>
+#include <vnet/session/session_deferred_io.h>
 #include <vnet/session/session_lookup.h>
 #include <vnet/session/session_debug.h>
 #include <svm/message_queue.h>
@@ -62,6 +63,7 @@ typedef enum session_wrk_state_
 typedef enum session_wrk_flags_
 {
   SESSION_WRK_F_ADAPTIVE = 1 << 0,
+  SESSION_WRK_F_DIO_RX_PENDING = 1 << 1,
 } __clib_packed session_wrk_flag_t;
 
 #define DMA_TRANS_SIZE 1024
@@ -130,6 +132,11 @@ typedef struct session_worker_
   /** Head of list of pending events */
   clib_llist_index_t old_head;
 
+  /** List head for first worker evts pending handling on main. Next to the
+   * other list heads, it pairs the u32s that would leave holes before
+   * pointers */
+  clib_llist_index_t evts_pending_main;
+
   /** Vector of buffers to be sent */
   u32 *pending_tx_buffers;
 
@@ -144,9 +151,6 @@ typedef struct session_worker_
 
   /** Flag that is set if main thread signaled to handle connects */
   u32 n_pending_connects;
-
-  /** List head for first worker evts pending handling on main */
-  clib_llist_index_t evts_pending_main;
 
   /** Per-app-worker bitmap of pending notifications */
   uword *app_wrks_pending_ntf;
@@ -167,6 +171,10 @@ typedef struct session_worker_
   vlib_dma_batch_t *batch;
 
   session_wrk_stats_t stats;
+
+  /** Deferred io state, in what was tail padding. Keep the worker at 512
+   * bytes, a shift when indexing workers, mind holes when adding fields */
+  session_dio_ctx_t dio;
 
 #if SESSION_DEBUG
   /** last event poll time by thread */
@@ -280,6 +288,9 @@ typedef struct session_main_
   /** vpp fifo event queue configured length */
   u32 configured_wrk_mq_length;
 
+  /** max deferred rx segments per worker */
+  u32 dio_rx_max_segs;
+
   /** Session ssvm segment configs*/
   uword wrk_mqs_segment_size;
 
@@ -317,6 +328,15 @@ typedef struct session_main_
 
   /** Do not dump segments in core file */
   u8 no_dump_segments;
+
+  /** Fifos get first chunks on first enqueue, not when allocated */
+  u8 lazy_fifo_chunks;
+
+  /** Grow rx fifos of transports that support it as needed */
+  u8 rx_fifo_autotune;
+
+  /** Grow tx fifos of transports that support it as needed */
+  u8 tx_fifo_autotune;
 
   u16 msg_id_base;
 
@@ -656,6 +676,23 @@ __clib_export void session_register_update_time_fn_w_thread (session_update_time
 							     clib_thread_index_t thread_index);
 void session_main_flush_enqueue_events (transport_proto_t transport_proto,
 					clib_thread_index_t thread_index);
+/** Free a stream RX frame, skipping retained buffers.
+ * Use instead of vlib_buffer_free() after stream enqueues.
+ * May compact buffer_indices in place. */
+always_inline void
+session_free_frame_buffers (vlib_main_t *vm, u32 *buffer_indices, u32 n_buffers)
+{
+  session_worker_t *wrk = session_main_get_worker (vm->thread_index);
+
+  if (PREDICT_FALSE (wrk->flags & SESSION_WRK_F_DIO_RX_PENDING))
+    {
+      n_buffers = session_dio_rx_compact_buffer_indices (&wrk->dio, buffer_indices, n_buffers);
+      wrk->flags &= ~SESSION_WRK_F_DIO_RX_PENDING;
+    }
+
+  vlib_buffer_free (vm, buffer_indices, n_buffers);
+}
+
 void session_queue_run_on_main_thread (vlib_main_t *vm);
 int session_tx_fifo_peek_bytes (transport_connection_t * tc, u8 * buffer,
 				u32 offset, u32 max_bytes);
@@ -710,6 +747,40 @@ session_enqueue_chain (session_t *s, vlib_buffer_t *b, svm_fifo_enq_args_t *a)
   return rv;
 }
 
+/** Deferred rx stream enqueue, out of line to keep it off the rx path */
+__clib_export int session_dio_rx_enqueue_stream (session_t *s, transport_connection_t *tc,
+						 vlib_buffer_t *b, u8 queue_event,
+						 svm_fifo_enq_args_t *a);
+
+always_inline int
+session_enqueue_stream_inline (session_t *s, transport_connection_t *tc, vlib_buffer_t *b,
+			       u8 queue_event, svm_fifo_enq_args_t *a)
+{
+  int enqueued;
+
+  if (PREDICT_TRUE (!(b->flags & VLIB_BUFFER_NEXT_PRESENT)))
+    enqueued = svm_fifo_enqueue2 (s->rx_fifo, b->current_length, vlib_buffer_get_current (b), a);
+  else
+    enqueued = session_enqueue_chain (s, b, a);
+
+  if (queue_event)
+    {
+      /* Queue RX event on this fifo. Eventually these will need to be
+       * flushed by calling @ref session_main_flush_enqueue_events () */
+      if (!(s->flags & SESSION_F_RX_EVT))
+	{
+	  session_worker_t *wrk = session_main_get_worker (s->thread_index);
+	  ASSERT (s->thread_index == vlib_get_thread_index ());
+	  s->flags |= SESSION_F_RX_EVT;
+	  vec_add1 (wrk->session_to_enqueue[tc->proto], session_handle (s));
+	}
+
+      session_fifo_tuning (s, s->rx_fifo, SESSION_FT_ACTION_ENQUEUED, 0);
+    }
+
+  return enqueued;
+}
+
 /*
  * Enqueue data for delivery to app. If requested, it queues app notification
  * event for later delivery.
@@ -734,31 +805,11 @@ session_enqueue_stream_connection (transport_connection_t *tc, vlib_buffer_t *b,
 				   svm_fifo_enq_args_t *a)
 {
   session_t *s;
-  int enqueued;
 
   s = session_get (tc->s_index, tc->thread_index);
-
-  if (PREDICT_TRUE (!(b->flags & VLIB_BUFFER_NEXT_PRESENT)))
-    enqueued = svm_fifo_enqueue2 (s->rx_fifo, b->current_length, vlib_buffer_get_current (b), a);
-  else
-    enqueued = session_enqueue_chain (s, b, a);
-
-  if (queue_event)
-    {
-      /* Queue RX event on this fifo. Eventually these will need to be
-       * flushed by calling @ref session_main_flush_enqueue_events () */
-      if (!(s->flags & SESSION_F_RX_EVT))
-	{
-	  session_worker_t *wrk = session_main_get_worker (s->thread_index);
-	  ASSERT (s->thread_index == vlib_get_thread_index ());
-	  s->flags |= SESSION_F_RX_EVT;
-	  vec_add1 (wrk->session_to_enqueue[tc->proto], session_handle (s));
-	}
-
-      session_fifo_tuning (s, s->rx_fifo, SESSION_FT_ACTION_ENQUEUED, 0);
-    }
-
-  return enqueued;
+  if (PREDICT_FALSE (s->flags & SESSION_F_DIO_RX))
+    return session_dio_rx_enqueue_stream (s, tc, b, queue_event, a);
+  return session_enqueue_stream_inline (s, tc, b, queue_event, a);
 }
 
 always_inline int
@@ -853,6 +904,101 @@ transport_max_rx_enqueue (transport_connection_t * tc)
 {
   session_t *s = session_get (tc->s_index, tc->thread_index);
   return svm_fifo_max_enqueue_prod (s->rx_fifo);
+}
+
+__clib_export void session_rx_fifo_autotune_epoch (transport_connection_t *tc, svm_fifo_t *f,
+						   u32 tail, f64 now, u32 rtt_us);
+#define TRANSPORT_FIFO_AUTOTUNE_RETRY ((u32) ~0)
+__clib_export u32 session_fifo_autotune_grow (svm_fifo_t *f);
+
+/** Tx fifos are autotuned, see @ref transport_tx_fifo_autotune */
+always_inline u8
+transport_tx_fifo_autotune_enabled (void)
+{
+  return session_main.tx_fifo_autotune;
+}
+
+/** Half of the 16 blocks rx autotuning splits fifos in */
+#define SESSION_RX_TUNE_HALF_BLOCKS 8
+
+/** Rx autotuning epoch start time, 24 bits of us */
+#define SESSION_RX_TUNE_TIME_MASK ((1 << 24) - 1)
+
+/** A 16th of the largest power of 2 not larger than the fifo */
+always_inline u32
+session_rx_fifo_block_size (u32 size)
+{
+  return 1 << (min_log2 (size) - 4);
+}
+
+/** Blocks are aligned in position space, so epochs keep only an 8-bit index */
+always_inline u8
+session_rx_fifo_block (u32 pos, u32 size)
+{
+  return (u8) (pos >> (min_log2 (size) - 4));
+}
+
+/**
+ * Autotune rx fifo size
+ *
+ * Called when transports compute the window to advertise. Epochs last at least an rtt and end once
+ * half the fifo is enqueued. If more than half arrived per rtt and the app kept up, the fifo limits
+ * the peer, so it grows.
+ *
+ * @param tc	transport connection
+ * @param now	current time, in seconds
+ * @param rtt_us transport's rtt estimate, in us
+ */
+always_inline void
+transport_rx_fifo_autotune (transport_connection_t *tc, f64 now, u32 rtt_us)
+{
+  session_t *s;
+  svm_fifo_t *f;
+  u32 tail;
+
+  if (PREDICT_TRUE (!session_main.rx_fifo_autotune))
+    return;
+
+  s = session_get (tc->s_index, tc->thread_index);
+  f = s->rx_fifo;
+  /* Producer owned */
+  tail = f->shr->tail;
+  if ((u8) (session_rx_fifo_block (tail, svm_fifo_size (f)) - (u8) tc->rx_tune) <
+      SESSION_RX_TUNE_HALF_BLOCKS)
+    return;
+
+  /* Only the fifo's owner, e.g., not a proxy's other leg, and not if the app tunes fifos */
+  if (f->vpp_sh != s->handle || (s->flags & SESSION_F_CUSTOM_FIFO_TUNING))
+    return;
+
+  session_rx_fifo_autotune_epoch (tc, f, tail, now, rtt_us);
+}
+
+/**
+ * Autotune tx fifo size
+ *
+ * Grow the fifo if the app filled it, to within slack bytes, but what it holds can't fill the send
+ * window, so the fifo limits what transports have in flight.
+ *
+ * @return new fifo size, 0 if not autotuned or it can't grow, or TRANSPORT_FIFO_AUTOTUNE_RETRY if
+ *	   it shouldn't grow now
+ */
+always_inline u32
+transport_tx_fifo_autotune (transport_connection_t *tc, u32 snd_wnd, u32 slack)
+{
+  session_t *s = session_get (tc->s_index, tc->thread_index);
+  svm_fifo_t *f = s->tx_fifo;
+  u32 n_bytes;
+
+  /* Only the fifo's owner, and not if the app tunes fifos */
+  if (f->vpp_sh != s->handle || (s->flags & SESSION_F_CUSTOM_FIFO_TUNING))
+    return 0;
+
+  n_bytes = svm_fifo_max_dequeue_cons (f);
+  if ((u64) n_bytes + slack <= svm_fifo_size (f) || n_bytes >= snd_wnd)
+    return TRANSPORT_FIFO_AUTOTUNE_RETRY;
+
+  return session_fifo_autotune_grow (f);
 }
 
 always_inline u32

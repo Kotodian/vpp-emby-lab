@@ -7157,6 +7157,194 @@ tcp_test_close_wait (vlib_main_t *vm, unformat_input_t *input)
   return rv;
 }
 
+static u32 tcp_test_reset_seq_n_resets;
+
+static void
+tcp_test_reset_seq_reset_callback (session_t *s)
+{
+  tcp_test_reset_seq_n_resets++;
+  tcp_test_half_close_reset_callback (s);
+}
+
+typedef struct
+{
+  session_handle_t sh;
+  u32 wnd;	  /**< window the peer shrank to */
+  u32 over;	  /**< what was sent past that window */
+  u8 wscale;	  /**< local window scale, if not 0 */
+  u8 peer_wscale; /**< window scale of the peer, if not 0 */
+} tcp_test_reset_seq_args_t;
+
+/* Runs on the server's thread, see tcp_e2e_call_on_thread */
+static int
+tcp_test_reset_seq_shrink (void *arg)
+{
+  tcp_test_reset_seq_args_t *a = arg;
+  tcp_connection_t *tc;
+  session_t *s;
+
+  if (!(s = session_get_from_handle_if_valid (a->sh)))
+    return -1;
+  tc = (tcp_connection_t *) session_get_transport (s);
+  tc->rcv_wnd = a->wnd;
+  return 0;
+}
+
+/* Runs on the client's thread, see tcp_e2e_call_on_thread */
+static int
+tcp_test_reset_seq_reset (void *arg)
+{
+  tcp_test_reset_seq_args_t *a = arg;
+  tcp_connection_t *tc;
+  session_t *s;
+
+  if (!(s = session_get_from_handle_if_valid (a->sh)))
+    return -1;
+  /* The peer dropped what was sent and advertised the shrunk window */
+  tc = (tcp_connection_t *) session_get_transport (s);
+  tc->snd_nxt = tc->snd_una + a->wnd + a->over;
+  tc->snd_wnd = a->wnd;
+  if (a->wscale)
+    tc->rcv_wscale = a->wscale;
+  if (a->peer_wscale)
+    tc->snd_wscale = a->peer_wscale;
+  session_reset (s);
+  return 0;
+}
+
+typedef enum
+{
+  TCP_TEST_RESET_SEQ_FAR,	  /**< sent far past the window */
+  TCP_TEST_RESET_SEQ_IN_ROUNDING, /**< sent past it by less than the peer's window scale */
+  TCP_TEST_RESET_SEQ_PEER_SCALE,  /**< by less than the local scale, not the peer's */
+} tcp_test_reset_seq_mode_t;
+
+/* Scales of the rounding cases, whatever was negotiated */
+#define TCP_TEST_RESET_SEQ_WSCALE      10
+#define TCP_TEST_RESET_SEQ_PEER_WSCALE 4
+
+/* A reset sent after the peer shrank its window must be in that window. If what was sent past it
+ * is within the rounding of the peer's scaled window, that window may still include snd_nxt */
+static int
+tcp_test_reset_seq_one (vlib_main_t *vm, u32 wnd, tcp_test_reset_seq_mode_t mode)
+{
+  tcp_e2e_params_t params = {
+    .name = "reset_seq",
+    .client_addr = 0x50505001,
+    .server_addr = 0x51515101,
+    .client_vrf = 0,
+    .server_vrf = 2,
+    .server_port = 2321,
+    .client_port = 0,
+    .secret = 2320,
+  };
+  tcp_e2e_ctx_t _ctx, *ctx = &_ctx;
+  tcp_test_reset_seq_args_t args;
+  tcp_tamper_rule_t *rst_rule;
+  u32 tries, over, server_wnd;
+  u8 in_rounding, wscale = 0, peer_wscale = 0;
+  tcp_connection_t *tc;
+  application_t *app;
+  session_t *s;
+  int rv = 0;
+
+  tcp_test_reset_seq_n_resets = 0;
+  tcp_tamper_reset ();
+  if (!TCP_TEST_I ((tcp_e2e_setup (vm, ctx, &params) == 0), "reset_seq wnd %u: e2e setup", wnd))
+    {
+      rv = 1;
+      goto done;
+    }
+
+  app = application_get (ctx->server_index);
+  app->cb_fns.session_disconnect_callback = tcp_test_half_close_disconnect_callback;
+  app->cb_fns.session_reset_callback = tcp_test_reset_seq_reset_callback;
+
+  /* Within the rounding, the peer's window really is that much larger */
+  tc = ctx->client_tc;
+  in_rounding = mode == TCP_TEST_RESET_SEQ_IN_ROUNDING;
+  over = 64 << 10;
+  if (mode != TCP_TEST_RESET_SEQ_FAR)
+    {
+      wscale = TCP_TEST_RESET_SEQ_WSCALE;
+      peer_wscale = in_rounding ? TCP_TEST_RESET_SEQ_WSCALE : TCP_TEST_RESET_SEQ_PEER_WSCALE;
+      over = (1 << TCP_TEST_RESET_SEQ_WSCALE) - 1;
+    }
+  server_wnd = in_rounding ? wnd + over : wnd;
+
+  /* Count the client's resets at the edge of the window, or at snd_nxt within the rounding */
+  rst_rule = tcp_tamper_add_rule ();
+  rst_rule->flags_mask = TCP_FLAG_RST;
+  rst_rule->flags_match = TCP_FLAG_RST;
+  rst_rule->seq = tc->snd_una + wnd + (in_rounding ? over : 0);
+  rst_rule->conn_index = tc->c_c_index;
+  rst_rule->thread_index = tc->c_thread_index;
+  tcp_tamper_enable (tc);
+
+  args = (tcp_test_reset_seq_args_t) {
+    .sh = session_make_handle (accepted_session_index, accepted_session_thread),
+    .wnd = server_wnd,
+  };
+  if (!TCP_TEST_I ((tcp_e2e_call_on_thread (vm, accepted_session_thread, tcp_test_reset_seq_shrink,
+					    &args) == 0),
+		   "reset_seq wnd %u: server shrinks its window", wnd))
+    {
+      rv = 1;
+      goto done;
+    }
+  args = (tcp_test_reset_seq_args_t) {
+    .sh = session_handle (ctx->client_s),
+    .wnd = wnd,
+    .over = over,
+    .wscale = wscale,
+    .peer_wscale = peer_wscale,
+  };
+  if (!TCP_TEST_I (
+	(tcp_e2e_call_on_thread (vm, tc->c_thread_index, tcp_test_reset_seq_reset, &args) == 0),
+	"reset_seq wnd %u: client resets", wnd))
+    {
+      rv = 1;
+      goto done;
+    }
+
+  for (tries = 0; tries < 1000 && !tcp_test_reset_seq_n_resets; tries++)
+    tcp_e2e_pump (vm, 1e-3);
+
+  if (!TCP_TEST_I ((rst_rule->n_matched == 1), "reset_seq wnd %u over %u: reset at %s (matched %u)",
+		   wnd, over, in_rounding ? "snd_nxt" : "window edge", rst_rule->n_matched))
+    rv = 1;
+  s = session_get_if_valid (accepted_session_index, accepted_session_thread);
+  tc = s ? (tcp_connection_t *) session_get_transport (s) : 0;
+  if (!TCP_TEST_I ((tcp_test_reset_seq_n_resets == 1),
+		   "reset_seq wnd %u over %u: server reset (server state %U)", wnd, over,
+		   format_tcp_state, tc ? tc->state : TCP_STATE_CLOSED))
+    rv = 1;
+
+done:
+  tcp_tamper_reset ();
+  if (!tcp_e2e_teardown (vm, ctx))
+    rv = 1;
+  return rv;
+}
+
+static int
+tcp_test_reset_seq (vlib_main_t *vm, unformat_input_t *input)
+{
+  int rv;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      vlib_cli_output (vm, "parse error: '%U'", format_unformat_error, input);
+      return -1;
+    }
+
+  rv = tcp_test_reset_seq_one (vm, 0, TCP_TEST_RESET_SEQ_FAR);
+  rv |= tcp_test_reset_seq_one (vm, 2 << 10, TCP_TEST_RESET_SEQ_FAR);
+  rv |= tcp_test_reset_seq_one (vm, 2 << 10, TCP_TEST_RESET_SEQ_IN_ROUNDING);
+  rv |= tcp_test_reset_seq_one (vm, 2 << 10, TCP_TEST_RESET_SEQ_PEER_SCALE);
+  return rv;
+}
+
 /* Two SYNs can be resolved to the same TIME_WAIT connection before the
  * listen node processes either one. The first SYN replaces the lookup entry
  * and postpones transport cleanup. The second must not free that transport
@@ -8407,6 +8595,38 @@ cleanup:
   return rv;
 }
 
+/* The server app closes its session at the peer's FIN, and on a slow host the session can go away
+ * before the test reads the data still in its rx fifo. So the queued FIN tests read that data
+ * before the app closes, look the session up for every read and count what they read here */
+static u32 tcp_test_queued_rx_bytes;
+
+static void
+tcp_test_queued_disconnect_callback (session_t *s)
+{
+  tcp_test_queued_rx_bytes += session_test_drain_rx_fifo (s);
+  placeholder_session_disconnect_callback (s);
+}
+
+static void
+tcp_test_queued_read_at_fin (tcp_e2e_ctx_t *ctx)
+{
+  application_t *app = application_get (ctx->server_index);
+
+  tcp_test_queued_rx_bytes = 0;
+  app->cb_fns.session_disconnect_callback = tcp_test_queued_disconnect_callback;
+}
+
+/* Read what the server session has, if it's still there, and return all read so far */
+static u32
+tcp_test_queued_read_server (void)
+{
+  session_t *s = session_get_if_valid (accepted_session_index, accepted_session_thread);
+
+  if (s)
+    tcp_test_queued_rx_bytes += session_test_drain_rx_fifo (s);
+  return tcp_test_queued_rx_bytes;
+}
+
 /* Drop a FIN deferred behind queued data and verify clean delivery and close. */
 static int
 tcp_test_tamper_queued_fin (vlib_main_t *vm)
@@ -8448,6 +8668,7 @@ tcp_test_tamper_queued_fin (vlib_main_t *vm)
       rv = 1;
       goto cleanup;
     }
+  tcp_test_queued_read_at_fin (ctx);
 
   /* Drop the client's first FIN, route egress through the tamper node. */
   to_before = tcp_e2e_teardown_timeouts ();
@@ -8479,7 +8700,7 @@ tcp_test_tamper_queued_fin (vlib_main_t *vm)
     {
       if (client_tc->flags & TCP_CONN_FINPNDG)
 	saw_finpndg = 1;
-      drained += session_test_drain_rx_fifo (server_s);
+      drained = tcp_test_queued_read_server ();
       if (drained >= total_bytes)
 	break;
       tcp_e2e_pump (vm, 10e-3);
@@ -8602,6 +8823,7 @@ tcp_test_tamper_queued_data_loss_mode (vlib_main_t *vm, u8 bt_mode)
       rv = 1;
       goto cleanup;
     }
+  tcp_test_queued_read_at_fin (ctx);
   mss = client_tc->snd_mss;
 
   if (bt_mode)
@@ -8657,7 +8879,7 @@ tcp_test_tamper_queued_data_loss_mode (vlib_main_t *vm, u8 bt_mode)
     {
       if (client_tc->flags & TCP_CONN_FINPNDG)
 	saw_finpndg = 1;
-      drained += session_test_drain_rx_fifo (server_s);
+      drained = tcp_test_queued_read_server ();
       if (drained >= total_bytes)
 	break;
       tcp_e2e_pump (vm, 10e-3);
@@ -20644,6 +20866,135 @@ cleanup:
   return rv;
 }
 
+typedef struct
+{
+  session_handle_t sh;
+  u32 len;	 /**< bytes to write, at most what fits in the fifo */
+  u32 n_written; /**< bytes written by the last call */
+} tcp_test_tx_autotune_write_t;
+
+/* Runs on the session's thread, see tcp_e2e_call_on_thread */
+static int
+tcp_test_tx_autotune_write_rpc (void *arg)
+{
+  tcp_test_tx_autotune_write_t *w = arg;
+  u8 data[4096] = {};
+  session_t *s;
+  u32 len, n;
+
+  if (!(s = session_get_from_handle_if_valid (w->sh)))
+    return -1;
+
+  len = clib_min (w->len, svm_fifo_max_enqueue_prod (s->tx_fifo));
+  for (w->n_written = 0; w->n_written < len; w->n_written += n)
+    {
+      n = clib_min (len - w->n_written, sizeof (data));
+      if (svm_fifo_enqueue (s->tx_fifo, n, data) != n)
+	return -1;
+    }
+
+  if (w->n_written && svm_fifo_set_event (s->tx_fifo))
+    session_program_tx_io_evt (s->handle, SESSION_IO_EVT_TX);
+  return 0;
+}
+
+/* Tx fifos grow when apps fill them below the send window, not when apps are the limit */
+static int
+tcp_test_tx_autotune_mtu (vlib_main_t *vm, u16 mtu)
+{
+  tcp_e2e_params_t params = {
+    .name = "tx_autotune",
+    .client_addr = 0x3c3c3c01,
+    .server_addr = 0x3d3d3d01,
+    .client_vrf = 0,
+    .server_vrf = 2,
+    .server_port = 2430,
+    .secret = 2430,
+    .rx_fifo_size = 256 << 10,
+    .tx_fifo_size = 4 << 10,
+  };
+  u8 tx_fifo_autotune = session_main.tx_fifo_autotune;
+  u16 default_mtu = tcp_cfg.default_mtu;
+  tcp_test_tx_autotune_write_t w = {};
+  tcp_e2e_ctx_t _ctx, *ctx = &_ctx;
+  u32 i, j, n_sent = 0, size = 0;
+  session_handle_t server_sh;
+  session_t *s, *ss;
+  int rv = 1;
+
+  session_main.tx_fifo_autotune = 1;
+  tcp_cfg.default_mtu = mtu;
+  if (!TCP_TEST_I ((tcp_e2e_setup (vm, ctx, &params) == 0), "tx_autotune: e2e setup"))
+    goto done;
+  w.sh = session_handle (ctx->client_s);
+  server_sh = session_make_handle (accepted_session_index, accepted_session_thread);
+
+  /* App-limited sender, small writes each acked before the next, the fifo never fills */
+  for (i = 0; i < 3; i++)
+    {
+      w.len = 100;
+      if (tcp_e2e_call_on_thread (vm, session_thread_from_handle (w.sh),
+				  tcp_test_tx_autotune_write_rpc, &w))
+	goto done;
+      n_sent += w.n_written;
+      for (j = 0; j < 100; j++)
+	{
+	  s = session_get_from_handle (w.sh);
+	  ss = session_get_from_handle_if_valid (server_sh);
+	  if (ss && svm_fifo_max_dequeue (ss->rx_fifo) == n_sent &&
+	      !svm_fifo_max_dequeue (s->tx_fifo))
+	    break;
+	  tcp_e2e_pump (vm, 10e-3);
+	}
+    }
+  s = session_get_from_handle (w.sh);
+  ss = session_get_from_handle_if_valid (server_sh);
+  size = svm_fifo_size (s->tx_fifo);
+  if (!TCP_TEST_I ((ss && svm_fifo_max_dequeue (ss->rx_fifo) == n_sent && size == 4 << 10),
+		   "tx_autotune: fifo of app-limited sender stays %u, mss %u", size,
+		   tcp_connection_get (s->connection_index, s->thread_index)->snd_mss))
+    goto done;
+
+  /* App keeps the fifo full, so the fifo limits what's in flight */
+  for (i = 0; i < 500 && n_sent < (192 << 10) && size == 4 << 10; i++)
+    {
+      w.len = ~0;
+      if (tcp_e2e_call_on_thread (vm, session_thread_from_handle (w.sh),
+				  tcp_test_tx_autotune_write_rpc, &w))
+	goto done;
+      n_sent += w.n_written;
+      tcp_e2e_pump (vm, 1e-3);
+      s = session_get_from_handle (w.sh);
+      size = svm_fifo_size (s->tx_fifo);
+    }
+  if (!TCP_TEST_I ((size > 4 << 10), "tx_autotune: fifo of sender that fills it grows to %u", size))
+    goto done;
+
+  rv = 0;
+
+done:
+  session_main.tx_fifo_autotune = tx_fifo_autotune;
+  tcp_cfg.default_mtu = default_mtu;
+  if (!tcp_e2e_teardown (vm, ctx))
+    rv = 1;
+  return rv;
+}
+
+static int
+tcp_test_tx_autotune (vlib_main_t *vm, unformat_input_t *input)
+{
+  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      vlib_cli_output (vm, "parse error: '%U'", format_unformat_error, input);
+      return -1;
+    }
+
+  /* Mss larger than the 4kB fifo too */
+  if (tcp_test_tx_autotune_mtu (vm, tcp_cfg.default_mtu) || tcp_test_tx_autotune_mtu (vm, 9000))
+    return 1;
+  return 0;
+}
+
 static clib_error_t *
 tcp_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd_arg)
 {
@@ -20710,6 +21061,8 @@ tcp_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd_arg)
 	res = tcp_test_half_close (vm, input);
       else if (unformat (input, "close-wait"))
 	res = tcp_test_close_wait (vm, input);
+      else if (unformat (input, "reset-seq"))
+	res = tcp_test_reset_seq (vm, input);
       else if (unformat (input, "syn-rxt"))
 	{
 	  res = tcp_test_syn_rxt (vm, input);
@@ -20756,6 +21109,8 @@ tcp_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd_arg)
 	res = tcp_test_gtsm (vm, input);
       else if (unformat (input, "dscp"))
 	res = tcp_test_dscp (vm, input);
+      else if (unformat (input, "tx-autotune"))
+	res = tcp_test_tx_autotune (vm, input);
       else if (unformat (input, "all"))
 	{
 	  if ((res = tcp_test_sack (vm, input)))
@@ -20783,6 +21138,8 @@ tcp_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd_arg)
 	  if ((res = tcp_test_half_close (vm, input)))
 	    goto done;
 	  if ((res = tcp_test_close_wait (vm, input)))
+	    goto done;
+	  if ((res = tcp_test_reset_seq (vm, input)))
 	    goto done;
 	  if ((res = tcp_test_syn_rxt (vm, input)))
 	    goto done;
@@ -20813,6 +21170,8 @@ tcp_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd_arg)
 	  if ((res = tcp_test_gtsm (vm, input)))
 	    goto done;
 	  if ((res = tcp_test_dscp (vm, input)))
+	    goto done;
+	  if ((res = tcp_test_tx_autotune (vm, input)))
 	    goto done;
 	}
       else

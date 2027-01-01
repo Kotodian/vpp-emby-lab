@@ -11,6 +11,71 @@ Overview
 This plugin adds the HTTP protocol to VPP's Host Stack.
 As a result parsing and serializing of HTTP/1 requests or responses are available for internal VPP applications.
 
+Access log startup configuration
+--------------------------------
+
+Enable request logging with ``access-log`` on an HTTP static listener or with
+``test proxy server server-uri http://<ip>:<port> access-log`` for the built-in
+CONNECT proxy. The proxy also accepts ``access-log`` in its startup
+``test-proxy { server { ... } }`` block.
+HTTP/1.1 records number requests on each connection starting at 1.
+HTTP/2 records use the wire stream ID as the request ID. VPP emits a record
+as soon as it queues the complete response or aborts the stream. Connection
+failures and timeouts abort all pending records on that connection. The status
+is zero if VPP had yet to queue the final response headers.
+
+The record counts body payload bytes queued to the application RX FIFO in
+``request_body_bytes`` and to the transport TX FIFO in ``response_body_bytes``.
+The counts exclude headers and framing. Aborted requests and responses report
+the bytes queued up to the abort.
+
+HTTP/3 records use the QUIC wire stream ID as the request ID, including stream
+ID 0. Requests on the same QUIC connection share a connection ID. VPP logs
+validated requests, including early ``421`` and ``501`` responses, when it
+queues the full response. If a pending request stream is reset or closed, VPP
+logs it as aborted with the final status if the response headers were queued,
+or zero otherwise. Closing the QUIC connection aborts all its pending records,
+including when idle expiry or a connection error triggers the close. A request
+FIN leaves the response direction open.
+
+TCP CONNECT records use the request authority as their target. A rejected
+CONNECT is logged when its response is queued. An accepted CONNECT is logged
+when the client-facing tunnel ends. The byte counters track the tunnel payload
+in each direction, and the duration includes tunnel establishment and transfer.
+Peer or application resets and timeouts log an aborted tunnel with its partial
+totals. A client half-close keeps the record pending while the tunnel can send
+the remaining response.
+
+CONNECT-UDP uses the same terminal records. An RFC tunnel logs the request
+path without its query, and an authority-routed legacy request logs its
+authority. The log preserves the wire method, including ``GET`` for an
+HTTP/1.1 upgrade. The ``udp_capsule_format`` field identifies the selected
+``rfc9297`` or ``draft03`` framing. For example, an HTTP/2 ``CONNECT-UDP``
+request with ``:scheme=https`` uses ``rfc9297``.
+
+For accepted UDP tunnels in datagram mode, the two byte counters report UDP
+payload in each direction. VPP counts whole datagrams it queues, excluding
+capsule and internal session headers, skipped capsules, and incomplete
+datagrams. When an application handles raw capsules, the sink reports
+``udp_payload_bytes=unavailable``.
+
+The collector listener filter applies to completed and aborted access records.
+Use ``app evt-collector add app http_static_server listener <index>`` to select
+a listener and ``show app http_static_server listeners`` to find its index.
+
+Set ``access-log-backlog-limit`` in the ``http`` block in ``startup.conf``.
+
+.. code-block:: text
+
+  http {
+    access-log-backlog-limit 32
+  }
+
+The limit defaults to 1,024 queued chunks per collector worker and accepts
+values from 1 to 8,388,607. Each access record uses one chunk. When a
+worker's collector queue reaches the limit, HTTP drops new records and
+counts them under ``access log records dropped`` in ``show http stats``.
+
 HTTP/2 startup configuration
 ----------------------------
 
@@ -65,6 +130,47 @@ initial window of 2,048-byte minus the size of ``http_msg_t``.
 
 The HPACK decoder starts with a 4,096-byte limit and applies the configured
 ``header-table-size`` when the peer acknowledges the initial SETTINGS frame.
+
+Development tracing
+-------------------
+
+Set ``HTTP_DEBUG`` when configuring the VPP build. It applies to the HTTP
+transport, its unit tests, and the inline HTTP parsers used by the built-in
+proxy and HTTP client. To enable I/O tracing in a fresh debug build, run the
+following from the repository root.
+
+.. code-block:: shell
+
+   make build VPP_EXTRA_CMAKE_ARGS=-DHTTP_DEBUG=io
+
+For an existing debug build, run the same command with ``make rebuild`` to
+apply the tracing level in a clean build.
+
+The levels are cumulative. Choose the macro based on what the message reports.
+
+* ``off`` (default) compiles out every trace call and its arguments.
+* ``lifecycle`` enables ``HTTP_DBG_LIFECYCLE`` for connection, stream, and
+  request milestones such as acceptance, state changes, and closure.
+* ``io`` also enables ``HTTP_DBG_IO`` for repeated events such as frame
+  processing, scheduling, flow-control updates, and FIFO backpressure.
+* ``detail`` also enables ``HTTP_DBG_DETAIL`` for parser and validation
+  diagnostics, compression table details, and raw header or buffer dumps.
+
+Enabled traces use ``clib_warning``. VPP sends them to stderr in ``interactive``
+or ``nosyslog`` mode and to syslog otherwise.
+
+Context fields use decimal ``thread:index`` pairs. ``transport`` identifies
+an HTTP connection or an HTTP/3 transport stream, and ``req`` identifies
+the corresponding application-side request context. An HTTP/3 stream can also
+log its parent connection as ``parent``.
+
+.. code-block:: text
+
+   transport=0:3 req=0:4 parent=0:2
+
+The same format applies to ``listener``, ``half_open``, and the ``ctx`` field
+used for pool allocation and free traces. A missing context prints as ``-``.
+When present, ``stream_id`` is the HTTP/2 wire stream ID.
 
 Usage
 -----

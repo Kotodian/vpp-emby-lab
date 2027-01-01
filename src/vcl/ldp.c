@@ -390,10 +390,189 @@ read (int fd, void *buf, size_t nbytes)
   return size;
 }
 
+/* Build the address in the app's buffer, or in a local one if the app's is shorter, and report its
+ * full length */
+static inline int
+ldp_copy_ep_to_sockaddr (struct sockaddr *addr, socklen_t *__restrict len, vppcom_endpt_t *ep)
+{
+  struct sockaddr_in6 tmp, *sa6;
+  struct sockaddr_in *sa4;
+  socklen_t sa_len;
+
+  ldp_init_check ();
+
+  if (!addr || !len || !ep)
+    return 0;
+
+  if (ep->is_ip4 == VPPCOM_IS_IP4)
+    {
+      sa_len = sizeof (*sa4);
+      sa4 = *len >= sa_len ? (struct sockaddr_in *) addr : (struct sockaddr_in *) &tmp;
+      *sa4 = (struct sockaddr_in) { .sin_family = AF_INET, .sin_port = ep->port };
+      clib_memcpy_fast (&sa4->sin_addr, ep->ip, sizeof (sa4->sin_addr));
+    }
+  else
+    {
+      sa_len = sizeof (*sa6);
+      sa6 = *len >= sa_len ? (struct sockaddr_in6 *) addr : &tmp;
+      *sa6 = (struct sockaddr_in6) { .sin6_family = AF_INET6, .sin6_port = ep->port };
+      clib_memcpy_fast (&sa6->sin6_addr, ep->ip, sizeof (sa6->sin6_addr));
+    }
+
+  if (*len < sa_len)
+    clib_memcpy_fast (addr, &tmp, *len);
+  *len = sa_len;
+
+  return 0;
+}
+
+/* Sets got, if provided, once data, or a datagram, which can be empty, is read */
+static inline ssize_t
+ldp_vls_recvfrom_inline (vls_handle_t vlsh, void *__restrict buf, size_t n, int flags,
+			 struct sockaddr *addr, socklen_t *__restrict addr_len, u8 *got)
+{
+  u8 src_addr[sizeof (struct sockaddr_in6)];
+  vppcom_endpt_t ep;
+  ssize_t size;
+  int rv;
+
+  /* Strip ignorable flags */
+  flags &= ~MSG_NOSIGNAL;
+
+  if (!addr && !got)
+    return vls_recvfrom (vlsh, buf, n, flags, NULL);
+
+  /* Vcl sets the endpoint only for data received, or empty datagrams */
+  ep.ip = src_addr;
+  ep.is_ip4 = (u8) ~0;
+  size = vls_recvfrom (vlsh, buf, n, flags, &ep);
+  if (size < 0 || ep.is_ip4 == (u8) ~0)
+    return size;
+
+  if (got)
+    *got = 1;
+  if (addr && (rv = ldp_copy_ep_to_sockaddr (addr, addr_len, &ep)) < 0)
+    return rv;
+
+  return size;
+}
+
+static int
+ldp_vls_recvfrom (vls_handle_t vlsh, void *__restrict buf, size_t n, int flags,
+		  __SOCKADDR_ARG _addr, socklen_t *__restrict addr_len)
+{
+  struct sockaddr *addr = SOCKADDR_GET_SA (_addr);
+
+  return ldp_vls_recvfrom_inline (vlsh, buf, n, flags, addr, addr_len, 0);
+}
+
+static inline u8
+ldp_vls_is_dgram (vls_handle_t vlsh)
+{
+  u32 len = sizeof (int);
+  int proto;
+
+  if (vls_attr (vlsh, VPPCOM_ATTR_GET_PROTOCOL, &proto, &len) < 0)
+    return 0;
+
+  /* As vcl_proto_is_dgram */
+  return proto == VPPCOM_PROTO_UDP || proto == VPPCOM_PROTO_DTLS || proto == VPPCOM_PROTO_SRTP;
+}
+
+/* Reads into the iovs, which share one datagram on datagram sessions. Messages take a datagram
+ * even if the iovs have no room, unlike readv. Sets got as ldp_vls_recvfrom_inline */
+static ssize_t
+ldp_vls_readv (vls_handle_t vlsh, const struct iovec *iov, int iovcnt, int flags,
+	       struct sockaddr *addr, socklen_t *addr_len, u8 *got, struct msghdr *msg)
+{
+  ldp_worker_ctx_t *ldpw;
+  ssize_t rv = 0, total = 0;
+  size_t len = 0, off, n;
+  int i, nread;
+  u8 is_dgram;
+
+  if (!msg && iovcnt == 1)
+    return vls_read (vlsh, iov[0].iov_base, iov[0].iov_len);
+  if (!msg && iovcnt <= 0)
+    return 0;
+
+  is_dgram = ldp_vls_is_dgram (vlsh);
+  if (msg && !is_dgram && iovcnt <= 1)
+    return ldp_vls_recvfrom_inline (vlsh, iovcnt ? iov[0].iov_base : 0, iovcnt ? iov[0].iov_len : 0,
+				    flags, addr, addr_len, got);
+
+  /* Dgrams are read whole, and stream peeks would see the same data in each iov, so read both into
+   * one buffer and scatter it */
+  if (is_dgram || (flags & MSG_PEEK))
+    {
+      for (i = 0; i < iovcnt; i++)
+	len += iov[i].iov_len;
+      if (!msg && !len)
+	return 0;
+
+      if (is_dgram)
+	{
+	  /* Datagrams are at most 64 KiB, so reads need no more room, whatever the iovs have */
+	  len = msg ? 64 << 10 : clib_min (len, 64 << 10);
+	}
+      else
+	{
+	  /* Peek no more than the stream data queued, which the iovs may far exceed, but at least a
+	   * byte, in case another reader takes what was sized here. Peek to wait for data, if none
+	   * is queued and the read may wait */
+	  nread = vls_attr (vlsh, VPPCOM_ATTR_GET_NREAD, 0, 0);
+	  if (!nread)
+	    {
+	      rv = ldp_vls_recvfrom_inline (vlsh, 0, 0, flags | MSG_PEEK, 0, 0, 0);
+	      if (rv < 0)
+		return rv;
+	      nread = vls_attr (vlsh, VPPCOM_ATTR_GET_NREAD, 0, 0);
+	    }
+	  len = clib_min (len, (size_t) clib_max (nread, 1));
+	}
+      ldpw = ldp_worker_get_current ();
+      vec_validate (ldpw->io_buffer, len);
+      rv = ldp_vls_recvfrom_inline (vlsh, ldpw->io_buffer, len,
+				    is_dgram ? flags & ~MSG_TRUNC : flags, addr, addr_len, got);
+      for (i = 0, off = 0; i < iovcnt && rv > 0 && off < rv; i++)
+	{
+	  if (!(n = clib_min (iov[i].iov_len, rv - off)))
+	    continue;
+	  clib_memcpy_fast (iov[i].iov_base, ldpw->io_buffer + off, n);
+	  off += n;
+	}
+      vec_reset_length (ldpw->io_buffer);
+      if (msg && is_dgram && rv > 0 && off < rv)
+	{
+	  msg->msg_flags |= MSG_TRUNC;
+	  if (!(flags & MSG_TRUNC))
+	    return off;
+	}
+      return rv;
+    }
+
+  for (i = 0; i < iovcnt; i++)
+    {
+      /* Reads into iovs without room return 0, as for closed streams */
+      if (!iov[i].iov_len)
+	continue;
+      /* Fill later iovs only with data already queued, as the call returns once it has some */
+      rv = ldp_vls_recvfrom_inline (vlsh, iov[i].iov_base, iov[i].iov_len,
+				    total ? flags | MSG_DONTWAIT : flags, total ? 0 : addr,
+				    total ? 0 : addr_len, total ? 0 : got);
+      if (rv <= 0)
+	break;
+      total += rv;
+      if (rv < iov[i].iov_len)
+	break;
+    }
+
+  return total ? total : rv;
+}
+
 ssize_t
 readv (int fd, const struct iovec * iov, int iovcnt)
 {
-  int rv = 0, i, total = 0;
   vls_handle_t vlsh;
   ssize_t size = 0;
 
@@ -402,25 +581,12 @@ readv (int fd, const struct iovec * iov, int iovcnt)
   vlsh = ldp_fd_to_vlsh (fd);
   if (vlsh != VLS_INVALID_HANDLE)
     {
-      for (i = 0; i < iovcnt; ++i)
+      size = ldp_vls_readv (vlsh, iov, iovcnt, 0, 0, 0, 0, 0 /* msg */);
+      if (size < 0)
 	{
-	  rv = vls_read (vlsh, iov[i].iov_base, iov[i].iov_len);
-	  if (rv <= 0)
-	    break;
-	  else
-	    {
-	      total += rv;
-	      if (rv < iov[i].iov_len)
-		break;
-	    }
-	}
-      if (rv < 0 && total == 0)
-	{
-	  errno = -rv;
+	  errno = -size;
 	  size = -1;
 	}
-      else
-	size = total;
     }
   else
     {
@@ -601,8 +767,12 @@ ioctl (int fd, unsigned long int cmd, ...)
 	  {
 	    int *nread = va_arg (ap, int *);
 	    if (!nread)
-	      rv = -EFAULT;
-	    else if ((rv = vls_attr (vlsh, VPPCOM_ATTR_GET_NREAD, 0, 0)) >= 0)
+	      {
+		rv = -EFAULT;
+		break;
+	      }
+	    rv = vls_attr (vlsh, VPPCOM_ATTR_GET_NREAD, 0, 0);
+	    if (rv >= 0)
 	      {
 		*nread = rv;
 		rv = 0;
@@ -611,9 +781,9 @@ ioctl (int fd, unsigned long int cmd, ...)
 	  break;
 	case TIOCOUTQ:
 	  {
-	    u32 *buf = va_arg (ap, void *);
-	    u32 buflen = sizeof (*buf);
-	    rv = buf ? vls_attr (vlsh, VPPCOM_ATTR_GET_NWRITEQ, buf, &buflen) : -EFAULT;
+	    int *outq = va_arg (ap, int *);
+	    u32 len = sizeof (*outq);
+	    rv = outq ? vls_attr (vlsh, VPPCOM_ATTR_GET_NWRITEQ, outq, &len) : -EFAULT;
 	  }
 	  break;
 	case FIONBIO:
@@ -1199,50 +1369,6 @@ done:
   return rv;
 }
 
-static inline int
-ldp_copy_ep_to_sockaddr (struct sockaddr *addr, socklen_t *__restrict len,
-			 vppcom_endpt_t *ep)
-{
-  int rv = 0, sa_len, copy_len;
-
-  ldp_init_check ();
-
-  if (addr && len && ep)
-    {
-      addr->sa_family = (ep->is_ip4 == VPPCOM_IS_IP4) ? AF_INET : AF_INET6;
-      switch (addr->sa_family)
-	{
-	case AF_INET:
-	  ((struct sockaddr_in *) addr)->sin_port = ep->port;
-	  if (*len > sizeof (struct sockaddr_in))
-	    *len = sizeof (struct sockaddr_in);
-	  sa_len = sizeof (struct sockaddr_in) - sizeof (struct in_addr);
-	  copy_len = *len - sa_len;
-	  if (copy_len > 0)
-	    memcpy (&((struct sockaddr_in *) addr)->sin_addr, ep->ip,
-		    copy_len);
-	  break;
-
-	case AF_INET6:
-	  ((struct sockaddr_in6 *) addr)->sin6_port = ep->port;
-	  if (*len > sizeof (struct sockaddr_in6))
-	    *len = sizeof (struct sockaddr_in6);
-	  sa_len = sizeof (struct sockaddr_in6) - sizeof (struct in6_addr);
-	  copy_len = *len - sa_len;
-	  if (copy_len > 0)
-	    memcpy (((struct sockaddr_in6 *) addr)->sin6_addr.
-		    __in6_u.__u6_addr8, ep->ip, copy_len);
-	  break;
-
-	default:
-	  /* Not possible */
-	  rv = -EAFNOSUPPORT;
-	  break;
-	}
-    }
-  return rv;
-}
-
 int
 getsockname (int fd, __SOCKADDR_ARG _addr, socklen_t *__restrict len)
 {
@@ -1595,7 +1721,8 @@ recv (int fd, void *buf, size_t n, int flags)
 
   if (vlsh != VLS_INVALID_HANDLE)
     {
-      size = vls_recvfrom (vlsh, buf, n, flags, NULL);
+      /* Strip ignorable flags */
+      size = vls_recvfrom (vlsh, buf, n, flags & ~MSG_NOSIGNAL, NULL);
       if (size < 0)
 	{
 	  errno = -size;
@@ -1656,34 +1783,6 @@ ldp_vls_sendo (vls_handle_t vlsh, const void *buf, size_t n,
     }
 
   return vls_sendto (vlsh, (void *) buf, n, flags, ep);
-}
-
-static int
-ldp_vls_recvfrom (vls_handle_t vlsh, void *__restrict buf, size_t n, int flags,
-		  __SOCKADDR_ARG _addr, socklen_t *__restrict addr_len)
-{
-  u8 src_addr[sizeof (struct sockaddr_in6)];
-  struct sockaddr *addr = SOCKADDR_GET_SA (_addr);
-  vppcom_endpt_t ep;
-  ssize_t size;
-  int rv;
-
-  if (addr)
-    {
-      ep.ip = src_addr;
-      size = vls_recvfrom (vlsh, buf, n, flags, &ep);
-
-      if (size > 0)
-	{
-	  rv = ldp_copy_ep_to_sockaddr (addr, addr_len, &ep);
-	  if (rv < 0)
-	    size = rv;
-	}
-    }
-  else
-    size = vls_recvfrom (vlsh, buf, n, flags, NULL);
-
-  return size;
 }
 
 ssize_t
@@ -1967,6 +2066,20 @@ sendmmsg (int fd, struct mmsghdr *vmessages, unsigned int vlen, int flags)
 }
 #endif
 
+static ssize_t
+ldp_vls_recvmsg (vls_handle_t vlsh, struct msghdr *msg, int flags, u8 *got)
+{
+  ssize_t size;
+
+  msg->msg_flags = 0;
+  size = ldp_vls_readv (vlsh, msg->msg_iov, msg->msg_iovlen, flags, msg->msg_name,
+			&msg->msg_namelen, got, msg);
+  if (size >= 0 && msg->msg_controllen)
+    ldp_make_cmsg (vlsh, msg);
+
+  return size;
+}
+
 ssize_t
 recvmsg (int fd, struct msghdr * msg, int flags)
 {
@@ -1978,76 +2091,11 @@ recvmsg (int fd, struct msghdr * msg, int flags)
   vlsh = ldp_fd_to_vlsh (fd);
   if (vlsh != VLS_INVALID_HANDLE)
     {
-      struct iovec *iov = msg->msg_iov;
-      msg->msg_flags = 0;
-      ssize_t max_deq, total = 0;
-      int i, rv = 0;
-
-      int proto;
-      u32 proto_len = sizeof (proto);
-      rv = vls_attr (vlsh, VPPCOM_ATTR_GET_PROTOCOL, &proto, &proto_len);
-      if (rv < 0)
+      size = ldp_vls_recvmsg (vlsh, msg, flags, 0);
+      if (size < 0)
 	{
-	  errno = -rv;
-	  return -1;
-	}
-      if (proto == VPPCOM_PROTO_UDP)
-	{
-	  ldp_worker_ctx_t *ldpw = ldp_worker_get_current ();
-	  size_t copied = 0;
-	  vec_validate (ldpw->dgram_buffer, 65535);
-	  rv = ldp_vls_recvfrom (vlsh, ldpw->dgram_buffer, 65536, flags & ~MSG_TRUNC, msg->msg_name,
-				 &msg->msg_namelen);
-	  if (rv < 0)
-	    {
-	      errno = -rv;
-	      return -1;
-	    }
-	  for (i = 0; i < msg->msg_iovlen && copied < rv; i++)
-	    {
-	      size_t len = clib_min (iov[i].iov_len, rv - copied);
-	      if (len)
-		clib_memcpy_fast (iov[i].iov_base, ldpw->dgram_buffer + copied, len);
-	      copied += len;
-	    }
-	  msg->msg_flags = copied < rv ? MSG_TRUNC : 0;
-	  /* No ancillary data is generated unless requested below. */
-	  if (msg->msg_controllen)
-	    ldp_make_cmsg (vlsh, msg);
-	  return flags & MSG_TRUNC ? rv : copied;
-	}
-
-      max_deq = vls_attr (vlsh, VPPCOM_ATTR_GET_NREAD, 0, 0);
-
-      for (i = 0; i < msg->msg_iovlen; i++)
-	{
-	  if (!iov[i].iov_len)
-	    continue;
-	  rv = ldp_vls_recvfrom (vlsh, iov[i].iov_base, iov[i].iov_len, flags,
-				 (i == 0 ? msg->msg_name : NULL),
-				 (i == 0 ? &msg->msg_namelen : NULL));
-	  if (rv <= 0)
-	    break;
-	  else
-	    {
-	      total += rv;
-	      if (rv < iov[i].iov_len)
-		break;
-	    }
-	  if (total >= max_deq)
-	    break;
-	}
-
-      if (rv < 0 && total == 0)
-	{
-	  errno = -rv;
+	  errno = -size;
 	  size = -1;
-	}
-      else
-	{
-	  if (msg->msg_controllen)
-	    ldp_make_cmsg (vlsh, msg);
-	  size = total;
 	}
     }
   else
@@ -2076,6 +2124,7 @@ recvmmsg (int fd, struct mmsghdr *vmessages,
       ssize_t rv = 0;
       u32 nvecs = 0;
       f64 time_out;
+      u8 got;
 
       if (PREDICT_FALSE (ldpw->clib_time.init_cpu_time == 0))
 	clib_time_init (&ldpw->clib_time);
@@ -2089,24 +2138,29 @@ recvmmsg (int fd, struct mmsghdr *vmessages,
 	  time_out = (f64) ~0;
 	}
 
+      /* Stop once a read gets nothing, as reads that can wait already did, and check the timeout
+       * after each message. Empty datagrams are messages too */
       while (nvecs < vlen)
 	{
 	  mh = &vmessages[nvecs];
-	  rv = recvmsg (fd, &mh->msg_hdr, flags);
-	  if (rv > 0)
-	    {
-	      mh->msg_len = rv;
-	      nvecs += 1;
-	      continue;
-	    }
-
-	  if (!time_out || clib_time_now (&ldpw->clib_time) >= time_out)
+	  got = 0;
+	  rv = ldp_vls_recvmsg (sh, &mh->msg_hdr, flags, &got);
+	  if (!got)
 	    break;
-
-	  usleep (1);
+	  mh->msg_len = rv;
+	  nvecs += 1;
+	  if (tmo && clib_time_now (&ldpw->clib_time) >= time_out)
+	    break;
 	}
 
-      return nvecs > 0 ? nvecs : rv;
+      if (nvecs)
+	return nvecs;
+      if (rv < 0)
+	{
+	  errno = -rv;
+	  return -1;
+	}
+      return 0;
     }
   else
     {

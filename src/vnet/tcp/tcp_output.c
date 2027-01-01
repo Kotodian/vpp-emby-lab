@@ -182,6 +182,7 @@ tcp_window_to_advertise (tcp_connection_t * tc, tcp_state_t state)
   if (state < TCP_STATE_ESTABLISHED)
     return tcp_initial_window_to_advertise (tc);
 
+  transport_rx_fifo_autotune (&tc->connection, tcp_time_now_us (tc->c_thread_index), tc->srtt);
   tcp_rcv_wnd_commit (tc, tcp_rcv_wnd_compute (tc));
   return tc->rcv_wnd >> tc->rcv_wscale;
 }
@@ -761,7 +762,7 @@ tcp_send_reset (tcp_connection_t * tc)
   tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
   vlib_main_t *vm = wrk->vm;
   vlib_buffer_t *b;
-  u32 bi;
+  u32 bi, seq, wnd_end;
   tcp_header_t *th;
   u16 tcp_hdr_opts_len, advertise_wnd, opts_write_len;
   u8 flags;
@@ -774,13 +775,20 @@ tcp_send_reset (tcp_connection_t * tc)
   b = vlib_get_buffer (vm, bi);
   tcp_init_buffer (vm, b);
 
+  /* A peer that shrank its window may have dropped what was sent past its new right edge, and it
+   * ignores resets outside its window (RFC 5961 section 3.2). So send at the edge, unless snd_nxt
+   * is past it by less than the window scale, i.e., by what rounding of the window could hide */
+  seq = tc->snd_nxt;
+  wnd_end = tc->snd_una + tc->snd_wnd;
+  if (seq_gt (seq, wnd_end) && seq - wnd_end >= (1 << tc->snd_wscale))
+    seq = wnd_end;
+
   tc->snd_opts_len = tcp_make_options (tc, &tc->snd_opts, tc->state);
   tcp_hdr_opts_len = tc->snd_opts_len + sizeof (tcp_header_t);
   advertise_wnd = tc->rcv_wnd >> tc->rcv_wscale;
   flags = TCP_FLAG_RST | TCP_FLAG_ACK;
-  th = vlib_buffer_push_tcp (b, tc->c_lcl_port, tc->c_rmt_port, tc->snd_nxt,
-			     tc->rcv_nxt, tcp_hdr_opts_len, flags,
-			     advertise_wnd);
+  th = vlib_buffer_push_tcp (b, tc->c_lcl_port, tc->c_rmt_port, seq, tc->rcv_nxt, tcp_hdr_opts_len,
+			     flags, advertise_wnd);
   opts_write_len = tcp_options_write ((u8 *) (th + 1), &tc->snd_opts);
   th->checksum = tcp_compute_checksum (tc, b);
   ASSERT (opts_write_len == tc->snd_opts_len);

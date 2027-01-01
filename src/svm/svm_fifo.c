@@ -80,12 +80,22 @@ CLIB_MARCH_FN (svm_fifo_copy_from_chunk, void, svm_fifo_t *f,
 
 #ifndef CLIB_MARCH_VARIANT
 
-static inline void
-svm_fifo_copy_to_chunk (svm_fifo_t *f, svm_fifo_chunk_t *c, u32 tail_idx,
-			const u8 *src, u32 len, fs_sptr_t *last)
+/* Assertion helpers: chunk access requires a materialized stream; writes may
+ * follow a sealed prefix. */
+static inline u8
+svm_fifo_chunk_access_is_valid (svm_fifo_t *f)
 {
-  CLIB_MARCH_FN_SELECT (svm_fifo_copy_to_chunk) (f, c, tail_idx, src, len,
-						 last);
+  svm_fifo_async_state_t *state = f->async_state;
+
+  return !state || (!state->active && !state->needs_rebase);
+}
+
+static inline u8
+svm_fifo_chunk_write_is_valid (svm_fifo_t *f)
+{
+  svm_fifo_async_state_t *state = f->async_state;
+
+  return !state || (!state->needs_rebase && (!state->active || state->sealed));
 }
 
 static inline void
@@ -390,20 +400,24 @@ void
 svm_fifo_init (svm_fifo_t * f, u32 size)
 {
   svm_fifo_chunk_t *c, *prev;
-  u32 min_alloc;
 
   f->shr->size = size;
   f->ooos_list_head = OOO_SEGMENT_INVALID_INDEX;
   f->segment_handle = ~0ULL;
   f->refcnt = 1;
   f->shr->head = f->shr->tail = f->flags = 0;
-  f->shr->head_chunk = f->shr->tail_chunk = f->shr->start_chunk;
+  /* Fifos with only the anchor get head and tail chunks with their first chunk */
+  f->shr->head_chunk = f->shr->tail_chunk = f_start_cptr (f)->length ? f->shr->start_chunk : 0;
   f->ooo_deq = f->ooo_enq = 0;
   f->signals = &f->shr->signals;
 
-  min_alloc = size > 32 << 10 ? size >> 3 : 4096;
-  min_alloc = clib_min (min_alloc, 64 << 10);
-  f->shr->min_alloc = min_alloc;
+  if (f->async_state)
+    {
+      ASSERT (!f->async_state->head && !f->async_state->tail && !f->async_state->n_segs);
+      svm_fifo_async_state_reset (f->async_state);
+    }
+
+  f->shr->min_alloc = svm_fifo_min_alloc (size);
 
   /*
    * Initialize chunks
@@ -516,27 +530,18 @@ svm_fifo_find_chunk (svm_fifo_t * f, u32 pos)
   return c;
 }
 
-static svm_fifo_chunk_t *
-svm_fifo_find_next_chunk (svm_fifo_t * f, svm_fifo_chunk_t * start, u32 pos)
-{
-  svm_fifo_chunk_t *c;
-
-  ASSERT (start != 0);
-
-  c = start;
-  while (c && !f_chunk_includes_pos (c, pos))
-    c = f_cptr (f, c->next);
-
-  return c;
-}
-
 u32
 svm_fifo_max_read_chunk (svm_fifo_t * f)
 {
   u32 head, tail, end_chunk;
 
+  ASSERT (svm_fifo_chunk_access_is_valid (f));
   f_load_head_tail_cons (f, &head, &tail);
   ASSERT (!f->shr->head_chunk || f_chunk_includes_pos (f_head_cptr (f), head));
+
+  /* Producer may be adding the first chunk */
+  if (head == tail)
+    return 0;
 
   if (!f->shr->head_chunk)
     {
@@ -556,6 +561,7 @@ svm_fifo_max_write_chunk (svm_fifo_t * f)
   svm_fifo_chunk_t *tail_chunk;
   u32 head, tail;
 
+  ASSERT (svm_fifo_chunk_write_is_valid (f));
   f_load_head_tail_prod (f, &head, &tail);
   tail_chunk = f_tail_cptr (f);
 
@@ -686,7 +692,8 @@ f_update_ooo_deq (svm_fifo_t * f, u32 start_pos, u32 end_pos)
 
   if (rb_tree_root (rt) == RBTREE_TNIL_INDEX)
     {
-      c = f_start_cptr (f);
+      /* Skip a linked anchor, it has its next chunk's key */
+      c = f_start_data_cptr (f);
       ASSERT (c->deq_rb_index == RBTREE_TNIL_INDEX);
       c->deq_rb_index = rb_tree_add_custom (rt, c->start_byte,
 					    pointer_to_uword (c), f_pos_lt);
@@ -793,6 +800,7 @@ svm_fifo_free (svm_fifo_t * f)
     {
       /* ooo data is not allocated on segment heap */
       svm_fifo_free_chunk_lookup (f);
+      svm_fifo_free_async_data (f);
       clib_mem_free (f);
     }
 }
@@ -804,6 +812,7 @@ svm_fifo_overwrite_head (svm_fifo_t * f, u8 * src, u32 len)
   u32 head, tail, head_idx;
   svm_fifo_chunk_t *c;
 
+  ASSERT (svm_fifo_chunk_access_is_valid (f));
   ASSERT (len <= f->shr->size);
 
   f_load_head_tail_cons (f, &head, &tail);
@@ -825,6 +834,38 @@ svm_fifo_overwrite_head (svm_fifo_t * f, u8 * src, u32 len)
     }
 }
 
+/* Replace the anchor with a first chunk sized as at allocation. Consumers only look at chunks
+ * after tail moves, so updating the start chunk is safe */
+static int
+f_try_first_chunk_alloc (svm_fifo_t *f)
+{
+  svm_fifo_chunk_t *c, *cur, *prev = 0;
+  u32 start_byte;
+
+  c = fsh_alloc_chunk (f->fs_hdr, f->shr->slice_index,
+		       fs_first_chunk_size (f->fs_hdr->pct_first_alloc, svm_fifo_size (f)));
+  if (PREDICT_FALSE (!c))
+    return -1;
+
+  /* No data in chunks, the anchor is at tail */
+  start_byte = f_start_cptr (f)->start_byte;
+  for (cur = c; cur; cur = f_cptr (f, cur->next))
+    {
+      cur->start_byte = start_byte;
+      cur->enq_rb_index = cur->deq_rb_index = RBTREE_TNIL_INDEX;
+      start_byte += cur->length;
+      prev = cur;
+    }
+
+  f->shr->start_chunk = f->shr->tail_chunk = f_csptr (f, c);
+  f->shr->end_chunk = f_csptr (f, prev);
+
+  /* Release after carving, so claims that see it also see the bytes used */
+  clib_atomic_fetch_sub_rel (&f->fs_hdr->n_first_rsv_bytes, FS_FIRST_CHUNK_RSV);
+
+  return 0;
+}
+
 static int
 f_try_chunk_alloc (svm_fifo_t * f, u32 head, u32 tail, u32 len)
 {
@@ -832,9 +873,21 @@ f_try_chunk_alloc (svm_fifo_t * f, u32 head, u32 tail, u32 len)
   u32 alloc_size, free_alloced;
 
   prev = f_end_cptr (f);
+
+  /* Anchor only: get the first chunk, then grow after it if needed, like eager fifos */
+  if (PREDICT_FALSE (!prev->length))
+    {
+      if (f_try_first_chunk_alloc (f))
+	return -1;
+      prev = f_end_cptr (f);
+      if (!f_pos_gt (tail + len, f_chunk_end (prev)))
+	return 0;
+    }
+
   free_alloced = f_chunk_end (prev) - tail;
 
-  alloc_size = clib_min (f->shr->min_alloc, f->shr->size - (tail - head));
+  alloc_size =
+    clib_min (clib_atomic_load_relax_n (&f->shr->min_alloc), svm_fifo_size (f) - (tail - head));
   alloc_size = clib_max (alloc_size, len - free_alloced);
 
   c = fsh_alloc_chunk (f->fs_hdr, f->shr->slice_index, alloc_size);
@@ -869,6 +922,8 @@ f_enqueue (svm_fifo_t *f, u32 len, const u8 *src, svm_fifo_enq_args_t *a)
   u32 tail, head, free_count;
   svm_fifo_chunk_t *old_tail_c;
 
+  ASSERT (svm_fifo_chunk_write_is_valid (f));
+
   f_load_head_tail_prod (f, &head, &tail);
 
   /* free space in fifo can only increase during enqueue: SPSC */
@@ -879,6 +934,10 @@ f_enqueue (svm_fifo_t *f, u32 len, const u8 *src, svm_fifo_enq_args_t *a)
 
   /* number of bytes we're going to copy */
   len = clib_min (free_count, len);
+
+  /* Fifos may not have chunks yet */
+  if (PREDICT_FALSE (!len))
+    return 0;
 
   if (f_pos_gt (tail + len, f_chunk_end (f_end_cptr (f))))
     {
@@ -934,6 +993,10 @@ f_enqueue_with_offset (svm_fifo_t *f, u32 offset, u32 len, u8 *src, svm_fifo_enq
 {
   u32 tail, head, free_count, enq_pos;
   fs_sptr_t last = F_INVALID_CPTR;
+
+  ASSERT (svm_fifo_chunk_write_is_valid (f));
+  /* Fifos may not have chunks yet, only writes with data allocate them */
+  ASSERT (len);
 
   f_load_head_tail_prod (f, &head, &tail);
 
@@ -992,7 +1055,13 @@ svm_fifo_enqueue_nocopy (svm_fifo_t * f, u32 len)
 {
   u32 tail;
 
+  ASSERT (svm_fifo_chunk_write_is_valid (f));
   ASSERT (len <= svm_fifo_max_enqueue_prod (f));
+
+  /* Fifos may not have chunks yet */
+  if (PREDICT_FALSE (!len))
+    return;
+
   /* load-relaxed: producer owned index */
   tail = f->shr->tail;
   tail = tail + len;
@@ -1020,6 +1089,8 @@ f_enqueue_segments (svm_fifo_t *f, const svm_fifo_seg_t segs[], u32 n_segs, u8 a
   u32 tail, head, free_count, len = 0, i;
   svm_fifo_chunk_t *old_tail_c;
 
+  ASSERT (svm_fifo_chunk_write_is_valid (f));
+
   f_load_head_tail_prod (f, &head, &tail);
 
   /* free space in fifo can only increase during enqueue: SPSC */
@@ -1037,6 +1108,10 @@ f_enqueue_segments (svm_fifo_t *f, const svm_fifo_seg_t segs[], u32 n_segs, u8 a
     {
       if (PREDICT_FALSE (free_count < len))
 	return SVM_FIFO_EFULL;
+
+      /* Fifos may not have chunks yet */
+      if (PREDICT_FALSE (!len))
+	return 0;
 
       if (f_pos_gt (tail + len, f_chunk_end (f_end_cptr (f))))
 	{
@@ -1107,6 +1182,7 @@ f_enqueue_segments_with_offset (svm_fifo_t *f, u32 offset, const svm_fifo_seg_t 
   u32 tail, head, free_count, enq_pos, len = 0, n_left, to_copy, i;
   fs_sptr_t last;
 
+  ASSERT (svm_fifo_chunk_write_is_valid (f));
   f_load_head_tail_prod (f, &head, &tail);
 
   /* free space in fifo can only increase during enqueue: SPSC */
@@ -1224,6 +1300,16 @@ f_unlink_chunks (svm_fifo_t * f, u32 end_pos, u8 maybe_ooo)
   start = f_start_cptr (f);
   f->shr->start_chunk = f_csptr (f, c);
 
+  /* Never collect a linked anchor, it's part of the header */
+  if (PREDICT_FALSE (!start->length))
+    {
+      svm_fifo_chunk_t *anchor = start;
+      start = f_cptr (f, anchor->next);
+      anchor->next = 0;
+      /* Producers that linked chunks after it kept its reservation */
+      clib_atomic_fetch_sub_rel (&f->fs_hdr->n_first_rsv_bytes, FS_FIRST_CHUNK_RSV);
+    }
+
   return start;
 }
 
@@ -1232,6 +1318,7 @@ svm_fifo_dequeue (svm_fifo_t * f, u32 len, u8 * dst)
 {
   u32 tail, head, cursize;
 
+  ASSERT (!svm_fifo_n_async_segments (f));
   f_load_head_tail_cons (f, &head, &tail);
 
   /* current size of fifo can only increase during dequeue: SPSC */
@@ -1269,6 +1356,7 @@ svm_fifo_peek (svm_fifo_t * f, u32 offset, u32 len, u8 * dst)
   u32 tail, head, cursize, head_idx;
   fs_sptr_t last = F_INVALID_CPTR;
 
+  ASSERT (!svm_fifo_n_async_segments (f));
   f_load_head_tail_cons (f, &head, &tail);
 
   /* current size of fifo can only increase during peek: SPSC */
@@ -1295,6 +1383,7 @@ svm_fifo_dequeue_drop (svm_fifo_t * f, u32 len)
 {
   u32 total_drop_bytes, tail, head, cursize;
 
+  ASSERT (!svm_fifo_n_async_segments (f));
   f_load_head_tail_cons (f, &head, &tail);
 
   /* number of bytes available */
@@ -1334,7 +1423,12 @@ svm_fifo_dequeue_drop_all (svm_fifo_t * f)
 {
   u32 head, tail;
 
+  ASSERT (svm_fifo_chunk_access_is_valid (f));
   f_load_head_tail_all_acq (f, &head, &tail);
+
+  /* Producer may be adding the first chunk */
+  if (head == tail)
+    return;
 
   if (!f->shr->head_chunk || !f_chunk_includes_pos (f_head_cptr (f), head))
     f->shr->head_chunk = f_csptr (f, svm_fifo_find_chunk (f, head));
@@ -1353,14 +1447,15 @@ svm_fifo_dequeue_drop_all (svm_fifo_t * f)
 int
 svm_fifo_fill_chunk_list (svm_fifo_t * f)
 {
-  u32 head, tail;
+  u32 head, tail, size = svm_fifo_size (f);
 
+  ASSERT (svm_fifo_chunk_access_is_valid (f));
   f_load_head_tail_prod (f, &head, &tail);
 
-  if (f_chunk_end (f_end_cptr (f)) - head >= f->shr->size)
+  if (f_chunk_end (f_end_cptr (f)) - head >= size)
     return 0;
 
-  if (f_try_chunk_alloc (f, head, tail, f->shr->size - (tail - head)))
+  if (f_try_chunk_alloc (f, head, tail, size - (tail - head)))
     return SVM_FIFO_EGROW;
 
   return 0;
@@ -1373,6 +1468,7 @@ svm_fifo_provision_chunks (svm_fifo_t *f, svm_fifo_seg_t *fs, u32 n_segs,
   u32 head, tail, n_avail, head_pos, n_bytes, fs_index = 1, clen;
   svm_fifo_chunk_t *c;
 
+  ASSERT (svm_fifo_chunk_write_is_valid (f));
   f_load_head_tail_prod (f, &head, &tail);
 
   if (f_free_count (f, head, tail) < len)
@@ -1386,7 +1482,11 @@ svm_fifo_provision_chunks (svm_fifo_t *f, svm_fifo_seg_t *fs, u32 n_segs,
   if (!fs || !n_segs)
     return 0;
 
+  /* Empty requests don't allocate first chunks */
   c = f_tail_cptr (f);
+  if (PREDICT_FALSE (!c))
+    return 0;
+
   head_pos = (tail - c->start_byte);
   fs[0].data = c->data + head_pos;
   fs[0].len = clib_min (c->length - head_pos, len);
@@ -1465,6 +1565,7 @@ svm_fifo_segments (svm_fifo_t *f, u32 offset, svm_fifo_seg_t *fs, u32 *n_segs,
   u32 n_bytes, head_pos, len, start;
   svm_fifo_chunk_t *c;
 
+  ASSERT (!svm_fifo_n_async_segments (f));
   f_load_head_tail_cons (f, &head, &tail);
 
   /* consumer function, cursize can only increase while we're working */
@@ -1520,6 +1621,7 @@ svm_fifo_clone (svm_fifo_t *df, svm_fifo_t *sf)
   fs_sptr_t last = 0;
   ooo_segment_t *s;
 
+  ASSERT (svm_fifo_chunk_access_is_valid (sf) && svm_fifo_chunk_access_is_valid (df));
   ASSERT (svm_fifo_is_empty (df));
 
   /* Data ends at the tail, or at the end of the last out-of-order segment */
@@ -1604,8 +1706,19 @@ svm_fifo_init_pointers (svm_fifo_t * f, u32 head, u32 tail)
 {
   svm_fifo_chunk_t *c;
 
+  ASSERT (svm_fifo_chunk_access_is_valid (f));
   clib_atomic_store_rel_n (&f->shr->head, head);
   clib_atomic_store_rel_n (&f->shr->tail, tail);
+
+  /* No chunks, the first will start at tail */
+  if (!f_end_cptr (f)->length)
+    {
+      ASSERT (head == tail);
+      f_end_cptr (f)->start_byte = tail;
+      f->ooo_deq = f->ooo_enq = 0;
+      f->shr->head_chunk = f->shr->tail_chunk = 0;
+      return;
+    }
 
   c = svm_fifo_find_chunk (f, head);
   ASSERT (c != 0);
@@ -1645,9 +1758,34 @@ u8
 svm_fifo_is_sane (svm_fifo_t * f)
 {
   svm_fifo_chunk_t *tmp;
+  u32 head = f->shr->head;
 
-  if (f->shr->head_chunk &&
-      !f_chunk_includes_pos (f_head_cptr (f), f->shr->head))
+  if (f->async_state && f->async_state->needs_rebase && !f->async_state->active)
+    return f->shr->head == f->shr->tail && !svm_fifo_has_ooo_data (f);
+
+  /* Validate the retained prefix and, if sealed, the normal chunk suffix. */
+  if (f->async_state && f->async_state->active)
+    {
+      svm_fifo_async_state_t *state = f->async_state;
+      svm_fifo_async_seg_t *seg;
+      u32 n_bytes = 0;
+
+      for (seg = state->head; seg; seg = seg->next)
+	n_bytes += seg->len;
+
+      if (n_bytes != state->end - f->shr->head)
+	return 0;
+
+      if (!state->sealed)
+	return state->end == f->shr->tail && !svm_fifo_has_ooo_data (f);
+
+      /* Normal chunks start at the prefix end; check them as if head were there. */
+      if (f_start_cptr (f)->start_byte != state->end)
+	return 0;
+      head = state->end;
+    }
+
+  if (f->shr->head_chunk && !f_chunk_includes_pos (f_head_cptr (f), head))
     return 0;
   if (f->shr->tail_chunk &&
       !f_chunk_includes_pos (f_tail_cptr (f), f->shr->tail))
@@ -1695,7 +1833,8 @@ svm_fifo_is_sane (svm_fifo_t * f)
       svm_fifo_chunk_t *c, *prev = 0, *tmp;
       u32 chunks_bytes = 0;
 
-      c = f_start_cptr (f);
+      /* Skip the anchor, if linked */
+      c = f_start_data_cptr (f);
       do
 	{
 	  tmp = svm_fifo_find_chunk (f, c->start_byte);
@@ -1729,7 +1868,7 @@ svm_fifo_is_sane (svm_fifo_t * f)
 	}
       while (c);
 
-      if (chunks_bytes < f->shr->tail - f->shr->head)
+      if (chunks_bytes < f->shr->tail - head)
 	return 0;
     }
 
@@ -1773,7 +1912,8 @@ svm_fifo_n_chunks (svm_fifo_t * f)
   c = f_start_cptr (f);
   while (c)
     {
-      n_chunks++;
+      /* Skip the anchor */
+      n_chunks += c->length != 0;
       c = f_cptr (f, c->next);
     }
 

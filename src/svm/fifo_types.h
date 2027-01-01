@@ -36,6 +36,9 @@ typedef struct svm_fifo_chunk_
   u8 data[0];			/**< start of chunk data */
 } svm_fifo_chunk_t;
 
+/** Reserved by fifos without chunks: a minimal first chunk and its header */
+#define FS_FIRST_CHUNK_RSV (FS_MIN_CHUNK_SZ + sizeof (svm_fifo_chunk_t))
+
 /** First chunk size of fifos, pct first alloc percent of their size, at least the minimum. The
  * product doesn't fit 32 bits for fifos larger than ~42MB, and pcts above 100 are capped, so first
  * chunks are never larger than fifos */
@@ -101,11 +104,48 @@ typedef struct svm_fifo_shr_
   u32 head;		/**< fifo head position/byte */
 
   CLIB_CACHE_LINE_ALIGN_MARK (producer);
-  fs_sptr_t tail_chunk; /**< tracks chunk where tail lands */
-  u32 tail;		/**< fifo tail position/byte */
+  fs_sptr_t tail_chunk;	   /**< tracks chunk where tail lands */
+  u32 tail;		   /**< fifo tail position/byte */
+  svm_fifo_chunk_t anchor; /**< zero length chunk, start and end of fifos without chunks */
 } svm_fifo_shared_t;
 
+/** Segment bytes n fifo headers need, with alignment */
+#define FS_HDR_BYTES(n) (sizeof (svm_fifo_shared_t) * (n) + CLIB_CACHE_LINE_BYTES)
+
+/** Reserved bytes chunk carves may use */
+#define FS_RSV_CREDIT_NONE ((uword) 0)
+#define FS_RSV_CREDIT_ALL  (~(uword) 0)
+
+STATIC_ASSERT (sizeof (svm_fifo_shared_t) <= 3 * CLIB_CACHE_LINE_BYTES,
+	       "fifo shared header larger than 3 cache lines");
+
 struct _svm_fifo;
+
+/* Prefix segment. Producers embed it in memory they own, next to its bytes,
+ * and keep both alive until the list has been acquired or materialized.
+ * Segments with SVM_FIFO_ASYNC_OPAQUE_FIFO live in fifo-owned chunk storage
+ * and are released with svm_fifo_async_free_segment (). */
+typedef struct svm_fifo_async_seg_
+{
+  struct svm_fifo_async_seg_ *next;
+  u8 *data;
+  u32 len;
+  u32 opaque;
+} svm_fifo_async_seg_t;
+
+#define SVM_FIFO_ASYNC_OPAQUE_INVALID ((u32) ~0)
+#define SVM_FIFO_ASYNC_OPAQUE_FIFO    ((u32) ~0 - 1)
+
+typedef struct
+{
+  svm_fifo_async_seg_t *head;
+  svm_fifo_async_seg_t *tail;
+  u32 n_segs;
+  u32 end;	   /**< prefix end */
+  u8 sealed;	   /**< later writes use chunks */
+  u8 active;	   /**< prefix pending */
+  u8 needs_rebase; /**< stale chunk offsets */
+} svm_fifo_async_state_t;
 
 typedef struct _svm_fifo
 {
@@ -151,10 +191,16 @@ typedef struct _svm_fifo
     };
   };
 
+  svm_fifo_async_state_t *async_state; /**< async segments state */
+
 #if SVM_FIFO_TRACE
   svm_fifo_trace_elem_t *trace;
 #endif
 } svm_fifo_t;
+
+#if !SVM_FIFO_TRACE
+STATIC_ASSERT (sizeof (svm_fifo_t) <= 128, "svm_fifo_t must not exceed 128 bytes");
+#endif
 
 /* To minimize size of svm_fifo_t reuse ooo lookup for tracking chunks and
  * hdr at attach/detach. Fifo being migrated should not receive new data */
@@ -198,6 +244,7 @@ struct fifo_segment_header_
   u8 n_slices;				/**< Number of slices */
   u8 pct_first_alloc;			/**< Pct of fifo size to alloc */
   u8 n_mqs;				/**< Num mqs for mqs segment */
+  uword n_first_rsv_bytes;		/**< bytes reserved for first chunks */
   CLIB_CACHE_LINE_ALIGN_MARK (allocator);
   uword byte_index;
   uword max_byte_index;

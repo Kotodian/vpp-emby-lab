@@ -386,7 +386,7 @@ vcl_session_read_ready (vcl_session_t * s)
 	  u32 max_deq;
 
 	  max_deq = svm_fifo_max_dequeue_cons (s->rx_fifo);
-	  if (max_deq <= SESSION_CONN_HDR_LEN)
+	  if (max_deq < SESSION_CONN_HDR_LEN)
 	    return 0;
 	  if (svm_fifo_peek (s->rx_fifo, 0, sizeof (ph), (u8 *) &ph) < 0)
 	    return 0;
@@ -423,7 +423,7 @@ vcl_session_read_ready2 (vcl_session_t *s)
 	return (s->is_dgram && vcl_session_is_cl (s)) ? 0 : VPPCOM_ENOTCONN;
       if (s->is_dgram)
 	{
-	  if (svm_fifo_max_dequeue_cons (s->rx_fifo) <= SESSION_CONN_HDR_LEN)
+	  if (svm_fifo_max_dequeue_cons (s->rx_fifo) < SESSION_CONN_HDR_LEN)
 	    return 0;
 
 	  /* Return 1 even if not yet sure if a full datagram was received */

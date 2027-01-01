@@ -30,12 +30,67 @@ static const u8 ige_default_rss_key[IGE_RSS_KEY_SIZE] = {
   0x80, 0x30, 0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
 };
 
+#define IGE_PMDS_1G 10BASE_T, 100BASE_TX, 1000BASE_T
+
 static ige_dev_config_t config_by_type[] = {
-  [IGE_DEV_TYPE_I211] = { .phy_type = IGE_PHY_TYPE_I210_INTERNAL },
-  [IGE_DEV_TYPE_I225] = { .phy_type = IGE_PHY_TYPE_GPY211,
-			  .supports_2_5g = 1 },
-  [IGE_DEV_TYPE_I226] = { .phy_type = IGE_PHY_TYPE_GPY211,
-			  .supports_2_5g = 1 },
+  [IGE_DEV_TYPE_I210] = {
+    .phy_type = IGE_PHY_TYPE_I210_INTERNAL,
+    .n_queues = 4,
+    .pmd_supported = VNET_DEV_ETH_LINK_PMDS (IGE_PMDS_1G),
+    .pmd_supported_half_duplex = VNET_DEV_ETH_LINK_PMDS (10BASE_T, 100BASE_TX),
+  },
+  [IGE_DEV_TYPE_I211] = {
+    .phy_type = IGE_PHY_TYPE_I210_INTERNAL,
+    .n_queues = 2,
+    .pmd_supported = VNET_DEV_ETH_LINK_PMDS (IGE_PMDS_1G),
+    .pmd_supported_half_duplex = VNET_DEV_ETH_LINK_PMDS (10BASE_T, 100BASE_TX),
+  },
+  [IGE_DEV_TYPE_I225] = {
+    .phy_type = IGE_PHY_TYPE_GPY211,
+    .n_queues = 4,
+    .supports_2_5g = 1,
+    .pmd_supported = VNET_DEV_ETH_LINK_PMDS (IGE_PMDS_1G, 2500BASE_T),
+    .pmd_supported_half_duplex = VNET_DEV_ETH_LINK_PMDS (10BASE_T, 100BASE_TX),
+  },
+  [IGE_DEV_TYPE_I226] = {
+    .phy_type = IGE_PHY_TYPE_GPY211,
+    .n_queues = 4,
+    .supports_2_5g = 1,
+    .pmd_supported = VNET_DEV_ETH_LINK_PMDS (IGE_PMDS_1G, 2500BASE_T),
+    .pmd_supported_half_duplex = VNET_DEV_ETH_LINK_PMDS (10BASE_T, 100BASE_TX),
+  },
+  [IGE_DEV_TYPE_I350] = {
+    .phy_type = IGE_PHY_TYPE_I350_INTERNAL,
+    .n_queues = 8,
+    .phy_addr = 1,
+    .check_link_mode = 1,
+    .pmd_supported = VNET_DEV_ETH_LINK_PMDS (IGE_PMDS_1G),
+    .pmd_supported_half_duplex = VNET_DEV_ETH_LINK_PMDS (10BASE_T, 100BASE_TX),
+  },
+};
+
+/* SW_FW_SYNC PHY semaphores by PCI function, multi port controllers have one
+   per port */
+static const struct
+{
+  ige_reg_sw_fw_sync_t sw, fw;
+} ige_phy_sm_by_func[4] = {
+  {
+    .sw.sw_phy0_sm = 1,
+    .fw.fw_phy0_sm = 1,
+  },
+  {
+    .sw.sw_phy1_sm = 1,
+    .fw.fw_phy1_sm = 1,
+  },
+  {
+    .sw.sw_phy2_sm = 1,
+    .fw.fw_phy2_sm = 1,
+  },
+  {
+    .sw.sw_phy3_sm = 1,
+    .fw.fw_phy3_sm = 1,
+  },
 };
 
 static struct
@@ -50,6 +105,10 @@ static struct
     .device_id = (id), .type = IGE_DEV_TYPE_##t, .description = (desc)        \
   }
 
+  _ (0x1533, I210, "Intel(R) Ethernet Controller I210"),
+  _ (0x1534, I210, "Intel(R) Ethernet Controller I210"),
+  _ (0x1535, I210, "Intel(R) Ethernet Controller I210-IT"),
+  _ (0x157b, I210, "Intel(R) Ethernet Controller I210 (no flash)"),
   _ (0x1539, I211, "Intel(R) Ethernet Controller I211"),
   _ (0x15f2, I225, "Intel(R) Ethernet Controller I225-LM"),
   _ (0x15f3, I225, "Intel(R) Ethernet Controller I225-V"),
@@ -57,6 +116,8 @@ static struct
   _ (0x125b, I226, "Intel(R) Ethernet Controller I226-LM"),
   _ (0x125c, I226, "Intel(R) Ethernet Controller I226-V"),
   _ (0x125d, I226, "Intel(R) Ethernet Controller I226-IT"),
+  _ (0x1521, I350, "Intel(R) Ethernet Controller I350"),
+  _ (0x1546, I350, "Intel(R) Ethernet Controller I350 DA4"),
 #undef _
 };
 
@@ -143,6 +204,19 @@ ige_init (vlib_main_t *vm, vnet_dev_t *dev)
   /* notify ME that driver is loaded */
   ige_reg_ctrl_ext_t ctrl_ext;
   ige_reg_rd (dev, IGE_REG_CTRL_EXT, &ctrl_ext.as_u32);
+
+  /* only the internal copper PHY (link mode 0) is supported */
+  if (id->config.check_link_mode && ctrl_ext.link_mode != 0)
+    {
+      log_err (dev, "unsupported link mode %u, only internal PHY is supported", ctrl_ext.link_mode);
+      return VNET_DEV_ERR_UNSUPPORTED_DEVICE;
+    }
+
+  ige_reg_status_t status;
+  ige_reg_rd (dev, IGE_REG_STATUS, &status.as_u32);
+  id->sw_phy_sm = ige_phy_sm_by_func[status.func_id].sw;
+  id->fw_phy_sm = ige_phy_sm_by_func[status.func_id].fw;
+
   ctrl_ext.driver_loaded = 1;
   ige_reg_wr (dev, IGE_REG_CTRL_EXT, ctrl_ext.as_u32);
 
@@ -168,8 +242,8 @@ ige_init (vlib_main_t *vm, vnet_dev_t *dev)
     .port = {
       .attr = {
         .type = VNET_DEV_PORT_TYPE_ETHERNET,
-        .max_rx_queues = 4,
-        .max_tx_queues = 4,
+        .max_rx_queues = id->config.n_queues,
+        .max_tx_queues = id->config.n_queues,
         .max_supported_rx_frame_size = 9728,
         .caps = {
           .change_max_rx_frame_size = 1,
@@ -199,6 +273,8 @@ ige_init (vlib_main_t *vm, vnet_dev_t *dev)
           .tcp_gso = 1,
         },
         .speed_caps = speed_caps,
+        .pmd_supported = id->config.pmd_supported,
+        .pmd_supported_half_duplex = id->config.pmd_supported_half_duplex,
       },
       .ops = {
         .init = ige_port_init,
@@ -206,6 +282,7 @@ ige_init (vlib_main_t *vm, vnet_dev_t *dev)
         .start = ige_port_start,
         .stop = ige_port_stop,
         .styled_format_status = styled_format_ige_port_status,
+        .get_eth_link_info = ige_port_get_eth_link_info,
         .config_change = ige_port_cfg_change,
         .config_change_validate = ige_port_cfg_change_validate,
       },
@@ -253,14 +330,14 @@ ige_init (vlib_main_t *vm, vnet_dev_t *dev)
   log_info (dev, "MAC address is %U", format_ethernet_address,
 	    port.port.attr.hw_addr.eth_mac);
 
-  id->avail_rxq_bmp = pow2_mask (4);
-  id->avail_txq_bmp = pow2_mask (4);
+  id->avail_rxq_bmp = pow2_mask (id->config.n_queues);
+  id->avail_txq_bmp = pow2_mask (id->config.n_queues);
   return vnet_dev_port_add (vm, dev, 0, &port);
 }
 
 VNET_DEV_REGISTER_DRIVER (ige) = {
   .name = "ige",
-  .description = "Intel Gigabit Ethernet controllers (i210, i225, i226)",
+  .description = "Intel Gigabit Ethernet controllers (i210, i211, i225, i226, i350)",
   .bus = "pci",
   .device = {
     .data_sz = sizeof (ige_device_t),

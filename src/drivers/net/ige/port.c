@@ -125,13 +125,14 @@ static void
 ige_rx_irq_map (vnet_dev_port_t *port)
 {
   ige_port_t *ip = vnet_dev_get_port_data (port);
-  u32 ivar[2] = {};
+  ige_device_t *id = vnet_dev_get_data (port->dev);
+  u32 ivar[4] = {};
 
   foreach_vnet_dev_port_rx_queue (q, port)
     ivar[q->queue_id >> 1] |= (u32) (ige_rxq_vector (ip, q) | IGE_IVAR_VALID)
 			      << (16 * (q->queue_id & 1));
 
-  for (u32 i = 0; i < ARRAY_LEN (ivar); i++)
+  for (u32 i = 0; i < id->config.n_queues / 2; i++)
     ige_reg_wr (port->dev, IGE_REG_IVAR (i), ivar[i]);
 }
 
@@ -414,7 +415,7 @@ ige_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
 	  goto error;
 	}
 
-      __atomic_store_n (iq->reg_rdt, (u32) iq->tail, __ATOMIC_RELEASE);
+      __atomic_store_n (iq->reg_rdt, iq->tail - 1, __ATOMIC_RELEASE);
     }
 
   foreach_vnet_dev_port_tx_queue (txq, port)
@@ -480,7 +481,7 @@ ige_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
 
       ige_rxq_t *iq = vnet_dev_get_rx_queue_data (rxq);
       ige_reg_wr (dev, IGE_REG_RDH (q), 0);
-      ige_reg_wr (dev, IGE_REG_RDT (q), iq->tail);
+      ige_reg_wr (dev, IGE_REG_RDT (q), iq->tail - 1);
     }
 
   if (port->attr.caps.interrupt_mode)
@@ -568,13 +569,12 @@ ige_port_stop (vlib_main_t *vm, vnet_dev_port_t *port)
       u16 n_buffers = iq->tail - iq->head;
       u16 mask = rxq->size - 1;
       u16 q = rxq->queue_id;
-      ige_reg_rxdctl_t rxdctl;
+      ige_reg_rxdctl_t rxdctl, rx_ena = { .enable = 1 };
 
       ige_reg_rd (dev, IGE_REG_RXDCTL (q), &rxdctl.as_u32);
       rxdctl.enable = 0;
       ige_reg_wr (dev, IGE_REG_RXDCTL (q), rxdctl.as_u32);
-      rxdctl.enable = 1;
-      if (!ige_reg_poll (vm, dev, IGE_REG_RXDCTL (q), rxdctl.as_u32, 0, 1e-4, 1e-2))
+      if (!ige_reg_poll (vm, dev, IGE_REG_RXDCTL (q), rx_ena.as_u32, 0, 1e-4, 1e-2))
 	log_err (dev, "port %u rx queue %u failed to stop", port->port_id, q);
 
       if (n_buffers)
@@ -592,13 +592,12 @@ ige_port_stop (vlib_main_t *vm, vnet_dev_port_t *port)
 
       if (tq->reg_tdt)
 	{
-	  ige_reg_txdctl_t txdctl = {};
+	  ige_reg_txdctl_t txdctl, tx_ena = { .enable = 1 };
 
 	  ige_reg_rd (dev, IGE_REG_TXDCTL (txq->queue_id), &txdctl.as_u32);
 	  txdctl.enable = 0;
 	  ige_reg_wr (dev, IGE_REG_TXDCTL (txq->queue_id), txdctl.as_u32);
-	  txdctl.enable = 1;
-	  if (!ige_reg_poll (vm, dev, IGE_REG_TXDCTL (txq->queue_id), txdctl.as_u32, 0, 1e-4, 1e-2))
+	  if (!ige_reg_poll (vm, dev, IGE_REG_TXDCTL (txq->queue_id), tx_ena.as_u32, 0, 1e-4, 1e-2))
 	    log_err (dev, "port %u tx queue %u failed to stop", port->port_id, txq->queue_id);
 	}
 

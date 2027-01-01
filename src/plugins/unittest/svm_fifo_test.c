@@ -3,10 +3,16 @@
  * Copyright (c) 2019 Cisco and/or its affiliates.
  */
 
+#define _GNU_SOURCE
+
 #include <svm/svm_fifo.h>
 #include <vlib/vlib.h>
 #include <svm/svm_common.h>
 #include <svm/fifo_segment.h>
+#include <vnet/session/session.h>
+#include <vnet/buffer.h>
+#include <pthread.h>
+#include <sched.h>
 
 #define SFIFO_TEST_I(_cond, _comment, _args...)			\
 ({								\
@@ -151,6 +157,7 @@ static fifo_segment_t *
 fifo_segment_prepare (fifo_segment_main_t * sm, char *seg_name, u32 seg_size)
 {
   fifo_segment_create_args_t _a, *a = &_a;
+  fifo_segment_t *fs;
 
   clib_memset (a, 0, sizeof (*a));
   a->segment_name = seg_name;
@@ -159,13 +166,38 @@ fifo_segment_prepare (fifo_segment_main_t * sm, char *seg_name, u32 seg_size)
   if (fifo_segment_create (sm, a))
     return 0;
 
-  return fifo_segment_get_segment (sm, a->new_segment_indices[0]);
+  /* Lazy, tests that want first chunks allocate them */
+  fs = fifo_segment_get_segment (sm, a->new_segment_indices[0]);
+  fifo_segment_flags (fs) |= FIFO_SEGMENT_F_LAZY_FIRST_CHUNK;
+  return fs;
 }
 
 static void
 ft_fifo_segment_free (fifo_segment_main_t * sm, fifo_segment_t * fs)
 {
   fifo_segment_delete (sm, fs);
+}
+
+typedef struct
+{
+  svm_fifo_t *f;
+  volatile u32 *ready;
+  volatile u32 *go;
+  int rv;
+} sfifo_first_write_args_t;
+
+/* Writes a byte once all writers are ready and told to go */
+static void *
+sfifo_first_write_thread (void *arg)
+{
+  sfifo_first_write_args_t *a = arg;
+  u8 byte = 0xfa;
+
+  clib_atomic_fetch_add (a->ready, 1);
+  while (!clib_atomic_load_acq_n (a->go))
+    CLIB_PAUSE ();
+  a->rv = svm_fifo_enqueue (a->f, 1, &byte);
+  return 0;
 }
 
 /* Segment with fifo headers for 32 fifos and about n_left free bytes */
@@ -182,15 +214,59 @@ fifo_segment_prepare_short (fifo_segment_main_t *sm, char *seg_name, uword n_lef
   return fs;
 }
 
+/* Fifo with its first chunk, as most tests expect */
 static svm_fifo_t *
-fifo_segment_alloc_fifo (fifo_segment_t * fs, u32 data_bytes,
-			 fifo_segment_ftype_t ftype)
+fifo_segment_alloc_fifo (fifo_segment_t *fs, u32 data_bytes, fifo_segment_ftype_t ftype)
 {
-  return fifo_segment_alloc_fifo_w_slice (fs, 0, data_bytes, ftype);
+  svm_fifo_t *f;
+
+  f = fifo_segment_alloc_fifo_w_slice (fs, 0, data_bytes, ftype);
+  if (f && svm_fifo_provision_chunks (f, 0, 0, 1))
+    {
+      fifo_segment_free_fifo (fs, f);
+      return 0;
+    }
+  /* Consumers find the head chunk lazily, but tests use it directly */
+  if (f)
+    f->shr->head_chunk = f->shr->start_chunk;
+  return f;
+}
+
+/* Segment with a slice per thread, like segment managers create, for n_slices threads */
+static fifo_segment_t *
+fifo_segment_prepare_w_slices (fifo_segment_main_t *sm, char *seg_name, u32 seg_size, u8 n_slices)
+{
+  fifo_segment_t *fs;
+
+  pool_get_zero (sm->segments, fs);
+  fs->ssvm.ssvm_size = seg_size;
+  fs->ssvm.is_server = 1;
+  fs->ssvm.my_pid = getpid ();
+  fs->ssvm.name = format (0, "%s%c", seg_name, 0);
+  fs->ssvm.requested_va = sm->next_baseva;
+  fs->ssvm.no_heap = 1;
+
+  if (ssvm_server_init (&fs->ssvm, SSVM_SEGMENT_MEMFD))
+    {
+      vec_free (fs->ssvm.name);
+      pool_put (sm->segments, fs);
+      return 0;
+    }
+
+  fs->n_slices = n_slices;
+  fifo_segment_init (fs);
+  fifo_segment_flags (fs) |= FIFO_SEGMENT_F_LAZY_FIRST_CHUNK;
+  return fs;
 }
 
 static svm_fifo_t *
-fifo_prepare (fifo_segment_t * fs, u32 fifo_size)
+fifo_alloc_no_chunks (fifo_segment_t *fs, u32 data_bytes)
+{
+  return fifo_segment_alloc_fifo_w_slice (fs, 0, data_bytes, FIFO_SEGMENT_RX_FIFO);
+}
+
+static svm_fifo_t *
+fifo_prepare (fifo_segment_t *fs, u32 fifo_size)
 {
   svm_fifo_t *f;
   svm_fifo_chunk_t *c;
@@ -1277,6 +1353,14 @@ enqueue_ooo (svm_fifo_t * f, u8 * test_data, u32 len, u32 iterations)
   return 0;
 }
 
+/* Grow and shrink tests want 4kB chunks, whatever the fifo size */
+static void
+ft_fifo_set_size_4k_chunks (svm_fifo_t *f, u32 size)
+{
+  svm_fifo_set_size (f, size);
+  f->shr->min_alloc = 4096;
+}
+
 static int
 enqueue_ooo_packets (svm_fifo_t * f, u32 len, u32 enq_chunk, u8 * test_data)
 {
@@ -1295,9 +1379,9 @@ enqueue_ooo_packets (svm_fifo_t * f, u32 len, u32 enq_chunk, u8 * test_data)
 	return rv;
 
       if (svm_fifo_size (f) < len - 4096)
-	svm_fifo_set_size (f, svm_fifo_size (f) + enq_now);
+	ft_fifo_set_size_4k_chunks (f, svm_fifo_size (f) + enq_now);
       else
-	svm_fifo_set_size (f, len);
+	ft_fifo_set_size_4k_chunks (f, len);
     }
 
   return 0;
@@ -1317,9 +1401,9 @@ enqueue_packets_inc (svm_fifo_t * f, u32 len, u32 enq_chunk, u8 * test_data)
       if (rv != enq_now)
 	return -1;
       if (svm_fifo_size (f) < len - 4096)
-	svm_fifo_set_size (f, svm_fifo_size (f) + enq_now);
+	ft_fifo_set_size_4k_chunks (f, svm_fifo_size (f) + enq_now);
       else
-	svm_fifo_set_size (f, len);
+	ft_fifo_set_size_4k_chunks (f, len);
     }
   return 0;
 }
@@ -2339,6 +2423,633 @@ sfifo_test_fifo_clone (vlib_main_t *vm, unformat_input_t *input)
   return 0;
 }
 
+/* Fifos of lazy segments get their first chunk on first enqueue */
+static int
+sfifo_test_fifo_first_chunk (vlib_main_t *vm, unformat_input_t *input)
+{
+  fifo_segment_main_t _fsm = { 0 }, *fsm = &_fsm;
+  u32 fifo_size = 1 << 20, fl_bytes, rv;
+  uword rsv;
+  u8 *test_data = 0, *data_buf = 0;
+  fifo_segment_t *fs;
+  svm_fifo_t *f, *f2;
+  svm_fifo_chunk_t *c, *c2;
+  svm_fifo_seg_t seg;
+
+  fs = fifo_segment_prepare (fsm, "fifo-first-chunk", 0);
+  validate_test_and_buf_vecs (&test_data, &data_buf, fifo_size);
+
+  /* Fifos of segments that aren't lazy get first chunks and reserve none */
+  rsv = fs->h->n_first_rsv_bytes;
+  fifo_segment_flags (fs) &= ~FIFO_SEGMENT_F_LAZY_FIRST_CHUNK;
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  SFIFO_TEST (f && svm_fifo_n_chunks (f) == 1 && fs->h->n_first_rsv_bytes == rsv,
+	      "fifo of segment that's not lazy has a first chunk, no reservation");
+  ft_fifo_free (fs, f);
+  fifo_segment_flags (fs) |= FIFO_SEGMENT_F_LAZY_FIRST_CHUNK;
+
+  /* Fifo without chunks, the anchor is not counted. A 4kB first chunk is reserved */
+  fl_bytes = fifo_segment_fl_chunk_bytes (fs);
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  SFIFO_TEST (fifo_segment_fl_chunk_bytes (fs) == fl_bytes, "no chunk taken at alloc");
+  SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv + FS_FIRST_CHUNK_RSV, "first chunk reserved %lu",
+	      fs->h->n_first_rsv_bytes - rsv);
+  SFIFO_TEST (svm_fifo_n_chunks (f) == 0, "no chunks %u", svm_fifo_n_chunks (f));
+  SFIFO_TEST (svm_fifo_is_sane (f), "fifo should be sane");
+  SFIFO_TEST (svm_fifo_max_enqueue (f) == fifo_size, "max enqueue %u", svm_fifo_max_enqueue (f));
+
+  /* Consumer ops on a fifo without chunks */
+  rv = svm_fifo_dequeue (f, 10, data_buf);
+  SFIFO_TEST (rv == SVM_FIFO_EEMPTY, "dequeue empty %d", rv);
+  rv = svm_fifo_peek (f, 0, 10, data_buf);
+  SFIFO_TEST (rv == SVM_FIFO_EEMPTY, "peek empty %d", rv);
+  SFIFO_TEST (svm_fifo_max_read_chunk (f) == 0, "no read chunk");
+  SFIFO_TEST (svm_fifo_max_write_chunk (f) == 0, "no write chunk");
+  svm_fifo_dequeue_drop_all (f);
+  SFIFO_TEST (svm_fifo_n_chunks (f) == 0, "drop all keeps no chunks");
+
+  /* First enqueue allocates a 4kB first chunk and releases the reservation */
+  rv = svm_fifo_enqueue (f, 100, test_data);
+  SFIFO_TEST (rv == 100, "enqueued %u", rv);
+  SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "reservation released");
+  SFIFO_TEST (svm_fifo_n_chunks (f) == 1, "one chunk %u", svm_fifo_n_chunks (f));
+  SFIFO_TEST (f_start_cptr (f)->length == 4096, "first chunk len %u", f_start_cptr (f)->length);
+  SFIFO_TEST (f_start_cptr (f) == f_end_cptr (f), "anchor not linked");
+  SFIFO_TEST (svm_fifo_is_sane (f), "fifo should be sane");
+  fl_bytes = fifo_segment_fl_chunk_bytes (fs);
+
+  rv = svm_fifo_dequeue (f, 100, data_buf);
+  SFIFO_TEST (rv == 100, "dequeued %u", rv);
+  SFIFO_TEST (!memcmp (data_buf, test_data, 100), "data should match");
+
+  /* Free returns the chunk */
+  ft_fifo_free (fs, f);
+  SFIFO_TEST (fifo_segment_fl_chunk_bytes (fs) == fl_bytes + 4096, "chunk returned");
+
+  /* Freeing a fifo that never got a chunk releases its reservation */
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  ft_fifo_free (fs, f);
+  SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "reservation released at free");
+
+  /* First write larger than the first chunk, at an initial offset */
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  svm_fifo_init_pointers (f, ~0 - 1000, ~0 - 1000);
+  rv = svm_fifo_enqueue (f, 20000, test_data);
+  SFIFO_TEST (rv == 20000, "enqueued %u", rv);
+  SFIFO_TEST (svm_fifo_is_sane (f), "fifo should be sane");
+  /* First chunk sized as at alloc, growth chunks after it */
+  SFIFO_TEST (f_start_cptr (f)->length == 4096, "first chunk len %u", f_start_cptr (f)->length);
+  SFIFO_TEST (svm_fifo_n_chunks (f) == 2, "two chunks %u", svm_fifo_n_chunks (f));
+  rv = svm_fifo_dequeue (f, 20000, data_buf);
+  SFIFO_TEST (rv == 20000 && !memcmp (data_buf, test_data, 20000), "dequeued %u", rv);
+  ft_fifo_free (fs, f);
+
+  /* Out of order first enqueue and provisioning */
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  rv = svm_fifo_enqueue_with_offset (f, 1000, 500, test_data + 1000);
+  SFIFO_TEST (rv == 0, "ooo enqueue %d", rv);
+  SFIFO_TEST (svm_fifo_n_chunks (f) == 1, "one chunk %u", svm_fifo_n_chunks (f));
+  rv = svm_fifo_enqueue (f, 1000, test_data);
+  SFIFO_TEST (rv == 1500, "enqueued with ooo %u", rv);
+  rv = svm_fifo_dequeue (f, 1500, data_buf);
+  SFIFO_TEST (rv == 1500 && !memcmp (data_buf, test_data, 1500), "dequeued %u", rv);
+  ft_fifo_free (fs, f);
+
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  rv = svm_fifo_provision_chunks (f, &seg, 1, 2000);
+  SFIFO_TEST (rv == 1 && seg.len == 2000, "provisioned %d len %u", rv, seg.len);
+  clib_memcpy (seg.data, test_data, 2000);
+  svm_fifo_enqueue_nocopy (f, 2000);
+  rv = svm_fifo_dequeue (f, 2000, data_buf);
+  SFIFO_TEST (rv == 2000 && !memcmp (data_buf, test_data, 2000), "dequeued %u", rv);
+
+  /* Clone into a fifo without chunks */
+  rv = svm_fifo_enqueue (f, 300, test_data);
+  f2 = fifo_alloc_no_chunks (fs, fifo_size);
+  svm_fifo_clone (f2, f);
+  SFIFO_TEST (svm_fifo_max_dequeue (f2) == 300, "clone has %u", svm_fifo_max_dequeue (f2));
+  SFIFO_TEST (svm_fifo_is_sane (f2), "clone should be sane");
+  rv = svm_fifo_dequeue (f2, 300, data_buf);
+  SFIFO_TEST (rv == 300 && !memcmp (data_buf, test_data, 300), "dequeued clone %u", rv);
+  rv = svm_fifo_enqueue (f2, 5000, test_data);
+  SFIFO_TEST (rv == 5000, "enqueued in clone %u", rv);
+  SFIFO_TEST (svm_fifo_is_sane (f2), "clone should be sane");
+
+  ft_fifo_free (fs, f);
+  ft_fifo_free (fs, f2);
+  SFIFO_TEST (fifo_segment_fl_chunk_bytes (fs) >= fl_bytes, "chunks returned");
+
+  /* Clone of a chunk that doesn't start at 0 and is larger than a first chunk */
+  f = fifo_alloc_no_chunks (fs, 8192);
+  rv = svm_fifo_enqueue (f, 4096, test_data);
+  svm_fifo_dequeue_drop (f, 4096);
+  rv = svm_fifo_enqueue (f, 8192, test_data);
+  SFIFO_TEST (rv == 8192, "enqueued %u", rv);
+  svm_fifo_dequeue_drop (f, 1);
+  SFIFO_TEST (svm_fifo_n_chunks (f) == 1, "one chunk %u", svm_fifo_n_chunks (f));
+  SFIFO_TEST (f_start_cptr (f)->start_byte == 4096 && f_start_cptr (f)->length == 8192,
+	      "chunk start %u len %u", f_start_cptr (f)->start_byte, f_start_cptr (f)->length);
+  f2 = fifo_alloc_no_chunks (fs, 8192);
+  rv = svm_fifo_clone (f2, f);
+  SFIFO_TEST (rv == 0, "clone %d", rv);
+  SFIFO_TEST (svm_fifo_is_sane (f2), "clone should be sane");
+  rv = svm_fifo_dequeue (f2, 8191, data_buf);
+  SFIFO_TEST (rv == 8191 && !memcmp (data_buf, test_data + 1, 8191), "dequeued clone %u", rv);
+  ft_fifo_free (fs, f2);
+
+  /* Clones that can't get all chunks stay empty at the source's head. Only a first chunk fits,
+   * which a second clone reuses */
+  {
+    fifo_segment_main_t _fsmc = { 0 }, *fsmc = &_fsmc, _fsmn = { 0 }, *fsmn = &_fsmn;
+    uword n_left = FS_FIRST_CHUNK_RSV + 1024;
+    fifo_segment_t *fsc;
+
+    fsc = fifo_segment_prepare_short (fsmc, "fifo-first-chunk-clone-short", n_left);
+    f2 = fifo_alloc_no_chunks (fsc, 8192);
+    rv = f2 ? svm_fifo_clone (f2, f) : 0;
+    SFIFO_TEST (rv == SVM_FIFO_EGROW, "clone without growth chunk %d", rv);
+    SFIFO_TEST (svm_fifo_is_empty (f2) && f2->shr->tail == 4097, "clone empty at %u",
+		f2->shr->tail);
+    SFIFO_TEST (svm_fifo_n_chunks (f2) == 1 && f_start_cptr (f2)->start_byte == 4097,
+		"first chunk at the source's head");
+    SFIFO_TEST (svm_fifo_is_sane (f2), "clone should be sane");
+    rv = svm_fifo_enqueue (f2, 100, test_data);
+    SFIFO_TEST (rv == 100, "enqueued in clone %d", rv);
+    rv = svm_fifo_dequeue (f2, 100, data_buf);
+    SFIFO_TEST (rv == 100 && !memcmp (data_buf, test_data, 100), "dequeued clone %d", rv);
+    ft_fifo_free (fsc, f2);
+
+    f2 = fifo_alloc_no_chunks (fsc, 8192);
+    SFIFO_TEST (f2 && svm_fifo_n_chunks (f2) == 1, "second clone got the cached chunk");
+    rv = f2 ? svm_fifo_clone (f2, f) : 0;
+    SFIFO_TEST (rv == SVM_FIFO_EGROW, "second clone without growth chunk %d", rv);
+    SFIFO_TEST (svm_fifo_is_empty (f2) && f_start_cptr (f2)->start_byte == 4097,
+		"second clone empty at the source's head");
+    SFIFO_TEST (svm_fifo_is_sane (f2), "second clone should be sane");
+    ft_fifo_free (fsc, f2);
+    ft_fifo_segment_free (fsmc, fsc);
+
+    /* No free bytes left even for the first chunk */
+    fsc = fifo_segment_prepare_short (fsmn, "fifo-first-chunk-clone-none", n_left);
+    f2 = fifo_alloc_no_chunks (fsc, 8192);
+    fifo_segment_alloc (fsc, 2048);
+    rv = f2 ? svm_fifo_clone (f2, f) : 0;
+    SFIFO_TEST (rv == SVM_FIFO_EGROW, "clone without chunks %d", rv);
+    SFIFO_TEST (svm_fifo_n_chunks (f2) == 0 && svm_fifo_is_empty (f2) && f2->shr->tail == 4097,
+		"clone without chunks empty at %u", f2->shr->tail);
+    SFIFO_TEST (svm_fifo_is_sane (f2), "clone should be sane");
+    rv = svm_fifo_enqueue (f2, 1, test_data);
+    SFIFO_TEST (rv == SVM_FIFO_EGROW, "enqueue in clone without chunks %d", rv);
+    ft_fifo_free (fsc, f2);
+    ft_fifo_segment_free (fsmn, fsc);
+  }
+
+  ft_fifo_free (fs, f);
+
+  /* Empty producer ops on a fifo without chunks */
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  rv = svm_fifo_enqueue (f, 0, test_data);
+  SFIFO_TEST (rv == 0, "empty enqueue %d", rv);
+  seg.data = test_data;
+  seg.len = 0;
+  rv = svm_fifo_enqueue_segments (f, &seg, 1, 0 /* allow_partial */);
+  SFIFO_TEST (rv == 0, "empty segments enqueue %d", rv);
+  rv = svm_fifo_provision_chunks (f, &seg, 1, 0);
+  SFIFO_TEST (rv == 0, "empty provision %d", rv);
+  svm_fifo_enqueue_nocopy (f, 0);
+  SFIFO_TEST (svm_fifo_n_chunks (f) == 0, "no chunks %u", svm_fifo_n_chunks (f));
+  ft_fifo_free (fs, f);
+  SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "reservation released at free");
+
+  /* Producers that link chunks after the anchor */
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  c = fsh_alloc_chunk (fs->h, 0, 4096);
+  c->start_byte = 0;
+  c->enq_rb_index = c->deq_rb_index = RBTREE_TNIL_INDEX;
+  f_start_cptr (f)->next = f_csptr (f, c);
+  f->shr->end_chunk = f->shr->tail_chunk = f_csptr (f, c);
+  clib_memcpy (c->data, test_data, 4096);
+  clib_atomic_store_rel_n (&f->shr->tail, 4096);
+
+  /* Clones copy the chunk after the anchor, marked so stale reused chunks can't pass */
+  f2 = fifo_alloc_no_chunks (fs, fifo_size);
+  clib_memset (c->data, 0x5a, 4096);
+  rv = svm_fifo_clone (f2, f);
+  SFIFO_TEST (rv == 0, "clone %d", rv);
+  rv = svm_fifo_dequeue (f2, 4096, data_buf);
+  SFIFO_TEST (rv == 4096 && data_buf[0] == 0x5a && data_buf[4095] == 0x5a, "dequeued clone %u", rv);
+  ft_fifo_free (fs, f2);
+  clib_memcpy (c->data, test_data, 4096);
+  rv = svm_fifo_dequeue (f, 4096, data_buf);
+  SFIFO_TEST (rv == 4096 && !memcmp (data_buf, test_data, 4096), "dequeued %u", rv);
+  SFIFO_TEST (f_start_cptr (f) == c, "anchor unlinked");
+  SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "reservation released at unlink");
+  ft_fifo_free (fs, f);
+  SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "reservation released once");
+
+  /* Peek lookups skip a linked anchor */
+  f = fifo_alloc_no_chunks (fs, fifo_size);
+  svm_fifo_init_ooo_lookup (f, 1 /* deq */);
+  c = fsh_alloc_chunk (fs->h, 0, 4096);
+  c2 = fsh_alloc_chunk (fs->h, 0, 4096);
+  c->start_byte = 0;
+  c2->start_byte = 4096;
+  c->enq_rb_index = c->deq_rb_index = RBTREE_TNIL_INDEX;
+  c2->enq_rb_index = c2->deq_rb_index = RBTREE_TNIL_INDEX;
+  c->next = f_csptr (f, c2);
+  f_start_cptr (f)->next = f_csptr (f, c);
+  f->shr->end_chunk = f->shr->tail_chunk = f_csptr (f, c2);
+  clib_memcpy (c->data, test_data, 4096);
+  clib_memcpy (c2->data, test_data + 4096, 4096);
+  clib_atomic_store_rel_n (&f->shr->tail, 6000);
+
+  rv = svm_fifo_peek (f, 5000, 100, data_buf);
+  SFIFO_TEST (rv == 100 && !memcmp (data_buf, test_data + 5000, 100), "peeked %d", rv);
+  rv = svm_fifo_peek (f, 0, 100, data_buf);
+  SFIFO_TEST (rv == 100 && !memcmp (data_buf, test_data, 100), "peeked at head %d", rv);
+  SFIFO_TEST (svm_fifo_is_sane (f), "fifo should be sane");
+  rv = svm_fifo_dequeue_drop (f, 5000);
+  SFIFO_TEST (rv == 5000 && f_start_cptr (f) == c2, "dropped %d, anchor unlinked", rv);
+  SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "reservation released at unlink");
+  rv = svm_fifo_peek (f, 0, 1000, data_buf);
+  SFIFO_TEST (rv == 1000 && !memcmp (data_buf, test_data + 5000, 1000), "peeked %d", rv);
+  SFIFO_TEST (svm_fifo_is_sane (f), "fifo should be sane");
+  ft_fifo_free (fs, f);
+
+  ft_fifo_segment_free (fsm, fs);
+
+  /* Segments admit only fifos whose first chunks and headers fit, at every header batch position */
+  for (u32 seg_size = 1 << 20; seg_size < (1 << 20) + 33 * 4120; seg_size += 4120)
+    {
+      fifo_segment_main_t _fsm2 = { 0 }, *fsm2 = &_fsm2;
+      svm_fifo_t **fifos = 0;
+      u32 n_failed = 0, n_fifos, i;
+
+      fs = fifo_segment_prepare (fsm2, "fifo-first-chunk-full", seg_size);
+      while ((f = fifo_alloc_no_chunks (fs, 4096)))
+	vec_add1 (fifos, f);
+
+      /* A first write's carve doesn't cache reserved bytes for later admissions to take */
+      n_failed += svm_fifo_enqueue (fifos[0], 1, test_data) != 1;
+      while ((f = fifo_alloc_no_chunks (fs, 4096)))
+	vec_add1 (fifos, f);
+      n_fifos = vec_len (fifos);
+      vec_foreach_index (i, fifos)
+	if (i)
+	  n_failed += svm_fifo_enqueue (fifos[i], 1, test_data) != 1;
+      vec_foreach_index (i, fifos)
+	ft_fifo_free (fs, fifos[i]);
+      vec_free (fifos);
+      ft_fifo_segment_free (fsm2, fs);
+      SFIFO_TEST (n_fifos > 100, "admitted %u", n_fifos);
+      SFIFO_TEST (n_failed == 0, "segment %u first writes failed %u of %u", seg_size, n_failed,
+		  n_fifos);
+    }
+
+  /* Short of free bytes, fifos need a fitting cached first chunk: 4kB yes, 64kB no */
+  {
+    fifo_segment_main_t _fsm3 = { 0 }, *fsm3 = &_fsm3;
+    svm_fifo_t *f3;
+    uword n_free;
+
+    fs = fifo_segment_prepare (fsm3, "fifo-first-chunk-cached", 2 << 20);
+    fifo_segment_prealloc_fifo_hdrs (fs, 0, 32);
+    fifo_segment_prealloc_fifo_chunks (fs, 0, 64 << 10, 1);
+    fifo_segment_prealloc_fifo_chunks (fs, 0, 4096, 1);
+    n_free = fifo_segment_free_bytes (fs);
+    fifo_segment_alloc (fs, (n_free - 1024) & ~(uword) 7);
+    rsv = fs->h->n_first_rsv_bytes;
+    f = fifo_alloc_no_chunks (fs, 4096);
+    f3 = fifo_alloc_no_chunks (fs, 4096);
+    rv = f ? svm_fifo_enqueue (f, 1, test_data) : 0;
+    SFIFO_TEST (f != 0 && svm_fifo_n_chunks (f) == 1, "fifo admitted with cached chunk");
+    SFIFO_TEST (rv == 1, "first write %d", rv);
+    SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "no reservation for fifo with chunk");
+    SFIFO_TEST (f3 == 0, "fifo without usable cached chunk not admitted");
+    if (f)
+      ft_fifo_free (fs, f);
+    if (f3)
+      ft_fifo_free (fs, f3);
+    ft_fifo_segment_free (fsm3, fs);
+  }
+
+  /* Without free headers, a header batch that only fits unreserved bytes, so cached first chunks */
+  {
+    fifo_segment_main_t _fsm11 = { 0 }, *fsm11 = &_fsm11;
+    svm_fifo_t *f3;
+    uword n_free;
+
+    fs = fifo_segment_prepare (fsm11, "fifo-first-chunk-cached-hdrs", 2 << 20);
+    fifo_segment_prealloc_fifo_chunks (fs, 0, 4096, 2);
+    n_free = fifo_segment_free_bytes (fs);
+    fifo_segment_alloc (fs, (n_free - FS_HDR_BYTES (FIFO_SEGMENT_ALLOC_BATCH_SIZE) - 2048) &
+			      ~(uword) 7);
+    rsv = fs->h->n_first_rsv_bytes;
+    f = fifo_alloc_no_chunks (fs, 4096);
+    f3 = fifo_alloc_no_chunks (fs, 4096);
+    rv = (f && f3) ? svm_fifo_enqueue (f, 1, test_data) + svm_fifo_enqueue (f3, 1, test_data) : 0;
+    SFIFO_TEST (f && f3 && svm_fifo_n_chunks (f) == 1 && svm_fifo_n_chunks (f3) == 1 &&
+		  fs->h->n_first_rsv_bytes == rsv,
+		"fifos without free headers admitted with cached chunks");
+    SFIFO_TEST (rv == 2, "first writes %d", rv);
+    if (f)
+      ft_fifo_free (fs, f);
+    if (f3)
+      ft_fifo_free (fs, f3);
+    ft_fifo_segment_free (fsm11, fs);
+  }
+
+  /* Cached chunks of the first chunk's size fit, here 64kB full first chunks */
+  {
+    fifo_segment_main_t _fsm4 = { 0 }, *fsm4 = &_fsm4;
+    svm_fifo_t *f4;
+    uword n_free;
+
+    fs = fifo_segment_prepare (fsm4, "fifo-first-chunk-cached-pct", 2 << 20);
+    fs->h->pct_first_alloc = 100;
+    fifo_segment_prealloc_fifo_hdrs (fs, 0, 32);
+    fifo_segment_prealloc_fifo_chunks (fs, 0, 64 << 10, 2);
+    n_free = fifo_segment_free_bytes (fs);
+    fifo_segment_alloc (fs, (n_free - 1024) & ~(uword) 7);
+    f = fifo_alloc_no_chunks (fs, 64 << 10);
+    f4 = fifo_alloc_no_chunks (fs, 64 << 10);
+    rv = (f && f4) ? svm_fifo_enqueue (f, 1, test_data) + svm_fifo_enqueue (f4, 1, test_data) : 0;
+    if (f)
+      ft_fifo_free (fs, f);
+    if (f4)
+      ft_fifo_free (fs, f4);
+    ft_fifo_segment_free (fsm4, fs);
+    SFIFO_TEST (rv == 2, "fifos admitted with cached chunks of their size, first writes %d", rv);
+  }
+
+  /* Full first chunks of large fifos need free bytes, even if pct times size overflows 32 bits */
+  {
+    fifo_segment_main_t _fsm5 = { 0 }, *fsm5 = &_fsm5;
+    uword n_free;
+
+    fs = fifo_segment_prepare (fsm5, "fifo-first-chunk-large-pct", 256 << 20);
+    fs->h->pct_first_alloc = 100;
+    fifo_segment_prealloc_fifo_hdrs (fs, 0, 32);
+    n_free = fifo_segment_free_bytes (fs);
+    fifo_segment_alloc (fs, (n_free - (33 << 20)) & ~(uword) 7);
+    f = fifo_alloc_no_chunks (fs, 64 << 20);
+    rv = f ? svm_fifo_enqueue (f, 1, test_data) : 0;
+    if (f)
+      ft_fifo_free (fs, f);
+    ft_fifo_segment_free (fsm5, fs);
+    SFIFO_TEST (!f || rv == 1, "64MB fifo admitted %u, first write %d", f != 0, rv);
+  }
+
+  /* Spares carved with a first chunk stay in the slice's cache, so never from reserved bytes */
+  {
+    fifo_segment_main_t _fsm6 = { 0 }, *fsm6 = &_fsm6;
+    svm_fifo_t *f6;
+    uword n_free;
+
+    fs = fifo_segment_prepare_w_slices (fsm6, "fifo-first-chunk-slices", 2 << 20, 2);
+    fifo_segment_prealloc_fifo_hdrs (fs, 0, 32);
+    fifo_segment_prealloc_fifo_hdrs (fs, 1, 32);
+    n_free = fifo_segment_free_bytes (fs);
+    fifo_segment_alloc (fs, (n_free - FIFO_SEGMENT_ALLOC_BATCH_SIZE * FS_FIRST_CHUNK_RSV - 16) &
+			      ~(uword) 7);
+    f = fifo_segment_alloc_fifo_w_slice (fs, 0, 4096, FIFO_SEGMENT_RX_FIFO);
+    f6 = fifo_segment_alloc_fifo_w_slice (fs, 1, 4096, FIFO_SEGMENT_RX_FIFO);
+    rv = (f && f6) ? svm_fifo_enqueue (f, 1, test_data) + svm_fifo_enqueue (f6, 1, test_data) : 0;
+    if (f)
+      ft_fifo_free (fs, f);
+    if (f6)
+      ft_fifo_free (fs, f6);
+    ft_fifo_segment_free (fsm6, fs);
+    SFIFO_TEST (rv == 2, "first writes on both slices %d", rv);
+  }
+
+  /* Same, with concurrent first writes on two slices, which must leave a third's reservations */
+  for (u32 trial = 0; trial < 200; trial++)
+    {
+      fifo_segment_main_t _fsm8 = { 0 }, *fsm8 = &_fsm8;
+      sfifo_first_write_args_t args[2] = {};
+      u32 i, n_waiting = 0, n_failed = 0, n_started = 0;
+      volatile u32 ready = 0, go = 0;
+      int create_rv = 0;
+      svm_fifo_t **fifos = 0;
+      pthread_t threads[2];
+      pthread_attr_t attr;
+      cpu_set_t cpus;
+      uword n_free;
+
+      fs = fifo_segment_prepare_w_slices (fsm8, "fifo-first-chunk-race", 2 << 20, 3);
+      for (i = 0; i < 3; i++)
+	fifo_segment_prealloc_fifo_hdrs (fs, i, 32);
+      n_free = fifo_segment_free_bytes (fs);
+      fifo_segment_alloc (
+	fs, (n_free - 2 * FIFO_SEGMENT_ALLOC_BATCH_SIZE * FS_FIRST_CHUNK_RSV - 16) & ~(uword) 7);
+      for (i = 0; i < 2; i++)
+	{
+	  args[i].f = fifo_segment_alloc_fifo_w_slice (fs, i, 4096, FIFO_SEGMENT_RX_FIFO);
+	  args[i].ready = &ready;
+	  args[i].go = &go;
+	}
+      while (vec_len (fifos) < 30 &&
+	     (f = fifo_segment_alloc_fifo_w_slice (fs, 2, 4096, FIFO_SEGMENT_RX_FIFO)))
+	vec_add1 (fifos, f);
+      n_waiting = vec_len (fifos);
+
+      /* Writers run on any cpu, not only on main's, so they can overlap */
+      if (args[0].f && args[1].f)
+	{
+	  long n_cpus = sysconf (_SC_NPROCESSORS_ONLN);
+
+	  CPU_ZERO (&cpus);
+	  for (i = 0; i < n_cpus && i < CPU_SETSIZE; i++)
+	    CPU_SET (i, &cpus);
+	  pthread_attr_init (&attr);
+	  if (CPU_COUNT (&cpus))
+	    pthread_attr_setaffinity_np (&attr, sizeof (cpus), &cpus);
+	  for (n_started = 0; n_started < 2; n_started++)
+	    if ((create_rv = pthread_create (&threads[n_started], &attr, sfifo_first_write_thread,
+					     &args[n_started])))
+	      break;
+	  pthread_attr_destroy (&attr);
+
+	  /* Writers that started are released and joined even if others didn't */
+	  while (n_started == 2 && clib_atomic_load_acq_n (&ready) < 2)
+	    CLIB_PAUSE ();
+	  clib_atomic_store_rel_n (&go, 1);
+	  for (i = 0; i < n_started; i++)
+	    pthread_join (threads[i], 0);
+	}
+      n_failed = (args[0].rv != 1) + (args[1].rv != 1);
+      vec_foreach_index (i, fifos)
+	n_failed += svm_fifo_enqueue (fifos[i], 1, test_data) != 1;
+
+      for (i = 0; i < 2; i++)
+	if (args[i].f)
+	  ft_fifo_free (fs, args[i].f);
+      vec_foreach_index (i, fifos)
+	ft_fifo_free (fs, fifos[i]);
+      vec_free (fifos);
+      ft_fifo_segment_free (fsm8, fs);
+      if (create_rv)
+	SFIFO_TEST (0, "trial %u: writer thread not created: %d", trial, create_rv);
+      if (n_waiting != 30 || n_failed)
+	SFIFO_TEST (0, "trial %u: %u fifos admitted on the third slice, %u first writes failed",
+		    trial, n_waiting, n_failed);
+    }
+  SFIFO_TEST (1, "concurrent first writes on two slices leave first chunks for the third");
+
+  /* Cached plus new chunks carve exactly the missing ones, or none. 12kB with 4kB cached, with free
+   * bytes for the 2 missing chunks and a reservation, then for only 2 chunks */
+  for (u32 i = 0; i < 2; i++)
+    {
+      fifo_segment_main_t _fsm9 = { 0 }, *fsm9 = &_fsm9;
+      uword n_free, n_left;
+
+      n_left = i ? 2 * FS_FIRST_CHUNK_RSV - 24 : 3 * FS_FIRST_CHUNK_RSV + 16;
+      fs = fifo_segment_prepare_w_slices (fsm9, "fifo-first-chunk-spare", 2 << 20, 2);
+      fifo_segment_prealloc_fifo_hdrs (fs, 1, 32);
+      fifo_segment_prealloc_fifo_chunks (fs, 0, 4096, 1);
+      n_free = fifo_segment_free_bytes (fs);
+      fifo_segment_alloc (fs, (n_free - n_left) & ~(uword) 7);
+      f = fifo_segment_alloc_fifo_w_slice (fs, 1, 4096, FIFO_SEGMENT_RX_FIFO);
+      c = f ? fsh_alloc_chunk (fs->h, 0, 12 << 10) : 0;
+      rv = f ? svm_fifo_enqueue (f, 1, test_data) : 0;
+      if (c)
+	fsh_collect_chunks (fs->h, 0, c);
+      if (f)
+	ft_fifo_free (fs, f);
+      ft_fifo_segment_free (fsm9, fs);
+      SFIFO_TEST (f && (i ? !c : c != 0) && rv == 1,
+		  "12kB of chunks on one slice %s, first write on the other %d",
+		  c ? "allocated" : "not allocated", rv);
+    }
+
+  /* Fifos moved to slices without free headers get replacements only from unreserved bytes */
+  {
+    fifo_segment_main_t _fsm10 = { 0 }, *fsm10 = &_fsm10;
+    svm_fifo_t *f3, *of;
+    uword n_free;
+
+    fs = fifo_segment_prepare_w_slices (fsm10, "fifo-first-chunk-attach", 2 << 20, 2);
+    fifo_segment_prealloc_fifo_hdrs (fs, 0, 32);
+    n_free = fifo_segment_free_bytes (fs);
+    fifo_segment_alloc (fs, (n_free - 2 * FS_FIRST_CHUNK_RSV - 16) & ~(uword) 7);
+    of = f = fifo_segment_alloc_fifo_w_slice (fs, 0, 4096, FIFO_SEGMENT_RX_FIFO);
+    f3 = fifo_segment_alloc_fifo_w_slice (fs, 0, 4096, FIFO_SEGMENT_RX_FIFO);
+    if (f && f3)
+      {
+	fifo_segment_attach_fifo (fs, &f, 1);
+	fifo_segment_detach_fifo (fs, &of);
+      }
+    rv = (f && f3) ? svm_fifo_enqueue (f, 1, test_data) + svm_fifo_enqueue (f3, 1, test_data) : 0;
+    if (f)
+      ft_fifo_free (fs, f);
+    if (f3)
+      ft_fifo_free (fs, f3);
+    ft_fifo_segment_free (fsm10, fs);
+    SFIFO_TEST (rv == 2, "first writes after a fifo moved to a slice without headers %d", rv);
+
+    /* No free bytes for a header, fifos move without a replacement */
+    fs = fifo_segment_prepare_w_slices (fsm10, "fifo-first-chunk-attach-full", 2 << 20, 2);
+    fifo_segment_prealloc_fifo_hdrs (fs, 0, 32);
+    of = f = fifo_segment_alloc_fifo_w_slice (fs, 0, 4096, FIFO_SEGMENT_RX_FIFO);
+    n_free = fifo_segment_free_bytes (fs);
+    fifo_segment_alloc (fs, (n_free - 128) & ~(uword) 7);
+    rv = 0;
+    if (f)
+      {
+	fifo_segment_attach_fifo (fs, &f, 1);
+	rv = f != of && !svm_fifo_hdr_at_attach (of);
+	fifo_segment_detach_fifo (fs, &of);
+	ft_fifo_free (fs, f);
+      }
+    ft_fifo_segment_free (fsm10, fs);
+    SFIFO_TEST (rv == 1, "fifo moved to a slice without free bytes for a header");
+
+    /* Replacement chunks only come from the cache or unreserved bytes, which a lazy fifo took */
+    fs = fifo_segment_prepare_w_slices (fsm10, "fifo-first-chunk-attach-chunks", 2 << 20, 2);
+    fifo_segment_prealloc_fifo_hdrs (fs, 0, 32);
+    fifo_segment_prealloc_fifo_hdrs (fs, 1, 32);
+    of = f = fifo_segment_alloc_fifo_w_slice (fs, 0, 4096, FIFO_SEGMENT_RX_FIFO);
+    rv = f ? svm_fifo_enqueue (f, 4096, test_data) : 0;
+    n_free = fifo_segment_free_bytes (fs);
+    fifo_segment_alloc (fs, (n_free - FS_FIRST_CHUNK_RSV - 16) & ~(uword) 7);
+    f3 = fifo_segment_alloc_fifo_w_slice (fs, 1, 4096, FIFO_SEGMENT_RX_FIFO);
+    if (f && f3 && rv == 4096)
+      {
+	fifo_segment_attach_fifo (fs, &f, 1);
+	rv = !svm_fifo_chunks_at_attach (of);
+	fifo_segment_detach_fifo (fs, &of);
+	rv += svm_fifo_enqueue (f3, 1, test_data) == 1;
+	rv += svm_fifo_dequeue_drop (f, 4096) == 4096;
+      }
+    if (f)
+      ft_fifo_free (fs, f);
+    if (f3)
+      ft_fifo_free (fs, f3);
+    ft_fifo_segment_free (fsm10, fs);
+    SFIFO_TEST (rv == 3, "fifo with chunks moved to a slice whose free bytes are reserved %d", rv);
+  }
+
+  /* Memory usage counts reserved first chunks */
+  {
+    fifo_segment_main_t _fsm7 = { 0 }, *fsm7 = &_fsm7;
+    svm_fifo_t **fifos = 0;
+    u8 usage;
+    u32 i;
+
+    fs = fifo_segment_prepare (fsm7, "fifo-first-chunk-usage", 1 << 20);
+    for (i = 0; i < 100; i++)
+      vec_add1 (fifos, fifo_alloc_no_chunks (fs, 4096));
+    usage = fifo_segment_get_mem_usage (fs);
+    vec_foreach_index (i, fifos)
+      ft_fifo_free (fs, fifos[i]);
+    vec_free (fifos);
+    ft_fifo_segment_free (fsm7, fs);
+    SFIFO_TEST (usage >= 35, "usage with reserved first chunks %u%%", usage);
+  }
+
+  vec_free (test_data);
+  vec_free (data_buf);
+  return 0;
+}
+
+/* Fifos grow by chunks that follow their size */
+static int
+sfifo_test_fifo_min_alloc (vlib_main_t *vm, unformat_input_t *input)
+{
+  fifo_segment_main_t _fsm = { 0 }, *fsm = &_fsm;
+  u8 *test_data = 0, *data_buf = 0;
+  fifo_segment_t *fs;
+  svm_fifo_t *f;
+  int rv;
+
+  fs = fifo_segment_prepare (fsm, "fifo-min-alloc", 0);
+  f = fifo_prepare (fs, 4096);
+  validate_test_and_buf_vecs (&test_data, &data_buf, 256 << 10);
+
+  SFIFO_TEST (f->shr->min_alloc == 4096, "min alloc %u", f->shr->min_alloc);
+  svm_fifo_set_size (f, 1 << 20);
+  SFIFO_TEST (f->shr->min_alloc == 64 << 10, "min alloc at 1MB %u", f->shr->min_alloc);
+  svm_fifo_set_size (f, 16 << 10);
+  SFIFO_TEST (f->shr->min_alloc == 4096, "min alloc at 16kB %u", f->shr->min_alloc);
+  svm_fifo_set_size (f, 256 << 10);
+  SFIFO_TEST (f->shr->min_alloc == 32 << 10, "min alloc at 256kB %u", f->shr->min_alloc);
+
+  /* Fill the 4kB first chunk, then the fifo grows by the new min alloc */
+  rv = svm_fifo_enqueue (f, 4096 + 100, test_data);
+  SFIFO_TEST (rv == 4096 + 100, "enqueued %d", rv);
+  SFIFO_TEST (f_end_cptr (f)->length == 32 << 10, "new chunk len %u", f_end_cptr (f)->length);
+  SFIFO_TEST (svm_fifo_is_sane (f), "fifo should be sane");
+  rv = svm_fifo_dequeue (f, 4096 + 100, data_buf);
+  SFIFO_TEST (rv == 4096 + 100 && !memcmp (data_buf, test_data, rv), "dequeued %d", rv);
+
+  ft_fifo_free (fs, f);
+  ft_fifo_segment_free (fsm, fs);
+  vec_free (test_data);
+  vec_free (data_buf);
+  return 0;
+}
+
 static fifo_segment_main_t segment_main;
 
 /*
@@ -3336,6 +4047,105 @@ sfifo_test_fifo_segment_prealloc (int verbose)
   return 0;
 }
 
+/* Fifos attached to another slice get replacement header and chunks, returned to the old slice at
+ * detach. Replacements may be chains of smaller chunks, or missing if the slice has no memory */
+static int
+sfifo_test_fifo_segment_attach (int verbose)
+{
+  int enq = 0, deq = 0, n_chunks = 0, cmp = -1, failed = 0;
+  fifo_segment_main_t _fsm = { 0 }, *fsm = &_fsm;
+  uword cached = 0, cached_after = 0, trim;
+  u8 *test_data = 0, *data_buf = 0;
+  u8 no_hdr = 0, no_chunks = 0;
+  fifo_segment_t *fs;
+  svm_fifo_t *f, *of;
+  u32 i = 0;
+
+  validate_test_and_buf_vecs (&test_data, &data_buf, 16 << 10);
+
+  /* Fifo with two 8kB chunks moved to a slice that only has 4kB chunks cached, so replacements are
+   * chains of 4kB chunks */
+  fs = fifo_segment_prepare_w_slices (fsm, "fifo-attach-chains", 1 << 20, 2);
+  if (fs)
+    {
+      fs->h->pct_first_alloc = 50;
+      fifo_segment_prealloc_fifo_hdrs (fs, 0, 32);
+      fifo_segment_prealloc_fifo_hdrs (fs, 1, 32);
+      fifo_segment_prealloc_fifo_chunks (fs, 0, 8 << 10, 2);
+      fifo_segment_prealloc_fifo_chunks (fs, 1, 4 << 10, 4);
+      f = fifo_segment_alloc_fifo_w_slice (fs, 0, 16 << 10, FIFO_SEGMENT_TX_FIFO);
+      if (f)
+	{
+	  enq = svm_fifo_enqueue (f, 16 << 10, test_data);
+	  n_chunks = svm_fifo_n_chunks (f);
+
+	  /* Replacements can only come from the 4kB chunks cached by slice 1 */
+	  trim = (fifo_segment_free_bytes (fs) - 16) & ~(uword) 7;
+	  fifo_segment_alloc (fs, trim);
+	  cached = fifo_segment_cached_bytes (fs);
+
+	  of = f;
+	  fifo_segment_attach_fifo (fs, &f, 1);
+	  fifo_segment_detach_fifo (fs, &of);
+	  cached_after = fifo_segment_cached_bytes (fs);
+
+	  deq = svm_fifo_dequeue (f, 16 << 10, data_buf);
+	  cmp = compare_data (data_buf, test_data, 0, 16 << 10, &i);
+	  fifo_segment_free_fifo (fs, f);
+	}
+      ft_fifo_segment_free (fsm, fs);
+    }
+
+  failed |= !SFIFO_TEST_I (enq == 16 << 10, "enqueue should work %d", enq);
+  failed |= !SFIFO_TEST_I (n_chunks == 2, "fifo should have 2 chunks, has %d", n_chunks);
+  failed |= !SFIFO_TEST_I (cached && cached_after == cached, "cached bytes should be %lu are %lu",
+			   cached, cached_after);
+  failed |= !SFIFO_TEST_I (deq == 16 << 10, "dequeue should work %d", deq);
+  failed |= !SFIFO_TEST_I (!cmp, "data should match, byte %u", i);
+
+  /* Fifo moved to a slice without free headers or free bytes for replacements */
+  enq = deq = 0;
+  cmp = -1;
+  cached = cached_after = 0;
+  fs = fifo_segment_prepare_w_slices (fsm, "fifo-attach-no-mem", 1 << 20, 2);
+  if (fs)
+    {
+      f = fifo_segment_alloc_fifo_w_slice (fs, 0, 4 << 10, FIFO_SEGMENT_TX_FIFO);
+      if (f)
+	{
+	  enq = svm_fifo_enqueue (f, 4 << 10, test_data);
+	  trim = (fifo_segment_free_bytes (fs) - 16) & ~(uword) 7;
+	  fifo_segment_alloc (fs, trim);
+	  cached = fifo_segment_cached_bytes (fs);
+
+	  of = f;
+	  fifo_segment_attach_fifo (fs, &f, 1);
+	  no_hdr = svm_fifo_hdr_at_attach (of) == 0;
+	  no_chunks = svm_fifo_chunks_at_attach (of) == 0;
+	  fifo_segment_detach_fifo (fs, &of);
+	  cached_after = fifo_segment_cached_bytes (fs);
+
+	  deq = svm_fifo_dequeue (f, 4 << 10, data_buf);
+	  cmp = compare_data (data_buf, test_data, 0, 4 << 10, &i);
+	  fifo_segment_free_fifo (fs, f);
+	}
+      ft_fifo_segment_free (fsm, fs);
+    }
+
+  failed |= !SFIFO_TEST_I (enq == 4 << 10, "enqueue should work %d", enq);
+  failed |= !SFIFO_TEST_I (no_hdr && no_chunks, "no replacements expected, hdr %u chunks %u",
+			   !no_hdr, !no_chunks);
+  failed |= !SFIFO_TEST_I (cached_after == cached, "cached bytes should be %lu are %lu", cached,
+			   cached_after);
+  failed |= !SFIFO_TEST_I (deq == 4 << 10, "dequeue should work %d", deq);
+  failed |= !SFIFO_TEST_I (!cmp, "data should match, byte %u", i);
+
+  vec_free (test_data);
+  vec_free (data_buf);
+  pool_free (fsm->segments);
+  return failed;
+}
+
 static int
 sfifo_test_fifo_segment (vlib_main_t * vm, unformat_input_t * input)
 {
@@ -3375,6 +4185,11 @@ sfifo_test_fifo_segment (vlib_main_t * vm, unformat_input_t * input)
 	  if ((rv = sfifo_test_fifo_segment_prealloc (verbose)))
 	    return -1;
 	}
+      else if (unformat (input, "attach"))
+	{
+	  if ((rv = sfifo_test_fifo_segment_attach (verbose)))
+	    return -1;
+	}
       else if (unformat (input, "all"))
 	{
 	  if ((rv = sfifo_test_fifo_segment_hello_world (verbose)))
@@ -3386,6 +4201,8 @@ sfifo_test_fifo_segment (vlib_main_t * vm, unformat_input_t * input)
 	  if ((rv = sfifo_test_fifo_segment_over_max_chunk (verbose)))
 	    return -1;
 	  if ((rv = sfifo_test_fifo_segment_prealloc (verbose)))
+	    return -1;
+	  if ((rv = sfifo_test_fifo_segment_attach (verbose)))
 	    return -1;
 	  /* Pretty slow so avoid running it always
 	     if ((rv = sfifo_test_fifo_segment_master_slave (verbose)))
@@ -3399,6 +4216,664 @@ sfifo_test_fifo_segment (vlib_main_t * vm, unformat_input_t * input)
 	  return -1;
 	}
     }
+  return 0;
+}
+
+/* Deferred RX fifos are TCP rx fifos, which also use the ooo enq lookup */
+static svm_fifo_t *
+fifo_prepare_rx (fifo_segment_t *fs, u32 fifo_size)
+{
+  svm_fifo_t *f = fifo_prepare (fs, fifo_size);
+
+  svm_fifo_init_ooo_lookup (f, 0 /* enq ooo */);
+  return f;
+}
+
+/* Buffer state is only tracked by debug images */
+static u8
+sfifo_test_buffers_are_free (vlib_main_t *vm, u32 *buffer_indices, u32 n_buffers)
+{
+  u32 i;
+
+  if (!CLIB_DEBUG)
+    return 1;
+
+  for (i = 0; i < n_buffers; i++)
+    if (vlib_buffer_is_known (vm, buffer_indices[i]) != VLIB_BUFFER_KNOWN_FREE)
+      return 0;
+
+  return 1;
+}
+
+static int
+sfifo_test_fifo_async (vlib_main_t *vm)
+{
+  fifo_segment_main_t _fsm = { 0 }, *fsm = &_fsm;
+  session_enable_disable_args_t args = {
+    .is_en = 1,
+    .rt_engine_type = RT_BACKEND_ENGINE_RULE_TABLE,
+  };
+  fifo_segment_t *fs;
+  svm_fifo_t *f;
+  svm_fifo_async_seg_t seg, seg2, *acquired;
+  svm_fifo_enq_args_t enq_args = {};
+  svm_fifo_seg_t ooo_segs[2];
+  session_t s = { .thread_index = vlib_get_thread_index () };
+  transport_connection_t tc = {
+    .thread_index = vlib_get_thread_index (),
+    .proto = TRANSPORT_PROTO_TCP,
+  };
+  session_dio_rx_batch_t batch = { 0 };
+  session_worker_t *wrk;
+  session_dio_ctx_t *dio_ctx;
+  const session_dio_segment_t *pending;
+  vlib_buffer_t *b0, *b1;
+  u32 buffer_indices[2], n_alloc, n_acquired, n_pending;
+  u32 frame_indices[VLIB_FRAME_SIZE];
+  u32 initial_n_segs, i, n_chunks, seal;
+  u8 data[32], output[32], flags;
+  static u8 large_data[(64 << 10) + 1], large_output[(64 << 10) + 1];
+  int rv, enqueued;
+
+  for (i = 0; i < ARRAY_LEN (data); i++)
+    data[i] = i;
+
+  fs = fifo_segment_prepare (fsm, "fifo-test-async", 0);
+  f = fifo_prepare_rx (fs, 65);
+  SFIFO_TEST (svm_fifo_prepare_async (f) == 0 && f->async_state, "prepare async fifo bookkeeping");
+  seg = (svm_fifo_async_seg_t) {
+    .data = data,
+    .len = 8,
+    .opaque = SVM_FIFO_ASYNC_OPAQUE_INVALID,
+  };
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 8, "append first buffer-backed segment");
+  seg2 = seg;
+  seg2.data = data + 8;
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg2) == 8,
+	      "append second buffer-backed segment");
+  SFIFO_TEST (svm_fifo_max_dequeue (f) == 16 && svm_fifo_max_enqueue_prod (f) == 49,
+	      "buffer bytes use ordinary fifo capacity");
+  SFIFO_TEST (svm_fifo_acquire_async_segments (f, &acquired, &n_acquired) == 16 &&
+		n_acquired == 2 && acquired->data == data && acquired->next->data == data + 8 &&
+		svm_fifo_max_dequeue (f) == 0,
+	      "acquire the buffer prefix explicitly");
+  SFIFO_TEST (f->async_state->needs_rebase && f_start_cptr (f)->start_byte == 0,
+	      "acquire leaves the unused normal chunks untouched");
+  svm_fifo_seal_async (f);
+  SFIFO_TEST (!f->async_state->needs_rebase && f_start_cptr (f)->start_byte == f->shr->tail,
+	      "seal prepares chunks after an unsealed acquire");
+
+  seg.data = data;
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 8, "start a new buffer prefix");
+  svm_fifo_seal_async (f);
+  SFIFO_TEST (!svm_fifo_enqueue_with_offset (f, 8, 8, data + 16) && f->async_state->sealed &&
+		rb_tree_n_nodes (&f->ooo_enq_lookup) > 1 && svm_fifo_is_sane (f),
+	      "OOO write uses normal chunks after sealing");
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == SVM_FIFO_EINVAL,
+	      "cannot append a buffer after normal chunks");
+  SFIFO_TEST (svm_fifo_enqueue (f, 8, data + 8) == 16 &&
+		rb_tree_n_nodes (&f->ooo_enq_lookup) == 1 && svm_fifo_is_sane (f),
+	      "normal data collects OOO bytes");
+  SFIFO_TEST (svm_fifo_acquire_async_segments (f, &acquired, &n_acquired) == 8 && n_acquired == 1 &&
+		acquired->data == data,
+	      "acquire prefix after OOO collection");
+  SFIFO_TEST (svm_fifo_dequeue (f, 16, output) == 16 && !clib_memcmp (output, data + 8, 16),
+	      "normal data and collected OOO bytes remain ordered");
+
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 8,
+	      "start prefix for OOO materialization");
+  svm_fifo_seal_async (f);
+  ooo_segs[0] = (svm_fifo_seg_t) { data + 16, 4 };
+  ooo_segs[1] = (svm_fifo_seg_t) { data + 20, 4 };
+  enq_args.offset = 8;
+  SFIFO_TEST (svm_fifo_enqueue_segments2 (f, ooo_segs, 2, &enq_args) == 8 &&
+		rb_tree_n_nodes (&f->ooo_enq_lookup) > 1 && svm_fifo_is_sane (f),
+	      "place OOO segments in normal chunks after sealing");
+  SFIFO_TEST (svm_fifo_commit_async_segments (f, &acquired, &n_acquired) == 8 && n_acquired == 1 &&
+		svm_fifo_is_sane (f),
+	      "materialize prefix while OOO data is pending");
+  SFIFO_TEST (svm_fifo_enqueue (f, 8, data + 8) == 16 &&
+		rb_tree_n_nodes (&f->ooo_enq_lookup) == 1 &&
+		svm_fifo_dequeue (f, 24, output) == 24 && !clib_memcmp (output, data, 24),
+	      "OOO collection after prefix materialization");
+
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 8, "start prefix for acquire");
+  svm_fifo_seal_async (f);
+  SFIFO_TEST (svm_fifo_enqueue (f, 8, data + 8) == 8, "append normal suffix after explicit seal");
+  SFIFO_TEST (svm_fifo_acquire_async_segments (f, &acquired, &n_acquired) == 8 && n_acquired == 1 &&
+		acquired->data == data,
+	      "acquire prefix without consuming normal suffix");
+  SFIFO_TEST (svm_fifo_dequeue (f, 8, output) == 8 && !clib_memcmp (output, data + 8, 8),
+	      "normal suffix remains readable after acquire");
+
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 8, "start prefix for materialization");
+  svm_fifo_seal_async (f);
+  SFIFO_TEST (svm_fifo_enqueue (f, 8, data + 8) == 8, "append suffix before materialization");
+  SFIFO_TEST (svm_fifo_commit_async_segments (f, &acquired, &n_acquired) == 8 && n_acquired == 1 &&
+		!svm_fifo_n_async_segments (f),
+	      "materialize prefix without advancing tail");
+  SFIFO_TEST (svm_fifo_dequeue (f, 16, output) == 16 && !clib_memcmp (output, data, 16),
+	      "materialized prefix and suffix match");
+
+  SFIFO_TEST (svm_fifo_enqueue (f, 8, data) == 8 && svm_fifo_peek (f, 0, 8, output) == 8 &&
+		svm_fifo_dequeue_drop (f, 8) == 8 && rb_tree_n_nodes (&f->ooo_deq_lookup) > 1,
+	      "peek and drain leave a cached chunk lookup");
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 8, "stage prefix after normal peek");
+  svm_fifo_seal_async (f);
+  SFIFO_TEST (rb_tree_n_nodes (&f->ooo_deq_lookup) == 1 &&
+		f_start_cptr (f)->deq_rb_index == RBTREE_TNIL_INDEX,
+	      "sealing removes lookup keys before rebasing chunks");
+  SFIFO_TEST (svm_fifo_enqueue (f, 8, data + 8) == 8 &&
+		svm_fifo_acquire_async_segments (f, &acquired, &n_acquired) == 8 &&
+		svm_fifo_peek (f, 0, 8, output) == 8 && !clib_memcmp (output, data + 8, 8) &&
+		svm_fifo_dequeue_drop (f, 8) == 8,
+	      "peek normal suffix after rebasing a cached chunk");
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 8 &&
+		svm_fifo_commit_async_segments (f, &acquired, &n_acquired) == 8 &&
+		rb_tree_n_nodes (&f->ooo_deq_lookup) == 1,
+	      "materialization removes cached chunk lookup keys");
+  SFIFO_TEST (svm_fifo_peek (f, 0, 8, output) == 8 && !clib_memcmp (output, data, 8) &&
+		svm_fifo_dequeue_drop (f, 8) == 8,
+	      "peek and drain materialized prefix");
+
+  for (i = 0; i < 512; i++)
+    {
+      seg.data = data;
+      seg.len = 32;
+      SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 32, "buffer append iteration %u", i);
+      SFIFO_TEST (svm_fifo_acquire_async_segments (f, &acquired, &n_acquired) == 32 &&
+		    n_acquired == 1 && acquired->data == data,
+		  "buffer acquire iteration %u", i);
+    }
+  SFIFO_TEST (f->async_state->needs_rebase && svm_fifo_is_sane (f),
+	      "repeated acquisitions leave normal chunks for later rebase");
+  s.rx_fifo = f;
+  s.flags = SESSION_F_DIO_RX;
+  SFIFO_TEST (session_dio_rx_enable_disable (&s, 0) == 0 && !(s.flags & SESSION_F_DIO_RX) &&
+		!f->async_state->needs_rebase && f_start_cptr (f)->start_byte == f->shr->tail,
+	      "disabling deferred rx restores ordinary chunk offsets");
+  ft_fifo_free (fs, f);
+
+  f = fifo_prepare_rx (fs, (64 << 10) + 1);
+  for (i = 0; i < ARRAY_LEN (large_data); i++)
+    large_data[i] = i;
+  {
+    fs_sptr_t initial_end = f->shr->end_chunk;
+    seg = (svm_fifo_async_seg_t) {
+      .data = large_data,
+      .len = 64 << 10,
+      .opaque = SVM_FIFO_ASYNC_OPAQUE_INVALID,
+    };
+    SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 64 << 10 &&
+		  f->shr->end_chunk == initial_end && svm_fifo_is_sane (f),
+		"large buffer prefix allocates no normal chunks");
+    svm_fifo_seal_async (f);
+    SFIFO_TEST (svm_fifo_enqueue (f, 1, large_data + (64 << 10)) == 1 &&
+		  f->shr->end_chunk == initial_end && f_start_cptr (f)->start_byte == 64 << 10 &&
+		  svm_fifo_is_sane (f),
+		"normal suffix starts after prefix without allocation");
+    SFIFO_TEST (svm_fifo_acquire_async_segments (f, &acquired, &n_acquired) == 64 << 10 &&
+		  n_acquired == 1 && acquired->data == large_data,
+		"acquire large prefix before ordinary dequeue");
+    SFIFO_TEST (svm_fifo_dequeue (f, 1, large_output) == 1 &&
+		  large_output[0] == large_data[64 << 10],
+		"normal suffix remains readable");
+    SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 64 << 10, "stage second large prefix");
+    svm_fifo_seal_async (f);
+    SFIFO_TEST (svm_fifo_enqueue (f, 1, large_data + (64 << 10)) == 1,
+		"append suffix before large materialization");
+    {
+      svm_fifo_chunk_t *old_start = f_start_cptr (f), *c;
+      fs_sptr_t old_end = f->shr->end_chunk;
+      SFIFO_TEST (svm_fifo_commit_async_segments (f, &acquired, &n_acquired) == 64 << 10 &&
+		    n_acquired == 1,
+		  "materialize large prefix across chunks");
+      for (c = f_start_cptr (f); c && c != old_start; c = f_cptr (f, c->next))
+	;
+      SFIFO_TEST (c == old_start && f->shr->end_chunk == old_end,
+		  "materialization keeps normal suffix chunks in place");
+    }
+    SFIFO_TEST (svm_fifo_dequeue (f, (64 << 10) + 1, large_output) == (64 << 10) + 1 &&
+		  !clib_memcmp (large_output, large_data, (64 << 10) + 1),
+		"read materialized large prefix and suffix");
+  }
+  ft_fifo_free (fs, f);
+  /* With no normal bytes after it, a prefix reuses the empty normal chain
+   * whether or not it was sealed */
+  for (seal = 0; seal < 2; seal++)
+    {
+      svm_fifo_async_seg_t segments[64];
+
+      f = fifo_prepare_rx (fs, 4096);
+      svm_fifo_set_size (f, (64 << 10) + 1);
+      for (i = 0; i < 64; i++)
+	SFIFO_TEST (svm_fifo_enqueue (f, 1024, large_data + i * 1024) == 1024,
+		    "prepare normal chunks for segment %u", i);
+      /* Reset the stream but keep the grown chain. svm_fifo_init clears
+       * flags, so restore active list tracking for ft_fifo_free */
+      flags = f->flags;
+      svm_fifo_init (f, (64 << 10) + 1);
+      f->flags = flags;
+      n_chunks = svm_fifo_n_chunks (f);
+      SFIFO_TEST (n_chunks > 1, "retain multiple empty chunks for materialization");
+      for (i = 0; i < ARRAY_LEN (segments); i++)
+	{
+	  segments[i] = (svm_fifo_async_seg_t) { .data = large_data + i * 1024, .len = 1024 };
+	  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &segments[i]) == 1024,
+		      "stage segment %u across normal chunk boundaries", i);
+	}
+      if (seal)
+	svm_fifo_seal_async (f);
+      SFIFO_TEST (svm_fifo_commit_async_segments (f, &acquired, &n_acquired) == 64 << 10 &&
+		    n_acquired == ARRAY_LEN (segments) && svm_fifo_n_chunks (f) == n_chunks,
+		  "materialize many %s segments into existing chunks",
+		  seal ? "sealed" : "unsealed");
+      SFIFO_TEST (svm_fifo_dequeue (f, 64 << 10, large_output) == 64 << 10 &&
+		    !clib_memcmp (large_output, large_data, 64 << 10),
+		  "materialized segments preserve bytes across chunk boundaries");
+      ft_fifo_free (fs, f);
+    }
+
+  f = fifo_prepare_rx (fs, 8192);
+  {
+    svm_fifo_async_seg_t *next;
+    uword seg_mem;
+
+    SFIFO_TEST (svm_fifo_enqueue_async_copy (f, large_data, 100) == 100 &&
+		  svm_fifo_enqueue_async_copy (f, large_data + 100, 5900) == 5900 &&
+		  svm_fifo_n_async_segments (f) == 2 &&
+		  svm_fifo_async_segment_is_fifo_owned (f->async_state->head) &&
+		  svm_fifo_async_segment_is_fifo_owned (f->async_state->tail),
+		"copies coalesce, then continue in new fifo-owned storage");
+    SFIFO_TEST (svm_fifo_enqueue_async_copy (f, large_data + 6000, 3000) == 8192 - 6000 &&
+		  svm_fifo_n_async_segments (f) == 3 &&
+		  svm_fifo_enqueue_async_copy (f, large_data, 1) == SVM_FIFO_EFULL,
+		"copies write what fits, then report a full fifo");
+    SFIFO_TEST (svm_fifo_commit_async_segments (f, &acquired, &n_acquired) == 8192 &&
+		  n_acquired == 3,
+		"materialize fifo-owned copies");
+    seg_mem = fifo_segment_free_bytes (fs) + fifo_segment_fl_chunk_bytes (fs);
+    for (; acquired; acquired = next)
+      {
+	next = acquired->next;
+	svm_fifo_async_free_segment (f, acquired);
+      }
+    SFIFO_TEST (fifo_segment_free_bytes (fs) + fifo_segment_fl_chunk_bytes (fs) ==
+		  seg_mem + 3 * FS_MIN_CHUNK_SZ,
+		"fifo-owned storage returns to the fifo segment");
+    SFIFO_TEST (svm_fifo_dequeue (f, 8192, large_output) == 8192 &&
+		  !clib_memcmp (large_output, large_data, 8192),
+		"copied bytes survive materialization");
+  }
+  ft_fifo_free (fs, f);
+
+  SFIFO_TEST (vnet_session_enable_disable (vm, &args) == 0,
+	      "enable sessions for chained buffer test");
+  wrk = session_main_get_worker (s.thread_index);
+  dio_ctx = &wrk->dio;
+  initial_n_segs = dio_ctx->n_segs;
+  f = fifo_prepare_rx (fs, 65);
+  s.rx_fifo = f;
+  s.flags = SESSION_F_DIO_RX | SESSION_F_RX_EVT;
+
+  n_alloc = vlib_buffer_alloc (vm, buffer_indices, ARRAY_LEN (buffer_indices));
+  SFIFO_TEST (n_alloc == ARRAY_LEN (buffer_indices), "allocate chained deferred buffers");
+  b0 = vlib_get_buffer (vm, buffer_indices[0]);
+  b1 = vlib_get_buffer (vm, buffer_indices[1]);
+  vlib_buffer_reset (b0);
+  vlib_buffer_reset (b1);
+  b0->current_length = b1->current_length = 8;
+  b0->flags |= VLIB_BUFFER_NEXT_PRESENT;
+  b0->next_buffer = buffer_indices[1];
+  clib_memcpy_fast (vlib_buffer_get_current (b0), data, 8);
+  clib_memcpy_fast (vlib_buffer_get_current (b1), data + 8, 8);
+
+  SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, b0, 1, &enqueued) && enqueued == 16 &&
+		svm_fifo_max_dequeue (f) == 16,
+	      "stage chained buffers as fifo bytes");
+  pending = session_dio_rx_get_segments (&s, &n_pending);
+  SFIFO_TEST (n_pending == 2 && pending == (void *) vnet_buffer2 (b0)->unused &&
+		pending->next == (void *) vnet_buffer2 (b1)->unused && pending->len == 8 &&
+		pending->next->len == 8 && !pending->next->next,
+	      "application sees linked segments in buffer metadata");
+  SFIFO_TEST (wrk->flags & SESSION_WRK_F_DIO_RX_PENDING, "staged buffers mark frame pending");
+  session_free_frame_buffers (vm, buffer_indices, 1);
+  SFIFO_TEST (!vec_len (dio_ctx->held_buffers) && dio_ctx->n_segs == initial_n_segs + 2 &&
+		!(wrk->flags & SESSION_WRK_F_DIO_RX_PENDING),
+	      "frame free excludes retained root");
+
+  {
+    u32 old_max_segs = dio_ctx->max_segs, ooo_bi;
+    uword seg_mem = fifo_segment_free_bytes (fs) + fifo_segment_fl_chunk_bytes (fs);
+    vlib_buffer_t *ooo_b;
+
+    dio_ctx->max_segs = dio_ctx->n_segs;
+    SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, b1, 1, &enqueued) && enqueued == 8 &&
+		  !f->async_state->sealed && svm_fifo_n_async_segments (f) == 3 &&
+		  svm_fifo_async_segment_is_fifo_owned (f->async_state->tail) &&
+		  dio_ctx->n_segs == initial_n_segs + 2,
+		"descriptor limit copies into a fifo-owned segment without sealing");
+    SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, b1, 1, &enqueued) && enqueued == 8 &&
+		  svm_fifo_n_async_segments (f) == 3 && f->async_state->tail->len == 16,
+		"later copies coalesce into the fifo-owned segment");
+    dio_ctx->max_segs = old_max_segs;
+    n_alloc = vlib_buffer_alloc (vm, &ooo_bi, 1);
+    SFIFO_TEST (n_alloc == 1, "allocate out-of-order buffer");
+    ooo_b = vlib_get_buffer (vm, ooo_bi);
+    vlib_buffer_reset (ooo_b);
+    ooo_b->current_length = 8;
+    clib_memcpy_fast (vlib_buffer_get_current (ooo_b), data + 24, 8);
+    enq_args = (svm_fifo_enq_args_t) { .offset = 8 };
+    SFIFO_TEST (session_dio_rx_enqueue_stream (&s, &tc, ooo_b, 0, &enq_args) == 8 &&
+		  f->async_state->sealed && svm_fifo_n_ooo_segments (f) == 1,
+		"out-of-order data seals the prefix");
+    vlib_buffer_free (vm, &ooo_bi, 1);
+    SFIFO_TEST (svm_fifo_enqueue (f, 8, data + 16) == 16,
+		"normal suffix follows the prefix and collects out-of-order data");
+    rv = session_dio_rx_acquire (&s, &batch);
+    SFIFO_TEST (rv == 32 && batch.n_segments == 3 && svm_fifo_max_dequeue (f) == 16,
+		"session acquire leaves normal suffix");
+    for (i = 0, pending = batch.segments; pending; pending = pending->next)
+      {
+	clib_memcpy_fast (output + i, pending->data, pending->len);
+	i += pending->len;
+      }
+    SFIFO_TEST (i == 32 && !clib_memcmp (output, data, 16) &&
+		  !clib_memcmp (output + 16, data + 8, 8) &&
+		  !clib_memcmp (output + 24, data + 8, 8),
+		"retained and copied segments keep stream order");
+    session_dio_rx_release (&batch);
+    SFIFO_TEST (dio_ctx->n_segs == initial_n_segs &&
+		  fifo_segment_free_bytes (fs) + fifo_segment_fl_chunk_bytes (fs) == seg_mem &&
+		  sfifo_test_buffers_are_free (vm, buffer_indices, 2),
+		"release frees buffers and fifo-owned storage");
+  }
+  SFIFO_TEST (svm_fifo_dequeue (f, 16, output) == 16 && !clib_memcmp (output, data + 16, 16),
+	      "read suffix after the prefix");
+
+  n_alloc = vlib_buffer_alloc (vm, buffer_indices, ARRAY_LEN (buffer_indices));
+  SFIFO_TEST (n_alloc == ARRAY_LEN (buffer_indices), "allocate two deferred packet roots");
+  b0 = vlib_get_buffer (vm, buffer_indices[0]);
+  b1 = vlib_get_buffer (vm, buffer_indices[1]);
+  vlib_buffer_reset (b0);
+  vlib_buffer_reset (b1);
+  b0->current_length = b1->current_length = 8;
+  SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, b0, 1, &enqueued) && enqueued == 8 &&
+		session_dio_rx_enqueue_or_seal (&s, &tc, b1, 1, &enqueued) && enqueued == 8,
+	      "stage two packet roots without descriptors");
+  pending = session_dio_rx_get_segments (&s, &n_pending);
+  SFIFO_TEST (n_pending == 2 && pending == (void *) vnet_buffer2 (b0)->unused &&
+		pending->next == (void *) vnet_buffer2 (b1)->unused && !pending->next->next,
+	      "packet metadata links consecutive roots");
+  session_free_frame_buffers (vm, buffer_indices, 2);
+  SFIFO_TEST (!vec_len (dio_ctx->held_buffers) && !(wrk->flags & SESSION_WRK_F_DIO_RX_PENDING),
+	      "both retained roots are excluded from frame free");
+  SFIFO_TEST (session_dio_rx_acquire (&s, &batch) == 16 && batch.n_segments == 2 &&
+		batch.segments == pending,
+	      "acquire linked packet roots");
+  session_dio_rx_release (&batch);
+  SFIFO_TEST (dio_ctx->n_segs == initial_n_segs &&
+		sfifo_test_buffers_are_free (vm, buffer_indices, 2),
+	      "release linked packet roots");
+
+  {
+    u32 not_staged[2];
+
+    n_alloc = vlib_buffer_alloc (vm, frame_indices, 4);
+    SFIFO_TEST (n_alloc == 4, "allocate a mixed frame");
+    for (i = 0; i < 4; i++)
+      {
+	b0 = vlib_get_buffer (vm, frame_indices[i]);
+	vlib_buffer_reset (b0);
+	b0->current_length = 8;
+      }
+    not_staged[0] = frame_indices[1];
+    not_staged[1] = frame_indices[3];
+    SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, vlib_get_buffer (vm, frame_indices[0]), 1,
+						&enqueued) &&
+		  session_dio_rx_enqueue_or_seal (&s, &tc, vlib_get_buffer (vm, frame_indices[2]),
+						  1, &enqueued),
+		"stage alternate buffers of a mixed frame");
+    session_free_frame_buffers (vm, frame_indices, 4);
+    SFIFO_TEST (frame_indices[0] == not_staged[0] && frame_indices[1] == not_staged[1] &&
+		  !vec_len (dio_ctx->held_buffers) && !(wrk->flags & SESSION_WRK_F_DIO_RX_PENDING),
+		"mixed frame free skips retained roots and frees the rest in order");
+    SFIFO_TEST (session_dio_rx_acquire (&s, &batch) == 16 && batch.n_segments == 2,
+		"acquire roots kept from a mixed frame");
+    session_dio_rx_release (&batch);
+    SFIFO_TEST (dio_ctx->n_segs == initial_n_segs, "release roots kept from a mixed frame");
+  }
+
+  ft_fifo_free (fs, f);
+  f = fifo_prepare_rx (fs, 4096);
+  s.rx_fifo = f;
+  s.flags = SESSION_F_DIO_RX | SESSION_F_RX_EVT;
+  SFIFO_TEST (dio_ctx->max_segs - dio_ctx->n_segs >= VLIB_FRAME_SIZE,
+	      "default deferred limit can retain a full TCP frame");
+  n_alloc = vlib_buffer_alloc (vm, frame_indices, VLIB_FRAME_SIZE);
+  SFIFO_TEST (n_alloc == VLIB_FRAME_SIZE, "allocate one frame of deferred buffers");
+  for (i = 0; i < VLIB_FRAME_SIZE; i++)
+    {
+      b0 = vlib_get_buffer (vm, frame_indices[i]);
+      vlib_buffer_reset (b0);
+      b0->current_length = 8;
+      clib_memcpy_fast (vlib_buffer_get_current (b0), data, 8);
+      SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, b0, 1, &enqueued) && enqueued == 8,
+		  "retain frame buffer %u", i);
+    }
+  session_free_frame_buffers (vm, frame_indices, VLIB_FRAME_SIZE);
+  SFIFO_TEST (!vec_len (dio_ctx->held_buffers) && !(wrk->flags & SESSION_WRK_F_DIO_RX_PENDING),
+	      "frame free excludes every retained buffer and clears pending state");
+  SFIFO_TEST (session_dio_rx_acquire (&s, &batch) == VLIB_FRAME_SIZE * 8 &&
+		batch.n_segments == VLIB_FRAME_SIZE,
+	      "acquire a full frame without entering copy mode");
+  session_dio_rx_release (&batch);
+  SFIFO_TEST (dio_ctx->n_segs == initial_n_segs, "release a full frame of deferred buffers");
+  SFIFO_TEST (f->async_state->needs_rebase, "frame acquisition defers normal chunk rebase");
+  n_alloc = vlib_buffer_alloc (vm, buffer_indices, 1);
+  SFIFO_TEST (n_alloc == 1, "allocate copy-mode fallback buffer");
+  b0 = vlib_get_buffer (vm, buffer_indices[0]);
+  vlib_buffer_reset (b0);
+  b0->current_length = 8;
+  clib_memcpy_fast (vlib_buffer_get_current (b0), data, 8);
+  b0->ref_count = 2;
+  SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, b0, 1, &enqueued) && enqueued == 8 &&
+		svm_fifo_n_async_segments (f) == 1 && f->async_state->needs_rebase &&
+		!vec_len (dio_ctx->held_buffers),
+	      "shared buffer after acquisition is copied, not retained");
+  SFIFO_TEST (session_dio_rx_acquire (&s, &batch) == 8 && batch.n_segments == 1 &&
+		!clib_memcmp (batch.segments->data, data, 8),
+	      "acquire copied bytes");
+  session_dio_rx_release (&batch);
+  svm_fifo_seal_async (f);
+  SFIFO_TEST (!f->async_state->needs_rebase && f_start_cptr (f)->start_byte == f->shr->tail,
+	      "seal prepares chunks after acquisition");
+  SFIFO_TEST (svm_fifo_enqueue (f, 8, data) == 8 && svm_fifo_dequeue (f, 8, output) == 8 &&
+		!clib_memcmp (output, data, 8),
+	      "normal fifo IO works after deferred fallback");
+  b0->ref_count = 1;
+  vlib_buffer_free (vm, buffer_indices, 1);
+  ft_fifo_free (fs, f);
+  f = fifo_prepare_rx (fs, 65);
+  s.rx_fifo = f;
+
+  n_alloc = vlib_buffer_alloc (vm, buffer_indices, 1);
+  SFIFO_TEST (n_alloc == 1, "allocate shared-root fallback buffer");
+  b0 = vlib_get_buffer (vm, buffer_indices[0]);
+  vlib_buffer_reset (b0);
+  b0->current_length = 8;
+  b0->ref_count = 2;
+  SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, b0, 1, &enqueued) && enqueued == 8 &&
+		svm_fifo_n_async_segments (f) == 1 &&
+		svm_fifo_async_segment_is_fifo_owned (f->async_state->head),
+	      "shared buffer metadata stays out of the intrusive list");
+  SFIFO_TEST (session_dio_rx_discard (&s) == 8 && !svm_fifo_n_async_segments (f),
+	      "discard copied bytes");
+  b0->ref_count = 1;
+  s.flags |= SESSION_F_APP_CLOSED;
+  SFIFO_TEST (!session_dio_rx_enqueue_or_seal (&s, &tc, b0, 1, &enqueued) &&
+		!svm_fifo_n_async_segments (f) && !vec_len (dio_ctx->held_buffers) &&
+		dio_ctx->n_segs == initial_n_segs,
+	      "late receive after app close retains no packet buffers");
+  SFIFO_TEST (svm_fifo_enqueue (f, 8, data) == 8 && svm_fifo_dequeue (f, 8, output) == 8 &&
+		!clib_memcmp (output, data, 8),
+	      "late receive after app close uses ordinary fifo chunks");
+  s.flags &= ~SESSION_F_APP_CLOSED;
+  vlib_buffer_free (vm, buffer_indices, 1);
+
+  n_alloc = vlib_buffer_alloc (vm, buffer_indices, ARRAY_LEN (buffer_indices));
+  SFIFO_TEST (n_alloc == ARRAY_LEN (buffer_indices), "allocate shared-chain fallback buffers");
+  b0 = vlib_get_buffer (vm, buffer_indices[0]);
+  b1 = vlib_get_buffer (vm, buffer_indices[1]);
+  vlib_buffer_reset (b0);
+  vlib_buffer_reset (b1);
+  b0->current_length = b1->current_length = 8;
+  b0->flags |= VLIB_BUFFER_NEXT_PRESENT;
+  b0->next_buffer = buffer_indices[1];
+  clib_memcpy_fast (vlib_buffer_get_current (b0), data, 8);
+  clib_memcpy_fast (vlib_buffer_get_current (b1), data + 8, 8);
+  b1->ref_count = 2;
+  {
+    uword seg_mem = fifo_segment_free_bytes (fs) + fifo_segment_fl_chunk_bytes (fs);
+
+    SFIFO_TEST (session_dio_rx_enqueue_or_seal (&s, &tc, b0, 1, &enqueued) && enqueued == 16 &&
+		  svm_fifo_n_async_segments (f) == 1 &&
+		  svm_fifo_async_segment_is_fifo_owned (f->async_state->head) &&
+		  f->async_state->head->len == 16,
+		"shared chain is copied into one fifo-owned segment");
+    SFIFO_TEST (session_dio_rx_flush (&s) == 16 && !svm_fifo_n_async_segments (f) &&
+		  dio_ctx->n_segs == initial_n_segs &&
+		  fifo_segment_free_bytes (fs) + fifo_segment_fl_chunk_bytes (fs) == seg_mem,
+		"flush materializes copied bytes and frees their storage");
+  }
+  SFIFO_TEST (svm_fifo_dequeue (f, 16, output) == 16 && !clib_memcmp (output, data, 16),
+	      "read flushed copies");
+  b1->ref_count = 1;
+  vlib_buffer_free (vm, buffer_indices, 1);
+
+  seg = (svm_fifo_async_seg_t) {
+    .data = data,
+    .len = 8,
+    .opaque = SVM_FIFO_ASYNC_OPAQUE_INVALID,
+  };
+  SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == 8, "stage prefix for session flush");
+  dio_ctx->n_segs++;
+  {
+    fs_sptr_t old_start = f->shr->start_chunk;
+    SFIFO_TEST (session_dio_rx_flush (&s) == 8 && dio_ctx->n_segs == initial_n_segs &&
+		  f->shr->start_chunk == old_start,
+		"session flush reuses empty normal chunks");
+  }
+  SFIFO_TEST (svm_fifo_dequeue (f, 8, output) == 8 && !clib_memcmp (output, data, 8),
+	      "read flushed bytes");
+
+  ft_fifo_free (fs, f);
+  f = fifo_prepare_rx (fs, 1 << 20);
+  {
+    uword max_byte_index = fs->h->max_byte_index;
+    u32 fail_len = f_chunk_end (f_end_cptr (f)) + fs->h->n_cached_bytes + 1;
+    u8 *failure_data = 0;
+    u32 old_head = f->shr->head, old_tail = f->shr->tail;
+    fs_sptr_t old_start = f->shr->start_chunk;
+
+    SFIFO_TEST (fail_len + 1 <= (1U << fs->h->max_log2_fifo_size),
+		"room for materialization allocation failure test");
+    vec_validate (failure_data, fail_len - 1);
+    svm_fifo_set_size (f, fail_len + 1);
+    seg = (svm_fifo_async_seg_t) {
+      .data = failure_data,
+      .len = fail_len,
+      .opaque = SVM_FIFO_ASYNC_OPAQUE_INVALID,
+    };
+    SFIFO_TEST (svm_fifo_enqueue_async_segment (f, &seg) == fail_len,
+		"stage data before failed materialization");
+    fs->h->max_byte_index = clib_atomic_load_relax_n (&fs->h->byte_index) + 1;
+    rv = svm_fifo_commit_async_segments (f, &acquired, &n_acquired);
+    fs->h->max_byte_index = max_byte_index;
+    SFIFO_TEST (rv == SVM_FIFO_EGROW && f->shr->head == old_head &&
+		  f->shr->tail == old_tail + fail_len && svm_fifo_n_async_segments (f) == 1 &&
+		  !f->async_state->sealed,
+		"failed materialization preserves buffer ownership");
+    SFIFO_TEST (svm_fifo_commit_async_segments (f, &acquired, &n_acquired) == fail_len &&
+		  n_acquired == 1 && f->shr->start_chunk == old_start,
+		"retry materialization extends the empty normal chain");
+    SFIFO_TEST (svm_fifo_dequeue (f, 8, output) == 8, "materialized data remains readable");
+    vec_free (failure_data);
+  }
+  ft_fifo_free (fs, f);
+
+  /* Head and tail chunks of fifos with only the anchor never point to it, whether async prefixes
+   * are acquired or copied */
+  {
+    uword rsv = fs->h->n_first_rsv_bytes;
+    u32 n_bytes = 8192;
+
+    for (i = 0; i < n_bytes; i++)
+      large_data[i] = i;
+    seg = (svm_fifo_async_seg_t) {
+      .data = data,
+      .len = 8,
+      .opaque = SVM_FIFO_ASYNC_OPAQUE_INVALID,
+    };
+    seg2 = seg;
+    seg2.data = data + 8;
+
+    for (seal = 0; seal < 2; seal++)
+      {
+	f = fifo_alloc_no_chunks (fs, n_bytes);
+	svm_fifo_init_ooo_lookup (f, 1 /* deq ooo */);
+	svm_fifo_init_ooo_lookup (f, 0 /* enq ooo */);
+	SFIFO_TEST (svm_fifo_n_chunks (f) == 0 &&
+		      fs->h->n_first_rsv_bytes == rsv + FS_FIRST_CHUNK_RSV,
+		    "fifo without chunks reserves its first, seal %u", seal);
+	SFIFO_TEST (svm_fifo_prepare_async (f) == 0 &&
+		      svm_fifo_enqueue_async_segment (f, &seg) == 8,
+		    "stage prefix of fifo without chunks, seal %u", seal);
+	if (seal)
+	  svm_fifo_seal_async (f);
+	SFIFO_TEST (svm_fifo_acquire_async_segments (f, &acquired, &n_acquired) == 8 &&
+		      n_acquired == 1 && acquired->data == data,
+		    "acquire prefix of fifo without chunks, seal %u", seal);
+	svm_fifo_seal_async (f);
+	SFIFO_TEST (!f->shr->head_chunk && !f->shr->tail_chunk && svm_fifo_n_chunks (f) == 0,
+		    "fifo still has no chunks after the acquire, seal %u", seal);
+	SFIFO_TEST (svm_fifo_enqueue (f, 8, data + 8) == 8 && svm_fifo_n_chunks (f) == 1 &&
+		      fs->h->n_first_rsv_bytes == rsv,
+		    "normal write allocates the first chunk, seal %u", seal);
+	SFIFO_TEST (svm_fifo_dequeue (f, 8, output) == 8 && !clib_memcmp (output, data + 8, 8) &&
+		      svm_fifo_is_sane (f),
+		    "read normal write after the acquired prefix, seal %u", seal);
+	ft_fifo_free (fs, f);
+	SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "acquired fifo released its reservation once");
+
+	f = fifo_alloc_no_chunks (fs, n_bytes);
+	svm_fifo_init_ooo_lookup (f, 1 /* deq ooo */);
+	svm_fifo_init_ooo_lookup (f, 0 /* enq ooo */);
+	SFIFO_TEST (svm_fifo_prepare_async (f) == 0 &&
+		      svm_fifo_enqueue_async_segment (f, &seg) == 8 &&
+		      svm_fifo_enqueue_async_segment (f, &seg2) == 8,
+		    "stage prefix to copy into chunks, seal %u", seal);
+	if (seal)
+	  svm_fifo_seal_async (f);
+	SFIFO_TEST (svm_fifo_commit_async_segments (f, &acquired, &n_acquired) == 16 &&
+		      n_acquired == 2 && svm_fifo_is_sane (f),
+		    "copy prefix of fifo without chunks into chunks, seal %u", seal);
+	SFIFO_TEST (f->shr->head_chunk && f_head_cptr (f)->length && f->shr->tail_chunk &&
+		      f_tail_cptr (f)->length,
+		    "head and tail chunks hold the copied prefix, seal %u", seal);
+	SFIFO_TEST (svm_fifo_dequeue (f, 16, output) == 16 && !clib_memcmp (output, data, 16) &&
+		      fs->h->n_first_rsv_bytes == rsv && svm_fifo_is_sane (f),
+		    "read copied prefix, first read releases the reservation, seal %u", seal);
+	SFIFO_TEST (svm_fifo_enqueue (f, n_bytes, large_data) == n_bytes &&
+		      svm_fifo_dequeue (f, n_bytes, large_output) == n_bytes &&
+		      !clib_memcmp (large_output, large_data, n_bytes) && svm_fifo_is_sane (f),
+		    "normal data after the copied prefix, seal %u", seal);
+	ft_fifo_free (fs, f);
+	SFIFO_TEST (fs->h->n_first_rsv_bytes == rsv, "copied fifo released its reservation once");
+      }
+  }
+  ft_fifo_segment_free (fsm, fs);
+
   return 0;
 }
 
@@ -3427,6 +4902,8 @@ svm_fifo_test (vlib_main_t * vm, unformat_input_t * input,
 	res = sfifo_test_fifo6 (vm, input);
       else if (unformat (input, "fifo7"))
 	res = sfifo_test_fifo7 (vm, input);
+      else if (unformat (input, "async"))
+	res = sfifo_test_fifo_async (vm);
       else if (unformat (input, "large"))
 	res = sfifo_test_fifo_large (vm, input);
       else if (unformat (input, "replay"))
@@ -3449,6 +4926,10 @@ svm_fifo_test (vlib_main_t * vm, unformat_input_t * input,
 	res = sfifo_test_fifo_ooo_info (vm, input);
       else if (unformat (input, "clone"))
 	res = sfifo_test_fifo_clone (vm, input);
+      else if (unformat (input, "first-chunk"))
+	res = sfifo_test_fifo_first_chunk (vm, input);
+      else if (unformat (input, "min-alloc"))
+	res = sfifo_test_fifo_min_alloc (vm, input);
       else if (unformat (input, "segment"))
 	res = sfifo_test_fifo_segment (vm, input);
       else if (unformat (input, "all"))
@@ -3504,6 +4985,9 @@ svm_fifo_test (vlib_main_t * vm, unformat_input_t * input,
 	  if ((res = sfifo_test_fifo7 (vm, input)))
 	    goto done;
 
+	  if ((res = sfifo_test_fifo_async (vm)))
+	    goto done;
+
 	  if ((res = sfifo_test_fifo_grow (vm, input)))
 	    goto done;
 
@@ -3529,6 +5013,12 @@ svm_fifo_test (vlib_main_t * vm, unformat_input_t * input,
 	    goto done;
 
 	  if ((res = sfifo_test_fifo_clone (vm, input)))
+	    goto done;
+
+	  if ((res = sfifo_test_fifo_first_chunk (vm, input)))
+	    goto done;
+
+	  if ((res = sfifo_test_fifo_min_alloc (vm, input)))
 	    goto done;
 
 	  str = "all";

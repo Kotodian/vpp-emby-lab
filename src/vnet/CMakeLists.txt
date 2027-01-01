@@ -35,6 +35,7 @@ list(APPEND VNET_SOURCES
   dev/dev.c
   dev/dev_api.c
   dev/error.c
+  dev/eth_link.c
   dev/format.c
   dev/handlers.c
   dev/port.c
@@ -86,6 +87,7 @@ list(APPEND VNET_HEADERS
   dev/dev_funcs.h
   dev/dev.h
   dev/errors.h
+  dev/eth_link.h
   dev/log.h
   dev/mgmt.h
   dev/process.h
@@ -884,6 +886,7 @@ endif()
 
 list(APPEND VNET_SOURCES
   session/session.c
+  session/session_deferred_io.c
   session/session_debug.c
   session/session_table.c
   session/session_rules_table.c
@@ -906,6 +909,7 @@ list(APPEND VNET_SOURCES
 
 list(APPEND VNET_HEADERS
   session/session.h
+  session/session_deferred_io.h
   session/session_table.h
   session/session_rules_table.h
   session/session_types.h

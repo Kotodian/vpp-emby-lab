@@ -17,6 +17,10 @@ typedef struct
 STATIC_ASSERT_OFFSET_OF (dns_channel_t, listener, 0);
 STATIC_ASSERT_SIZEOF (dns_channel_t, CLIB_CACHE_LINE_BYTES);
 
+/* Eight frames of 128-byte records, including the Session datagram header. */
+#define DNS_UDP_RX_BURST_SIZE (256 << 10)
+STATIC_ASSERT (DNS_UDP_RX_BURST_SIZE >= 8 * VLIB_FRAME_SIZE * 128, "UDP reply burst");
+
 static dns_channel_t *channels;
 static uword *udp_peers;
 static u32 app_index = APP_INVALID_INDEX;
@@ -110,6 +114,18 @@ listen_channel (u32 thread)
 	return rv;
       app_listener_t *al = app_listener_get_w_handle (args.handle);
       session_t *s = session_get (al->cl_listeners[0], 0);
+      /* A remote producer can fill several frames before the owner runs.
+	 Grow only this listener's virtual limit. SVM adds chunks on enqueue. */
+      if (vlib_num_workers () > 1)
+	{
+	  svm_fifo_set_size (s->rx_fifo, DNS_UDP_RX_BURST_SIZE);
+	  if (svm_fifo_size (s->rx_fifo) < DNS_UDP_RX_BURST_SIZE)
+	    {
+	      vnet_unlisten_args_t undo = { .app_index = app_index, .handle = args.handle };
+	      vnet_unlisten (&undo);
+	      return VNET_API_ERROR_NO_MEMORY;
+	    }
+	}
       s->opaque = thread;
       channel->listener = args.handle;
       channel->port = args.sep.port;
@@ -253,11 +269,17 @@ VLIB_NODE_FN (dns_rx_node)
     }
 
   svm_fifo_t *rx = session_get_from_handle_safe (channel->datagram)->rx_fifo;
+  /* Session publishes complete datagrams. Drain the bytes queued on entry:
+     multiple input frames can share one RX event. Concurrent arrivals belong
+     to the next dispatch so a busy listener cannot monopolize its owner. */
+  u32 remaining = svm_fifo_max_dequeue_cons (rx);
   u32 n = 0;
-  while (n < VLIB_FRAME_SIZE && svm_fifo_max_dequeue_cons (rx) >= sizeof (session_dgram_hdr_t))
+  while (remaining >= sizeof (session_dgram_hdr_t))
     {
       session_dgram_hdr_t hdr;
       svm_fifo_peek (rx, 0, sizeof (hdr), (u8 *) &hdr);
+      if (PREDICT_FALSE (hdr.data_length > remaining - sizeof (hdr)))
+	break;
       uword key = ((u64) hdr.rmt_ip.ip4.as_u32 << 16) | clib_net_to_host_u16 (hdr.rmt_port);
       uword *mask = hash_get (udp_peers, key);
       if (!hdr.is_ip4 || !mask || hdr.data_length > 512)
@@ -268,10 +290,18 @@ VLIB_NODE_FN (dns_rx_node)
 	  svm_fifo_peek (rx, sizeof (hdr), hdr.data_length, msg);
 	  dns_receive (vm, worker, hdr.lcl_ip.ip4, msg, hdr.data_length, 0, *mask, 0);
 	}
-      svm_fifo_dequeue_drop (rx, sizeof (hdr) + hdr.data_length);
+      u32 size = sizeof (hdr) + hdr.data_length;
+      svm_fifo_dequeue_drop (rx, size);
+      remaining -= size;
       n++;
     }
-  if (n == VLIB_FRAME_SIZE && svm_fifo_max_dequeue_cons (rx))
+  if (PREDICT_FALSE (remaining))
+    {
+      /* An inconsistent Session header leaves no next datagram boundary. */
+      dns_count (worker, invalid);
+      svm_fifo_dequeue_drop (rx, remaining);
+    }
+  if (svm_fifo_max_dequeue_cons (rx))
     vlib_node_set_interrupt_pending (vm, node->node_index);
   vlib_node_increment_counter (vm, node->node_index, DNS_LOCAL, n);
   return n;

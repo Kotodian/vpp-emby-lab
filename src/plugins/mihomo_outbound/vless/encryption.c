@@ -64,7 +64,12 @@ STATIC_ASSERT (OQS_KEM_ml_kem_768_length_secret_key == 2400, "ML-KEM secret key 
 
 /* XHTTP owns a fixed number of streams per worker. Reserve their key
  * contexts once on main, before publishing the first encrypted outbound. */
-static vless_crypto_t *slots;
+typedef struct
+{
+  vnet_crypto_ctx_t *tx, *rx;
+} crypto_slot_t;
+
+static crypto_slot_t *slots;
 
 int
 vless_crypto_validate (const u8 *public_key)
@@ -87,11 +92,11 @@ vless_crypto_validate (const u8 *public_key)
       return VNET_API_ERROR_UNSUPPORTED;
     }
   vec_validate_aligned (slots, XH_FLOWS * vlib_get_n_threads () - 1, CLIB_CACHE_LINE_BYTES);
-  vless_crypto_t *c;
-  vec_foreach (c, slots)
+  crypto_slot_t *slot;
+  vec_foreach (slot, slots)
     {
-      c->tx.ctx = c == slots ? ctx : vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_256_GCM);
-      c->rx.ctx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_256_GCM);
+      slot->tx = slot == slots ? ctx : vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_256_GCM);
+      slot->rx = vnet_crypto_ctx_create (VNET_CRYPTO_ALG_AES_256_GCM);
     }
   return 0;
 }
@@ -224,7 +229,15 @@ vless_crypto_open (u64 handle, const u8 *public_key, vless_ticket_t *ticket)
   if (!flow || !slots)
     return 0;
   u32 index = flow - xh_worker ()->flows;
-  vless_crypto_t *c = &slots[vlib_get_thread_index () * XH_FLOWS + index];
+  crypto_slot_t *slot = &slots[vlib_get_thread_index () * XH_FLOWS + index];
+  /* Only live connections need the handshake and record workspace. Every
+     record is filled before use, including after a partial read. */
+  vless_crypto_t *c = clib_mem_alloc_aligned_or_null (sizeof (*c), CLIB_CACHE_LINE_BYTES);
+  if (!c)
+    return 0;
+  clib_memset (c, 0, STRUCT_OFFSET_OF (vless_crypto_t, record));
+  c->tx.ctx = slot->tx;
+  c->rx.ctx = slot->rx;
   c->cache = ticket;
   if (!hello (c, handle, public_key))
     {
@@ -437,12 +450,10 @@ vless_crypto_close (vless_crypto_t *c)
     explicit_bzero (c->cache, sizeof (*c->cache));
   if (c->large_padding)
     clib_mem_free (c->large_padding);
-  vnet_crypto_ctx_t *tx = c->tx.ctx, *rx = c->rx.ctx;
-  vnet_crypto_ctx_set_cipher_key (tx, 0, 0);
-  vnet_crypto_ctx_set_cipher_key (rx, 0, 0);
+  vnet_crypto_ctx_set_cipher_key (c->tx.ctx, 0, 0);
+  vnet_crypto_ctx_set_cipher_key (c->rx.ctx, 0, 0);
   explicit_bzero (c, sizeof (*c));
-  c->tx.ctx = tx;
-  c->rx.ctx = rx;
+  clib_mem_free (c);
 }
 
 #else

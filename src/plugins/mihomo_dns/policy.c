@@ -93,7 +93,7 @@ dns_policy_free (dns_policy_t *policy)
   vec_free (policy->rules);
   vec_free (policy->geo);
   hash_free (policy->prefixes);
-  *policy = (dns_policy_t){};
+  *policy = (dns_policy_t) {};
 }
 
 static void
@@ -474,7 +474,7 @@ dns_policy_replace (vl_api_mihomo_dns_policy_replace_t *mp, dns_resolver_t *grou
 	  vec_len (upload.staged.rules) != mp->staged_count || (mp->staged_count && mp->count))
 	goto done;
       next = upload.staged;
-      upload.staged = (dns_policy_t){};
+      upload.staged = (dns_policy_t) {};
     }
   else if (upload.expires)
     discard (); /* Inline replacement supersedes this client's staged pages. */
@@ -547,16 +547,7 @@ dns_policy_select (dns_worker_t *worker, dns_entry_t *entry, const dns_key_t *ke
   if (p->full.fib || p->tail.fib || p->database)
     {
       char name[254];
-      u32 i = 0;
-      while (key->name[i])
-	{
-	  u32 len = key->name[i];
-	  if (i)
-	    name[i - 1] = '.';
-	  clib_memcpy_fast (name + i, key->name + i + 1, len);
-	  i += len + 1;
-	}
-      name[i - 1] = 0;
+      u32 i = dns_key_to_name (key, name);
       if (p->full.fib)
 	best = domain_fib_lookup (p->full.fib - 1, name, p->full.ranks, best);
 #ifdef MIHOMO_HAVE_HS

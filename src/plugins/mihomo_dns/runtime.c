@@ -158,11 +158,39 @@ finish_request (dns_worker_t *worker, dns_entry_t *entry, bool retry, bool fallb
   return true;
 }
 
+/* Each worker owns a bounded fixed pool. A power-of-two vector of short
+   links avoids a second full-sized key and dynamic hash growth on insert. */
+static inline u16 *
+name_bucket (dns_worker_t *worker, u32 hash)
+{
+  return &worker->by_name[hash & (vec_len (worker->by_name) - 1)];
+}
+
+static inline dns_entry_t *
+find_entry (dns_worker_t *worker, const dns_key_t *key, u32 hash)
+{
+  u16 link = *name_bucket (worker, hash);
+  while (link)
+    {
+      dns_entry_t *entry = pool_elt_at_index (worker->entries, link - 1);
+      if (entry->name_hash == hash && entry->logical_id == key->resolver_id &&
+	  entry->name_len == key->length &&
+	  !memcmp (dns_entry_name (worker, entry), key->name, key->length))
+	return entry;
+      link = entry->hash_next;
+    }
+  return 0;
+}
+
 static void
 release_entry (dns_worker_t *worker, dns_entry_t *entry)
 {
   set_deadline (worker, entry, 0);
-  hash_unset (worker->by_name, entry - worker->entries);
+  u16 *link = name_bucket (worker, entry->name_hash);
+  while (*link != 1 + (entry - worker->entries))
+    link = &pool_elt_at_index (worker->entries, *link - 1)->hash_next;
+  *link = entry->hash_next;
+  dns_free_name (worker, entry);
   pool_put (worker->entries, entry);
   dns_set (worker, in_use, pool_elts (worker->entries));
 }
@@ -201,7 +229,7 @@ notify_waiters (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address,
   u32 slot = entry - worker->entries;
   if (mihomo_dns_main.core)
     mihomo_dns_main.core->slot_done (
-      thread, slot, ttl && ttl <= 0x7fffffff && !rcode ? address : (ip4_address_t){});
+      thread, slot, ttl && ttl <= 0x7fffffff && !rcode ? address : (ip4_address_t) {});
   if (thread == dns_owner_thread (0))
     dns_intercept_finish (slot, address, ttl, rcode);
 }
@@ -213,7 +241,7 @@ dns_expire_entry (dns_worker_t *worker, dns_entry_t *entry)
     {
       if (!finish_request (worker, entry, true, true))
 	return;
-      notify_waiters (worker, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE);
+      notify_waiters (worker, entry, (ip4_address_t) {}, 0, DNS_RCODE_SERVER_FAILURE);
       dns_count (worker, timeouts);
     }
   else
@@ -303,9 +331,8 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
     }
 
   f64 now = vlib_time_now (vm);
-  worker->keys[worker->capacity] = *key;
-  hash_pair_t *hit = hash_get_pair (worker->by_name, worker->capacity);
-  dns_entry_t *entry = hit ? pool_elt_at_index (worker->entries, hit->key) : 0;
+  u32 hash = hash_memory ((void *) key->name, key->length, key->resolver_id);
+  dns_entry_t *entry = find_entry (worker, key, hash);
   /* Polling must not advance an intermediate attempt or send a packet. */
   if (entry && entry->expires <= now)
     {
@@ -336,7 +363,18 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
 	}
       pool_get_zero (worker->entries, entry);
       entry->resolver_id = key->resolver_id;
-      *dns_entry_key (worker, entry) = *key;
+      entry->logical_id = key->resolver_id;
+      entry->name_hash = hash;
+      entry->name_len = key->length;
+      if (key->length <= sizeof (entry->inline_name))
+	clib_memcpy_fast (entry->inline_name, key->name, key->length);
+      else
+	{
+	  dns_long_name_t *record;
+	  pool_get (worker->long_names, record);
+	  entry->long_name_index = record - worker->long_names;
+	  clib_memcpy_fast (record->name, key->name, key->length);
+	}
       if (dns_policy.dependencies)
 	dns_policy_select (worker, entry, key);
       const dns_resolver_t *resolver = &mihomo_dns_main.resolvers[entry->resolver_id];
@@ -347,10 +385,13 @@ dns_lookup (vlib_main_t *vm, const dns_key_t *key, bool lookup_only, mihomo_dns_
 	rv = start_fallback (worker, entry, now);
       if (rv)
 	{
+	  dns_free_name (worker, entry);
 	  pool_put (worker->entries, entry);
 	  return rv;
 	}
-      hash_set1 (worker->by_name, entry - worker->entries);
+      u16 *head = name_bucket (worker, hash);
+      entry->hash_next = *head;
+      *head = 1 + (entry - worker->entries);
       dns_count (worker, queries);
       dns_count (worker, pending);
       dns_set (worker, in_use, pool_elts (worker->entries));
@@ -373,11 +414,15 @@ static_always_inline int
 resolve_name (vlib_main_t *vm, u8 resolver_id, const char *name, bool lookup_only,
 	      mihomo_dns_result_t *result, u32 *slot)
 {
-  dns_key_t key = { .resolver_id = resolver_id };
+  dns_key_t key;
   if (!result)
     return VNET_API_ERROR_INVALID_VALUE;
-  *result = (mihomo_dns_result_t){};
-  if (!vm || vm != vlib_get_main () || !name || !dns_encode_name (name, key.name))
+  *result = (mihomo_dns_result_t) {};
+  if (!vm || vm != vlib_get_main () || !name)
+    return VNET_API_ERROR_INVALID_VALUE;
+  key.resolver_id = resolver_id;
+  key.length = dns_encode_name (name, key.name);
+  if (!key.length)
     return VNET_API_ERROR_INVALID_VALUE;
   return dns_lookup (vm, &key, lookup_only, result, slot);
 }

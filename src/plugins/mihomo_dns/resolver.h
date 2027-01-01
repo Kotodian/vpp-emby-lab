@@ -44,12 +44,17 @@ typedef struct
 typedef struct
 {
   u8 name[255]; /* canonical, length-prefixed DNS labels including root */
-  u8 resolver_id;
+  u8 resolver_id, length;
 } dns_key_t;
 
-/* The fixed pool and its key vector share indices. Keep owner-only
-   deadlines and list links together without padding each to a cache line. */
-typedef struct __clib_aligned (32)
+typedef struct
+{
+  u8 name[255];
+} dns_long_name_t;
+
+/* The logical resolver is part of the cache key even when policy or fallback
+   switches the upstream. Short names and hit metadata share one cache line. */
+typedef struct
 {
   f64 deadline; /* Next attempt or cache expiry on the owner wheel */
   f64 expires;	/* Absolute lookup deadline or cache expiry */
@@ -62,18 +67,26 @@ typedef struct __clib_aligned (32)
   u8 state, resolver_id, upstream, attempts;
   bool stream;
   u8 fallback;
-}
-dns_entry_t;
+  union
+  {
+    u8 inline_name[24];
+    u16 long_name_index;
+  };
+  u32 name_hash;
+  u16 hash_next;
+  u8 logical_id, name_len;
+} dns_entry_t;
 
-STATIC_ASSERT_SIZEOF (dns_entry_t, 32);
-STATIC_ASSERT_SIZEOF (dns_key_t, 256);
+STATIC_ASSERT_SIZEOF (dns_entry_t, 64);
+STATIC_ASSERT (DNS_MAX_CAPACITY < (1u << 16), "one-based DNS links");
 
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   dns_entry_t *entries;
-  dns_key_t *keys; /* Entry indices plus one owner-local lookup key. */
-  uword *by_name, *by_id;
+  dns_long_name_t *long_names;
+  u16 *by_name; /* One-based pool indices, zero ends the chain. */
+  uword *by_id;
   dns_group_t *groups;
   f64 wakeup;
   u32 capacity, peak, stream_base, available;
@@ -156,10 +169,19 @@ dns_peer_index (u8 resolver_id, u8 upstream)
   return resolver_id * DNS_MAX_UPSTREAMS + upstream;
 }
 
-static inline dns_key_t *
-dns_entry_key (const dns_worker_t *worker, const dns_entry_t *entry)
+static inline const u8 *
+dns_entry_name (const dns_worker_t *worker, const dns_entry_t *entry)
 {
-  return &worker->keys[entry - worker->entries];
+  return entry->name_len <= sizeof (entry->inline_name) ?
+	   entry->inline_name :
+	   pool_elt_at_index (worker->long_names, entry->long_name_index)->name;
+}
+
+static inline void
+dns_free_name (dns_worker_t *worker, const dns_entry_t *entry)
+{
+  if (entry->name_len > sizeof (entry->inline_name))
+    pool_put_index (worker->long_names, entry->long_name_index);
 }
 
 static inline dns_endpoint_t *
@@ -168,7 +190,32 @@ dns_entry_endpoint (const dns_entry_t *entry)
   return &mihomo_dns_main.resolvers[entry->resolver_id].endpoints[entry->upstream];
 }
 
-bool dns_encode_name (const char *name, u8 *wire);
+/* Return the dotted length including the terminator. */
+static inline u32
+dns_key_to_name (const dns_key_t *key, char *name)
+{
+  u32 i = 0;
+  while (key->name[i])
+    {
+      u32 len = key->name[i];
+      if (i)
+	name[i - 1] = '.';
+      clib_memcpy_fast (name + i, key->name + i + 1, len);
+      i += len + 1;
+    }
+  name[i - 1] = 0;
+  return i;
+}
+
+static inline u8
+dns_label_char (u8 c)
+{
+  if (c >= 'A' && c <= 'Z')
+    c += 'a' - 'A';
+  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ? c : 0;
+}
+
+u8 dns_encode_name (const char *name, u8 *wire);
 int dns_channels_configure (u32 owners, dns_resolver_t *resolvers, bool datagrams, u8 changed);
 void dns_stream_queue (dns_worker_t *worker, dns_entry_t *entry);
 void dns_stream_remove (dns_worker_t *worker, dns_entry_t *entry);

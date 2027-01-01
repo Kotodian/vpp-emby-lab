@@ -55,7 +55,7 @@ dns_intercept_flush (u8 changed)
     return;
   for (u32 i = 0; i < ARRAY_LEN (heads); i++)
     if (heads[i] && (changed & (1 << waiters[heads[i] - 1].resolver_id)))
-      dns_intercept_finish (i, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE);
+      dns_intercept_finish (i, (ip4_address_t) {}, 0, DNS_RCODE_SERVER_FAILURE);
   for (u16 link = ready; link; link = waiters[link - 1].next)
     if (changed & (1 << waiters[link - 1].resolver_id))
       waiters[link - 1].rcode = DNS_RCODE_SERVER_FAILURE;
@@ -116,7 +116,7 @@ cancel_interface (u32 sw_if_index)
 }
 
 static bool
-parse (vlib_main_t *vm, vlib_buffer_t *b, char *name, u16 *type)
+parse (vlib_main_t *vm, vlib_buffer_t *b, dns_key_t *key, u16 *type)
 {
   ip4_header_t *ip = vlib_buffer_get_current (b);
   udp_header_t *udp = (void *) (ip + 1);
@@ -134,21 +134,22 @@ parse (vlib_main_t *vm, vlib_buffer_t *b, char *name, u16 *type)
   while (p < end && *p)
     {
       u8 size = *p++;
-      if (size > 63 || end - p < size || n + !!n + size > 253)
+      if (size > 63 || end - p < size || n + size + 2 > sizeof (key->name) || p[0] == '-' ||
+	  p[size - 1] == '-')
 	return false;
-      if (n)
-	name[n++] = '.';
+      key->name[n++] = size;
       for (u32 i = 0; i < size; i++)
 	{
-	  u8 c = *p++;
-	  if (!c || c == '.')
+	  u8 c = dns_label_char (*p++);
+	  if (!c)
 	    return false;
-	  name[n++] = c >= 'A' && c <= 'Z' ? c + 32 : c;
+	  key->name[n++] = c;
 	}
     }
   if (!n || end - p < 1 + sizeof (dns_query_t))
     return false;
-  name[n] = 0;
+  key->name[n++] = 0;
+  key->length = n;
   dns_query_t *q = (void *) (p + 1);
   if (q->class != clib_host_to_net_u16 (DNS_CLASS_IN))
     return false;
@@ -298,10 +299,9 @@ VLIB_NODE_FN (query_node)
       u32 bi = from[i];
       vlib_buffer_t *b = buffers[i];
       dns_intercept_t *cfg = binding (b);
-      char name[254];
-      dns_key_t key = {};
+      dns_key_t key;
       u16 type;
-      if (!cfg || !parse (vm, b, name, &type) || !dns_encode_name (name, key.name))
+      if (!cfg || !parse (vm, b, &key, &type))
 	{
 	  increment (malformed);
 	  nexts[n] = 1;
@@ -313,8 +313,13 @@ VLIB_NODE_FN (query_node)
 	  int rv = 0;
 	  if (type == DNS_TYPE_A)
 	    {
-	      rv =
-		cfg->fakeip ? mihomo_fakeip_allocate (cfg->mapping_index, name, &address, &ttl) : 1;
+	      rv = 1;
+	      if (cfg->fakeip)
+		{
+		  char name[254];
+		  dns_key_to_name (&key, name);
+		  rv = mihomo_fakeip_allocate (cfg->mapping_index, name, &address, &ttl);
+		}
 	      key.resolver_id = cfg->resolver_id;
 	      if (rv > 0 && resolve (vm, bi, &key, &address, &ttl, &rv))
 		continue;
@@ -414,7 +419,7 @@ dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, b
       _pool_init_fixed ((void **) &waiters, sizeof (*waiters), MAX_WAITERS, CLIB_CACHE_LINE_BYTES);
       if (vlib_num_workers ())
 	queue_index = vlib_handoff_alloc_queues (
-	  &(vlib_handoff_alloc_queues_args_t){ .node_index = query_node.index, .queue_size = 64 });
+	  &(vlib_handoff_alloc_queues_args_t) { .node_index = query_node.index, .queue_size = 64 });
     }
   vec_validate (mihomo_dns_main.interfaces, sw_if_index);
   dns_intercept_t *cfg = &mihomo_dns_main.interfaces[sw_if_index];
@@ -430,7 +435,7 @@ dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, b
     return 0;
   if (cfg->enabled)
     cancel_interface (sw_if_index);
-  *cfg = (dns_intercept_t){
+  *cfg = (dns_intercept_t) {
     .table_id = table_id,
     .resolver_id = resolver_id,
     .fakeip = fakeip,

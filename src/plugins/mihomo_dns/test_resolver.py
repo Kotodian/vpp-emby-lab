@@ -79,22 +79,22 @@ def check_dns(client, runtime, workers, probe):
 
     capture = runtime / "queries.pcap"
 
+    def queries():
+        data = capture.read_bytes() if capture.exists() else b""
+        offset = 24
+        packets = []
+        while offset + 16 <= len(data):
+            size = unpack_from("<I", data, offset + 8)[0]
+            packet = data[offset + 16 : offset + 16 + size]
+            offset += 16 + size
+            # A reply to a disabled listener can elicit ICMP unreachable.
+            if len(packet) == size and packet[23] == 17:
+                packets.append(packet)
+        return packets
+
     def query(number, label="Node", port=53, *, retry=False):
         if not retry:
             assert resolve(f"{label}.EXAMPLE.").state == 1
-
-        def queries():
-            data = capture.read_bytes() if capture.exists() else b""
-            offset = 24
-            packets = []
-            while offset + 16 <= len(data):
-                size = unpack_from("<I", data, offset + 8)[0]
-                packet = data[offset + 16 : offset + 16 + size]
-                offset += 16 + size
-                # A reply to a disabled listener can elicit ICMP unreachable.
-                if len(packet) == size and packet[23] == 17:
-                    packets.append(packet)
-            return packets
 
         wait_for(lambda: len(queries()) >= number)
         packets = queries()
@@ -120,6 +120,8 @@ def check_dns(client, runtime, workers, probe):
         worker=0,
         copies=1,
         start=True,
+        stale_prefix=0,
+        rate=0,
     ):
         nonlocal responses
         responses += 1
@@ -141,14 +143,21 @@ def check_dns(client, runtime, workers, probe):
             total = (total & 65535) + (total >> 16)
         ip = ip[:10] + pack("!H", 65535 - total) + ip[12:]
         frame = packet[6:12] + packet[:6] + b"\x08\x00" + ip + udp
+        record = pack("<IIII", 0, 0, len(frame), len(frame))
+        prefix = b""
+        if stale_prefix:
+            # Change only the DNS transaction ID. These UDP packets have no checksum.
+            stale = bytearray(frame)
+            stale[-len(dns)] ^= 1
+            prefix = (record + stale) * stale_prefix
         path.write_bytes(
-            pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
-            + pack("<IIII", 0, 0, len(frame), len(frame))
-            + frame
+            pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1) + prefix + record + frame
         )
+        copies += stale_prefix
+        pace = f"rate {rate} " if rate else ""
         cli(
             f"packet-generator new {{ name {name} limit {copies} worker {worker} "
-            f"interface pg0 pcap {path} }}"
+            f"{pace}interface pg0 pcap {path} }}"
         )
         if start:
             cli(f"packet-generator enable-stream {name}")
@@ -161,7 +170,8 @@ def check_dns(client, runtime, workers, probe):
     assert stats().queries == stats().in_use == 0
     assert configure("0.0.0.0").retval < 0
     assert configure().retval == 0
-    assert probe.resolve(name="node.example").retval < 0
+    maximum = ("a" * 63 + ".") * 3 + "b" * 59
+    assert probe.resolve(name=maximum + "02").retval < 0
     assert stats().send_errors == 1 and stats().in_use == 0
     cli("create packet-generator interface pg0")
     cli("set int ip address pg0 192.0.2.1/24")
@@ -252,14 +262,8 @@ def check_dns(client, runtime, workers, probe):
             1 if workers else 2
         )
         assert local_after[thread, "remote"] == local_before[thread, "remote"]
-    cli(f"packet-generator delete reply{responses - 1}")
-    cli(f"packet-generator delete reply{responses}")
-    before = stats()
-    udp_before = udp_counts()
-    respond(node, copies=2048, worker=int(workers > 0), start=False)
-    respond(peer, copies=2048, start=False)
-    cli("packet-generator enable-stream")
 
+    # Exercise both the steady cross-worker stream and the unpaced burst.
     def accounted():
         udp = udp_counts()
         consumed = stats().late - before.late
@@ -268,9 +272,20 @@ def check_dns(client, runtime, workers, probe):
             and consumed + udp["fifo_full"] - udp_before["fifo_full"] == 4096
         )
 
-    wait_for(accounted)
-    consumed = stats().late - before.late
-    print(f"4096 duplicates: {consumed} consumed, {4096 - consumed} FIFO drops")
+    for rate in ([100000, 0] if workers else [0]):
+        cli(f"packet-generator delete reply{responses - 1}")
+        cli(f"packet-generator delete reply{responses}")
+        before = stats()
+        udp_before = udp_counts()
+        respond(node, copies=2048, worker=int(workers > 0), start=False, rate=rate)
+        respond(peer, copies=2048, start=False, rate=rate)
+        cli("packet-generator enable-stream")
+        wait_for(accounted)
+        consumed = stats().late - before.late
+        print(
+            f"4096 duplicates at {rate or 'unpaced'}: {consumed} consumed, {4096 - consumed} FIFO drops"
+        )
+        assert consumed == 4096
     if workers:
         assert counters()[0, "local"] == 0
         for thread in (1, 2):
@@ -283,9 +298,21 @@ def check_dns(client, runtime, workers, probe):
     assert api.mihomo_dns_config(enable=False).retval == 0
     cli("packet-generator disable-stream")
     assert configure().retval == 0
+    for i in (responses - 2, responses - 1):
+        cli(f"packet-generator delete reply{i}")
+    # Two local PG streams share a listener. The only current answer arrives
+    # at the end of the eighth pair of frames, before the FIFO drains.
     fresh = query(10)
-    respond(fresh)
-    wait_for(lambda: stats().resolved == 5)
+    stale = bytearray(fresh)
+    stale[42] ^= 1
+    before = stats()
+    udp_before = udp_counts()
+    respond(stale, copies=2048, start=False)
+    respond(fresh, stale_prefix=2047, start=False)
+    cli("packet-generator enable-stream")
+    wait_for(lambda: stats().resolved == 5 and stats().late == before.late + 4095)
+    assert udp_counts()["fifo_full"] == udp_before["fifo_full"]
+    assert str(resolve(poll=True).address) == "203.0.113.9"
     # A short request deadline preempts a longer cache TTL on the same owner.
     assert configure(capacity=4).retval == 0
     cached = query(11)
@@ -462,6 +489,28 @@ def check_dns(client, runtime, workers, probe):
     assert configure_groups([]).retval == 0
     assert not dump()
     assert "mihomo-dns" not in cli("show app")
+    # These 255-byte wire names share a bucket with four slots on the owner.
+    # A negative response removes a middle link before its index is reused.
+    assert (
+        configure_groups([item(0, 53, 5000)], capacity=8 if workers else 4).retval == 0
+    )
+    names = [maximum + suffix for suffix in ("02", "04", "05", "09")]
+    for name in names:
+        assert lookup(0, name, poll=False).state == 1
+    for name in names:
+        assert lookup(0, name.upper()).state == 1
+    wire = b"".join(bytes([len(part)]) + part.encode() for part in names[1].split("."))
+    wait_for(lambda: len(queries()) == 32)
+    packet = queries()[-3]
+    assert packet[54:-5] == wire
+    respond(packet, flags=0x8183)
+    wait_for(lambda: lookup(0, names[1]).state == 0)
+    assert lookup(0, maximum + "10", poll=False).state == 1
+    for name in (names[0], names[2], names[3], maximum + "10"):
+        assert lookup(0, name).state == 1
+    assert probe.resolve(name=names[0] + "z").retval < 0
+    assert configure_groups([]).retval == 0
+    assert stats().in_use == 0
     print("resolver isolation, selective reload and shared peer passed")
     print(f"long TTL and pending timeout: {wakes} scheduler calls in 850 ms")
     print(stats())

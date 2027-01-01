@@ -8,7 +8,7 @@ dns_lower (u8 c)
   return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
 }
 
-bool
+u8
 dns_encode_name (const char *name, u8 *wire)
 {
   u32 len = strnlen (name, 254);
@@ -27,23 +27,23 @@ dns_encode_name (const char *name, u8 *wire)
 	  start = i + 1;
 	  continue;
 	}
-      u8 c = dns_lower (name[i]);
-      if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-')
+      u8 c = dns_label_char (name[i]);
+      if (!c)
 	return false;
       wire[i + 1] = c;
     }
   wire[len + 1] = 0;
-  return true;
+  return len + 2;
 }
 
 u32
 dns_query (const dns_worker_t *worker, const dns_entry_t *entry, u8 *msg)
 {
   dns_header_t *dns = (void *) msg;
-  const u8 *name = dns_entry_key (worker, entry)->name;
-  u32 len = strlen ((const char *) name) + 1;
+  const u8 *name = dns_entry_name (worker, entry);
+  u32 len = entry->name_len;
   dns_query_t *q = (void *) ((u8 *) (dns + 1) + len);
-  *dns = (dns_header_t){
+  *dns = (dns_header_t) {
     .id = entry->id,
     .flags = clib_host_to_net_u16 (DNS_RD),
     .qdcount = clib_host_to_net_u16 (1),
@@ -175,7 +175,7 @@ dns_receive (vlib_main_t *vm, dns_worker_t *worker, ip4_address_t local, const u
     }
   else if (entry->id != dns->id)
     goto invalid;
-  if (strcmp ((char *) name, (char *) dns_entry_key (worker, entry)->name) ||
+  if (strcmp ((char *) name, (char *) dns_entry_name (worker, entry)) ||
       entry->deadline <= vlib_time_now (vm))
     goto late;
   if (!stream && (flags & DNS_TC) && !(flags & DNS_RCODE_MASK))
@@ -193,7 +193,7 @@ dns_receive (vlib_main_t *vm, dns_worker_t *worker, ip4_address_t local, const u
 	goto invalid;
       if (result == 2)
 	{
-	  dns_complete (vm, worker, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE, false);
+	  dns_complete (vm, worker, entry, (ip4_address_t) {}, 0, DNS_RCODE_SERVER_FAILURE, false);
 	  return;
 	}
       if (!result)

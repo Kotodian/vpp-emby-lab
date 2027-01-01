@@ -34,6 +34,16 @@ mihomo_fakeip_bound (u32 index)
   return mihomo_flow (index)->fakeip.handle != 0;
 }
 
+/* The originating session pins the mapping until SFDP expiry on this
+   worker, which cannot run inside the output frame. Policy publication
+   also waits for the frame. Only the domain rank is shared across flows. */
+typedef struct
+{
+  u64 handle;
+  u32 fib;
+  u32 rank;
+} mihomo_fakeip_rank_t;
+
 /* Only first packets with a domain decision use a slot. Positions
    refer to the original frame until all DNS waiters have been removed. */
 typedef struct
@@ -42,6 +52,9 @@ typedef struct
   domain_fib_query_t queries[DOMAIN_FIB_BATCH_SIZE];
   u16 positions[DOMAIN_FIB_BATCH_SIZE];
   u16 count;
+  bool needs_lookup;
+  u32 valid;
+  mihomo_fakeip_rank_t ranks[32];
 } mihomo_fakeip_batch_t;
 
 u16 mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,

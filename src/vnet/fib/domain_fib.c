@@ -94,7 +94,9 @@ domain_fib_index_alloc (u32 count)
 {
   domain_fib_index_t *index = clib_mem_alloc_aligned (sizeof (*index), CLIB_CACHE_LINE_BYTES);
   clib_memset (index, 0, sizeof (*index));
-  clib_bihash_init_8_8 (&index->names, "domain-fib", (count + 3) / 4, 0);
+  /* Target six of seven inline pairs before bihash rounds to a power of
+     two. Only callers with an exact count reserve the key vector. */
+  clib_bihash_init_8_8 (&index->names, "domain-fib", (count + 5ULL) / 6, 0);
   return index;
 }
 
@@ -203,10 +205,10 @@ lookup_inline (domain_fib_query_t *queries, domain_probe_t *probes, u32 count)
           if (id != ~0)
             q->best = clib_min (q->best, q->ranks[id]);
         }
-      if (q->best && index->suffix)
+      if (q->best > q->first_suffix && index->suffix)
         q->best = CLIB_MARCH_FN_SELECT (domain_fib_suffix) (index, q->ranks, probe->name,
                                                          probe->len, q->best);
-      if (q->best && fib->scan)
+      if (q->best > q->first_pattern && fib->scan)
         q->best = fib->scan (q->fi, probe->name, probe->len, q->ranks, q->best);
     }
 }
@@ -230,7 +232,9 @@ domain_fib_lookup_batch (domain_fib_query_t *queries, u32 count)
       queries += DOMAIN_FIB_BATCH_SIZE;
       count -= DOMAIN_FIB_BATCH_SIZE;
     }
-  if (count)
+  if (count == 1)
+    lookup_inline (queries, probes, 1);
+  else if (count)
     lookup_inline (queries, probes, count);
 }
 

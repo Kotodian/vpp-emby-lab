@@ -49,6 +49,9 @@ set_contains (const domain_policy_t *p, u32 pos, ip4_address_t address)
   const domain_ip_range_t *ranges = p->ranges + p->ends[pos + 1];
   u32 ip = clib_net_to_host_u32 (address.as_u32);
   u32 lo = 0, hi = p->entries[pos].domain_index;
+  /* prepare_set stores the maximum end address in the last range. */
+  if (ip < ranges[0].first || ip > ranges[hi - 1].last)
+    return false;
   while (lo < hi)
     {
       u32 mid = (lo + hi) >> 1;
@@ -74,7 +77,7 @@ prepare_node (domain_policy_t *p, domain_table_t *t, u32 root, u32 pos, u32 dept
       p->first_domain = clib_min (p->first_domain, root);
       u32 id = t->index->keys[arg].canonical;
       if (!depth)
-	p->rank[id] = clib_min (p->rank[id], pos);
+	domain_rank_terminal (p, id, pos);
       else
 	{
 	  if (vec_len (p->nested) == 64)

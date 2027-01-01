@@ -10,7 +10,10 @@
 #define MIHOMO_DNS_READY   MIHOMO_DNS_STATE_READY
 
 /* The aggregate DPO owns the mapping index while its pool is enabled.
-   Reservation checks also cover withdrawn pools, which have no DPO. */
+   Reservation checks also cover withdrawn pools, which have no DPO.
+   Pair each successful flow hold with a release on the same SFDP owner.
+   Other threads may read held_name while the owner keeps the pin.
+   Flow handles are opaque and must be used through this VFT. */
 typedef struct
 {
   int (*hold) (u8 mapping_index, ip4_address_t address, mihomo_fakeip_result_t *out);

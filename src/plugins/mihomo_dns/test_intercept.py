@@ -298,8 +298,15 @@ def check_intercept(client, root, workers, probe):
     assert cli(f"test mihomo mapping 101 {last['address']}") == last["name"]
     # Unlink an interior slot, the free-list head and its new successor.
     rows = [lease(i, f"row{i}.test") for i in reversed(range(64))]
+    maximum = ("a" * 63 + ".") * 3 + "b" * 61
+    rows[-1] = lease(0, maximum)
     assert restore(*rows) == 0
-    assert leases().count == 64 and leases().next_cursor == 64
+    page = leases()
+    assert page.count == 64 and page.next_cursor == 64
+    assert page.leases[0].name == maximum
+    assert cli("test mihomo mapping hold 101 198.18.0.4") == maximum
+    assert cli("test mihomo mapping name") == maximum
+    cli("test mihomo mapping release")
     assert intercept() == 0
     renewed = gauge("renewed")
     request(600, "Restored.Test", worker=peer)

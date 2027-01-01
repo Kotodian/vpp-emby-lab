@@ -171,6 +171,8 @@ VLIB_NODE_FN (mihomo_output_node)
   u16 nexts[VLIB_FRAME_SIZE];
   mihomo_fakeip_batch_t batch;
   batch.count = 0;
+  batch.needs_lookup = false;
+  batch.valid = 0;
   bool compact = false;
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
   /* The worker barrier keeps tenant activation and the owner bitmap

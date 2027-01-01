@@ -38,8 +38,10 @@ STATIC_ASSERT_OFFSET_OF (slot_t, until_ms, 8);
 typedef struct
 {
   u32 next_released;
+  u8 length;
   char name[254];
 } name_record_t;
+STATIC_ASSERT_SIZEOF (name_record_t, 260);
 
 typedef struct
 {
@@ -206,8 +208,52 @@ mihomo_fakeip_release (u64 handle)
     }
 }
 
-static int
-hold_mapping (u8 mapping_index, ip4_address_t address, mihomo_fakeip_result_t *out)
+/* SFDP releases a flow on its owner. A nonempty entry owns one physical
+   pin, so its slot cannot be retired while any local flow still uses it.
+   A colliding flow keeps an independent pin even if the entry clears. */
+typedef struct
+{
+  u32 handle, refs;
+} flow_pin_t;
+
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cache0);
+  flow_pin_t pins[128];
+} flow_pins_t;
+
+STATIC_ASSERT_SIZEOF (flow_pins_t, 1024);
+static flow_pins_t *flow_pins;
+
+static_always_inline flow_pin_t *
+flow_pin (u32 handle)
+{
+  u32 key = handle - 1;
+  flow_pins_t *worker = flow_pins + vlib_get_thread_index ();
+  return worker->pins + ((key ^ (key >> 24)) & (ARRAY_LEN (worker->pins) - 1));
+}
+
+static_always_inline bool
+pin_slot (mapping_t *m, slot_t *s)
+{
+  u32 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
+  for (int retry = 0; retry < 8; retry++)
+    {
+      if (!(state & SLOT_LIVE) || (state & REF_MASK) == REF_MASK)
+	break;
+      if (__atomic_compare_exchange_n (&s->state, &state, state + 1, false, __ATOMIC_ACQUIRE,
+				       __ATOMIC_ACQUIRE))
+	{
+	  count (m, pins);
+	  return true;
+	}
+    }
+  return false;
+}
+
+static_always_inline int
+hold_mapping_inline (u8 mapping_index, ip4_address_t address, mihomo_fakeip_result_t *out,
+		     bool flow)
 {
   if (mapping_index >= ARRAY_LEN (mappings) || !out)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
@@ -217,42 +263,88 @@ hold_mapping (u8 mapping_index, ip4_address_t address, mihomo_fakeip_result_t *o
   u32 index = clib_net_to_host_u32 (address.as_u32) - m->base - 4;
   if (index >= m->cfg.capacity)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
+
+  u32 handle = 1 + (((u32) mapping_index << 24) | index);
+  flow_pin_t *pin = flow ? flow_pin (handle) : 0;
+  if (pin && pin->refs && pin->handle != handle)
+    pin = 0;
+  bool acquire = !pin || !pin->refs;
   slot_t *s = &m->slots[index];
-  u32 state = __atomic_load_n (&s->state, __ATOMIC_ACQUIRE);
-  for (int retry = 0; retry < 8; retry++)
+  if (acquire && !pin_slot (m, s))
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  if (__atomic_load_n (&s->until_ms, __ATOMIC_ACQUIRE) <= now_ms ())
     {
-      if (!(state & SLOT_LIVE) || (state & REF_MASK) == REF_MASK)
-	break;
-      if (!__atomic_compare_exchange_n (&s->state, &state, state + 1, false, __ATOMIC_ACQUIRE,
-					__ATOMIC_ACQUIRE))
-	continue;
-      count (m, pins);
-      u64 handle = 1 + (((m - mappings) << 24) | index);
-      if (__atomic_load_n (&s->until_ms, __ATOMIC_ACQUIRE) <= now_ms ())
-	{
-	  mihomo_fakeip_release (handle);
-	  break;
-	}
-      out->handle = handle;
-      out->resolver_id = m->cfg.resolver_id;
-      clib_memcpy (out->name, record (m, index)->name, sizeof (out->name));
-      return 0;
+      if (acquire)
+	mihomo_fakeip_release (handle);
+      return VNET_API_ERROR_NO_SUCH_ENTRY;
     }
-  return VNET_API_ERROR_NO_SUCH_ENTRY;
+  out->handle = handle;
+  if (pin)
+    {
+      if (PREDICT_FALSE (pin->refs == ~0u))
+	return VNET_API_ERROR_LIMIT_EXCEEDED;
+      pin->handle = handle;
+      pin->refs++;
+      out->handle |= (u64) (vlib_get_thread_index () + 1) << 32;
+    }
+  out->resolver_id = m->cfg.resolver_id;
+  const name_record_t *r = record (m, index);
+  clib_memcpy_fast (out->name, r->name, flow ? r->length + 1 : sizeof (out->name));
+  return 0;
+}
+
+/* Only shared flow pins carry a one-based owner in the upper word.
+   Snapshots can read a held name from another thread without touching
+   the owner's counts. Public handles always keep the upper word clear. */
+static int
+held_flow_name (u64 handle, char *name)
+{
+  return mihomo_fakeip_held_name ((u32) handle, name);
+}
+
+static void
+release_flow (u64 handle)
+{
+  u32 thread = handle >> 32;
+  if (thread)
+    {
+      if (PREDICT_FALSE (thread - 1 != vlib_get_thread_index ()))
+	{
+	  ASSERT (thread - 1 == vlib_get_thread_index ());
+	  return;
+	}
+      flow_pin_t *pin = flow_pin ((u32) handle);
+      if (PREDICT_FALSE (!pin->refs || pin->handle != (u32) handle))
+	{
+	  ASSERT (pin->refs && pin->handle == (u32) handle);
+	  return;
+	}
+      if (--pin->refs)
+	return;
+    }
+  mihomo_fakeip_release ((u32) handle);
+}
+
+/* The forwarding path consumes a C string. Public snapshots also expose
+   the zero-filled bytes following the terminator. */
+static int
+hold_mapping (u8 mapping_index, ip4_address_t address, mihomo_fakeip_result_t *out)
+{
+  return hold_mapping_inline (mapping_index, address, out, true);
 }
 
 __clib_export const mihomo_dns_vft_t mihomo_dns_vft = {
   .hold = hold_mapping,
   .reserved = mihomo_fakeip_reserved,
-  .release = mihomo_fakeip_release,
-  .held_name = mihomo_fakeip_held_name,
+  .release = release_flow,
+  .held_name = held_flow_name,
   .resolve_slot = mihomo_dns_resolve_slot,
 };
 
 int
 mihomo_fakeip_hold (u32 table_id, ip4_address_t address, mihomo_fakeip_result_t *out)
 {
-  return hold_mapping (mihomo_fakeip_mapping_index (table_id), address, out);
+  return hold_mapping_inline (mihomo_fakeip_mapping_index (table_id), address, out, false);
 }
 
 int
@@ -456,9 +548,10 @@ publish (mapping_t *m, u32 index, const char *name, u64 deadline)
       vlib_set_simple_counter (&name_bytes, owner (), m - mappings, m->page_bytes);
     }
   /* The read API exports the entire fixed-width field, including padding. */
-  char *key = record (m, index)->name;
-  clib_memset (key, 0, sizeof (record (m, index)->name));
-  clib_memcpy (key, name, strlen (name));
+  name_record_t *r = record (m, index);
+  r->length = strlen (name);
+  clib_memset (r->name, 0, sizeof (r->name));
+  clib_memcpy (r->name, name, r->length);
   hash_set1 (m->by_name, index);
   arm (m, index, deadline);
   __atomic_store_n (&s->until_ms, deadline, __ATOMIC_RELAXED);
@@ -923,6 +1016,8 @@ VLIB_API_INIT_FUNCTION (fakeip_api_init);
 static clib_error_t *
 fakeip_start (vlib_main_t *vm)
 {
+  vec_validate_aligned (flow_pins, vlib_get_thread_main ()->n_vlib_mains - 1,
+			CLIB_CACHE_LINE_BYTES);
   /* Private counters survive stats resets. Holds and releases can be on
      different workers. Only the configuration barrier compares totals. */
   vlib_validate_simple_counter (&pins, ARRAY_LEN (mappings) - 1);

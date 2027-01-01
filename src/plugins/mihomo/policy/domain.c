@@ -528,6 +528,7 @@ domain_prepare_policy (domain_policy_t *p, domain_table_t *t)
   if (vec_len (t->groups))
     vec_validate_init_empty (p->rank, vec_len (t->groups) - 1, ~0);
   p->first_ip = p->fallback = p->first_domain = ~0;
+  p->first_suffix = p->first_pattern = ~0;
   domain_slot_t *slot;
   vec_foreach (slot, p->entries)
     if (slot->kind > DOMAIN_MATCH)
@@ -543,7 +544,7 @@ domain_prepare_policy (domain_policy_t *p, domain_table_t *t)
 	      t->index->keys[e->domain_index].kind != e->kind)
 	    return VNET_API_ERROR_INVALID_VALUE;
 	  u32 id = t->index->keys[e->domain_index].canonical;
-	  p->rank[id] = clib_min (p->rank[id], i);
+	  domain_rank_terminal (p, id, i);
 	  p->first_domain = clib_min (p->first_domain, i);
 	}
       else if (e->kind == DOMAIN_MATCH)

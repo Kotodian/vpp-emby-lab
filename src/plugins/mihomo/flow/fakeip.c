@@ -447,7 +447,6 @@ static_always_inline void
 stage1 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
 {
   vlib_prefetch_buffer_data (b, LOAD);
-  clib_prefetch_load (mihomo_group_get (vnet_buffer (b)->ip.adj_index[VLIB_TX]));
   clib_prefetch_load (&mihomo_flow (sfdp_session_from_flow_index (b->flow_id))->fakeip);
 }
 
@@ -679,9 +678,9 @@ resolve_mapping (vlib_main_t *vm, vlib_buffer_t *b, u32 index, mihomo_fakeip_res
 {
   mihomo_fakeip_binding_t *binding = &mihomo_flow (index)->fakeip;
   u64 matches = 0;
+  u32 decision = rank;
   if (policy)
     {
-      u32 decision = rank;
       if (policy->ends)
 	{
 	  matches = domain_nested_matches (policy, mapping->name);
@@ -718,9 +717,10 @@ resolve_mapping (vlib_main_t *vm, vlib_buffer_t *b, u32 index, mihomo_fakeip_res
     {
       ip4_address_t real =
 	!rv && result.state == MIHOMO_DNS_STATE_READY ? result.address : (ip4_address_t){ 0 };
-      if (policy && policy->ends)
-	rank = domain_evaluate (policy, index, rank, matches, real, true, true);
-      return finish_lookup (b, index, policy, rank, real);
+      /* Only a reached resolving predicate suspended the first evaluation. */
+      if (decision == ~0 && policy && policy->ends)
+	decision = domain_evaluate (policy, index, rank, matches, real, true, true);
+      return finish_lookup (b, index, policy, decision, real);
     }
 
   return queue_resolution (vm, index, binding, rank, mapping->resolver_id, &result, slot,
@@ -794,12 +794,16 @@ mihomo_fakeip_output (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t 
 	}
       u32 slot = batch->count++;
       batch->positions[slot] = pos;
-      batch->queries[slot] = (domain_fib_query_t){
-	.fi = policy->table_index,
-	.name = mapping->name,
-	.ranks = policy->rank,
-	.best = policy->fallback,
-      };
+      batch->queries[slot] = domain_query (policy, mapping->name);
+      u32 key = binding->handle & (ARRAY_LEN (batch->ranks) - 1);
+      mihomo_fakeip_rank_t *cached = batch->ranks + key;
+      if ((batch->valid & (1u << key)) && cached->handle == binding->handle && cached->fib == fib)
+	{
+	  batch->queries[slot].name = 0;
+	  batch->queries[slot].best = cached->rank;
+	}
+      else
+	batch->needs_lookup = true;
       return MIHOMO_BATCHED;
     }
   return lookup_result (index, resolve_mapping (vm, b, index, mapping, 0, ~0));
@@ -810,13 +814,25 @@ mihomo_fakeip_flush (vlib_main_t *vm, vlib_node_runtime_t *node, mihomo_fakeip_b
 		     vlib_buffer_t **buffers, u16 *nexts)
 {
   bool held = false;
-  domain_fib_lookup_batch (batch->queries, batch->count);
+  if (batch->needs_lookup)
+    domain_fib_lookup_batch (batch->queries, batch->count);
   for (u32 i = 0; i < batch->count; i++)
     {
       u16 pos = batch->positions[i];
       vlib_buffer_t *b = buffers[pos];
       u32 index = sfdp_session_from_flow_index (b->flow_id);
-      domain_policy_t *policy = domain_policy_get (mihomo_flow (index)->fakeip.fib);
+      mihomo_fakeip_binding_t *binding = &mihomo_flow (index)->fakeip;
+      domain_policy_t *policy = domain_policy_get (binding->fib);
+      /* Keep the first handle to avoid evictions on alternating aliases. */
+      u32 key = binding->handle & (ARRAY_LEN (batch->ranks) - 1);
+      if (!(batch->valid & (1u << key)))
+	{
+	  mihomo_fakeip_rank_t *cached = batch->ranks + key;
+	  cached->handle = binding->handle;
+	  cached->fib = binding->fib;
+	  cached->rank = batch->queries[i].best;
+	  batch->valid |= 1u << key;
+	}
       u16 next =
 	resolve_mapping (vm, b, index, batch->mappings + i, policy, batch->queries[i].best);
       nexts[pos] = lookup_result (index, next);
@@ -825,6 +841,7 @@ mihomo_fakeip_flush (vlib_main_t *vm, vlib_node_runtime_t *node, mihomo_fakeip_b
 	b->error = node->errors[0];
     }
   batch->count = 0;
+  batch->needs_lookup = false;
   return held;
 }
 

@@ -59,7 +59,7 @@ def check_fakeip(api, workers, capacity, ruleset=None):
             enable=True, server=upstream, capacity=32, timeout_ms=1500
         )
     )
-    pool = dict(table_id=101, base="198.18.0.0", prefix_len=16, capacity=32, ttl=30)
+    pool = dict(table_id=101, base="198.18.0.0", prefix_len=16, capacity=160, ttl=30)
     check(api.mihomo_fakeip_config(enable=True, pool=pool, filters=[], count=0))
     assert "mihomo-fakeip-dpo" in cli("show ip fib table 101 198.18.0.4")
     assert rule("198.18.0.4/32", "allow").retval < 0
@@ -115,7 +115,7 @@ def check_fakeip(api, workers, capacity, ruleset=None):
             reply = receive(0, lambda p: DNS in p and p[DNS].id == ident)
             return reply[DNS].an.rdata
 
-        def answer(name, address, previous_id=None):
+        def answer(name, address, previous_id=None, compress=False):
             query = receive(
                 1,
                 lambda p: DNS in p
@@ -131,7 +131,9 @@ def check_fakeip(api, workers, capacity, ruleset=None):
                     rd=1,
                     ra=1,
                     qd=query[DNS].qd,
-                    an=DNSRR(rrname=name, ttl=30, rdata=address),
+                    an=DNSRR(
+                        rrname=b"\xc0\x0c" if compress else name, ttl=30, rdata=address
+                    ),
                 ),
                 interface=1,
             )
@@ -322,6 +324,11 @@ def check_fakeip(api, workers, capacity, ruleset=None):
         send(IP(src=client, dst=leased, id=51) / UDP(sport=4500, dport=443))
         receive(1, lambda p: p.dst == server and p.id == 51)
         send(IP(src=client, dst=leased, id=52) / UDP(sport=4501, dport=443))
+        # A pinned, expired lease rejects new flows until DNS renews it.
+        time.sleep(0.05)
+        assert allocate("lease.example", 9) == leased
+        send(IP(src=client, dst=leased, id=58) / UDP(sport=4501, dport=443))
+        receive(1, lambda p: p.dst == server and p.id == 58)
 
         # A failed first lookup keeps one lease until SFDP drain. After
         # expiry only the original tuple can resolve the pinned name again.
@@ -362,6 +369,75 @@ def check_fakeip(api, workers, capacity, ruleset=None):
             for p in packets(1)
             if IP in p and p[IP].dst != upstream
         )
+        # Two 253-byte names collide in both the frame and owner caches.
+        # Warm both answers so a mistaken allow cannot hide behind DNS.
+        prefix = ("a" * 63 + ".") * 3 + "b" * 52
+        first, alias = "198.18.0.35", "198.18.0.163"
+        leases = [
+            dict(address=first, name=prefix + "a.example", remaining_ms=30000),
+            dict(address=alias, name=prefix + "b.example", remaining_ms=30000),
+        ]
+        check(api.mihomo_fakeip_restore(table_id=101, count=2, leases=leases))
+        for i, lease in enumerate(leases, 700):
+            send(
+                IP(src=client, dst=lease["address"], id=i)
+                / UDP(sport=6000 + i, dport=80)
+            )
+            answer(lease["name"], server, compress=True)
+            receive(1, lambda p: p.dst == server and p.id == i)
+        keys = [
+            dict(kind=1, pattern=leases[0]["name"], group="allow"),
+            dict(kind=2, pattern="example", group="deny"),
+        ]
+        check(api.mihomo_domain_table_replace(domain_table_id=9, count=2, entries=keys))
+        deny_port = dict(action(9, "deny"), domain_index=443 * 65537)
+        bind([deny_port, domain(0), domain(1), fallback])
+        # First batch fills the cache, second hits it, third mixes aliases.
+        burst = []
+        for i in range(12):
+            dst = alias if i in (8, 10) else first
+            port = 443 if i in (5, 7, 9) else 80
+            burst.append(
+                IP(src=client, dst=dst, id=710 + i) / UDP(sport=7100 + i, dport=port)
+            )
+        send(burst)
+        receive(1, lambda p: p.dst == server and p.id == 721)
+        ids = [
+            p[IP].id
+            for p in packets(1)
+            if IP in p and p[IP].dst == server and p[IP].id >= 710
+        ]
+        assert ids == [710, 711, 712, 713, 714, 716, 721], ids
+
+        def connections():
+            page = api.mihomo_connections_get(table_id=101, cursor=0)
+            check(page)
+            return {c.source_port: c for c in page.connections}
+
+        def close_flows(rows):
+            for c in rows:
+                check(api.mihomo_connections_close(table_id=101, id=c.id))
+            deadline = time.monotonic() + 2
+            while True:
+                live = connections()
+                if all(c.source_port not in live for c in rows):
+                    return live
+                assert time.monotonic() < deadline, live
+                time.sleep(0.01)
+
+        # Free the shared pin while independent collision pins remain.
+        live = close_flows([connections()[6700]])
+        assert live[7100].host == leases[0]["name"]
+        assert live[6701].host == leases[1]["name"]
+        close_flows([c for c in live.values() if c.host == leases[0]["name"]])
+        bind([])
+        # The alias now acquires the vacant owner slot. Releasing its older
+        # independent pin must not consume the new shared reference.
+        send(IP(src=client, dst=alias, id=722) / UDP(sport=7122, dport=80))
+        receive(1, lambda p: p.dst == server and p.id == 722)
+        live = close_flows([connections()[6701]])
+        assert live[7122].host == leases[1]["name"]
+        check(api.mihomo_domain_table_replace(domain_table_id=9, count=0, entries=[]))
         check(api.sfdp_tenant_drain(tenant_id=101, context_id=101))
         check(
             api.mihomo_dns_intercept(

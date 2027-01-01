@@ -113,6 +113,8 @@ typedef struct
   const u32 *ranks;
   u32 fi;
   u32 best; /* Initialized to the fallback rank. */
+  /* Optional policy lower bounds. Zero enables every candidate. */
+  u32 first_suffix, first_pattern;
 } domain_fib_query_t;
 
 __clib_export void domain_fib_reserve (u32 fi, u32 count);

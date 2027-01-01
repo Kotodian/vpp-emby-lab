@@ -80,6 +80,7 @@ typedef struct
   u32 fib;
   u32 id;
   domain_slot_t *entries;
+  u32 first_suffix, first_pattern;
   CLIB_CACHE_LINE_ALIGN_MARK (cache1);
   uword *ip_ranks;
   u64 charge;
@@ -109,6 +110,18 @@ domain_policy_get (u32 fib)
   return pool_elt_at_index (domain_policies, domain_by_fib[fib] - 1);
 }
 
+/* Nested predicates are evaluated separately and cannot win a lookup. */
+static_always_inline void
+domain_rank_terminal (domain_policy_t *p, u32 id, u32 pos)
+{
+  p->rank[id] = clib_min (p->rank[id], pos);
+  u8 kind = p->entries[pos].kind;
+  if (kind == DOMAIN_SUFFIX)
+    p->first_suffix = clib_min (p->first_suffix, pos);
+  else if (kind == DOMAIN_KEYWORD || kind == DOMAIN_REGEX)
+    p->first_pattern = clib_min (p->first_pattern, pos);
+}
+
 int domain_prepare_logic (domain_policy_t *p, domain_table_t *t);
 u64 domain_nested_matches (domain_policy_t *p, const char *name);
 u32 domain_evaluate (domain_policy_t *p, u32 index, u32 best, u64 matches, ip4_address_t address,
@@ -116,10 +129,23 @@ u32 domain_evaluate (domain_policy_t *p, u32 index, u32 best, u64 matches, ip4_a
 u32 domain_evaluate_tcp (domain_policy_t *p, ip4_address_t address, u16 dst_port, const char *name);
 int domain_table_replace (u32 id, domain_key_t *keys, u32 count);
 int domain_policy_replace (u32 id, u32 table_id, domain_entry_t *entries, u32 count);
+static_always_inline domain_fib_query_t
+domain_query (const domain_policy_t *p, const char *name)
+{
+  return (domain_fib_query_t) { .fi = p->table_index,
+				.name = name,
+				.ranks = p->rank,
+				.best = p->fallback,
+				.first_suffix = p->first_suffix,
+				.first_pattern = p->first_pattern };
+}
+
 static_always_inline u32
 domain_lookup (domain_policy_t *p, const char *name)
 {
-  return domain_fib_lookup (p->table_index, name, p->rank, p->fallback);
+  domain_fib_query_t query = domain_query (p, name);
+  domain_fib_lookup_batch (&query, 1);
+  return query.best;
 }
 u32 domain_ip_rank (domain_policy_t *p, ip4_address_t address, bool resumed);
 static_always_inline index_t

@@ -140,6 +140,57 @@ sfdp_init_tenant_counters (sfdp_main_t *sfdp)
 #undef _
 }
 
+/* Bound the time spent holding the shared pool lock even on a tenant drain. */
+#define SFDP_SESSION_POOL_BATCH 32
+
+void
+sfdp_session_pool_put (sfdp_main_t *sfdp, const u32 *indices, u32 count)
+{
+  while (count)
+    {
+      u32 n = clib_min (count, SFDP_SESSION_POOL_BATCH);
+      clib_spinlock_lock_if_init (&sfdp->session_lock);
+      for (u32 i = 0; i < n; i++)
+	pool_put_index (sfdp->sessions, indices[i]);
+      sfdp->free_sessions += n;
+      clib_spinlock_unlock_if_init (&sfdp->session_lock);
+      indices += n;
+      count -= n;
+    }
+}
+
+/* Borrow only for the current frame. Keep the eviction margin and a batch
+   per worker available to concurrent allocators near capacity. */
+bool
+sfdp_session_cache_refill (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd, u32 remaining)
+{
+  u32 n = clib_min (remaining, SFDP_SESSION_POOL_BATCH);
+  n = clib_min (n, sfdp_num_sessions_cache_per_thread ());
+  if (n < 2 || vlib_num_workers () < 2)
+    return false;
+
+  u64 reserve =
+    (u64) sfdp->eviction_sessions_margin + SFDP_SESSION_POOL_BATCH * vlib_num_workers ();
+  clib_spinlock_lock (&sfdp->session_lock);
+  if (sfdp->free_sessions < reserve + n)
+    {
+      clib_spinlock_unlock (&sfdp->session_lock);
+      return false;
+    }
+  sfdp_session_t *session;
+  vec_set_len (ptd->session_freelist, n);
+  for (u32 i = 0; i < n; i++)
+    {
+      pool_get (sfdp->sessions, session);
+      session->state = SFDP_SESSION_STATE_FREE;
+      session->owning_thread_index = SFDP_UNBOUND_THREAD_INDEX;
+      ptd->session_freelist[i] = session - sfdp->sessions;
+    }
+  sfdp->free_sessions -= n;
+  clib_spinlock_unlock (&sfdp->session_lock);
+  return true;
+}
+
 static void
 sfdp_init_main_if_needed (sfdp_main_t *sfdp)
 {
@@ -162,6 +213,9 @@ sfdp_init_main_if_needed (sfdp_main_t *sfdp)
 				 << (template_shift + log_n_thread);
       ptd->session_id_template |= (u64) i << template_shift;
       ptd->session_freelist = 0;
+      if (vlib_num_workers () > 1)
+	vec_alloc (ptd->session_freelist,
+		   clib_min (SFDP_SESSION_POOL_BATCH, sfdp_num_sessions_cache_per_thread ()));
     }
   if (vlib_num_workers ())
     clib_spinlock_init (&sfdp->session_lock);
@@ -223,9 +277,6 @@ sfdp_init (vlib_main_t *vm)
   u32 timeout_index = 0;
 #define _(val, default) sfdp->val = sfdp->val ? sfdp->val : default;
 
-  _ (log2_sessions, SFDP_DEFAULT_LOG2_SESSIONS)
-  _ (log2_sessions_cache_per_thread,
-     SFDP_DEFAULT_LOG2_SESSIONS - SFDP_DEFAULT_LOG2_SESSIONS_CACHE_RATIO)
   _ (log2_tenants, SFDP_DEFAULT_LOG2_TENANTS)
   _ (timer_tick_interval_s, SFDP_DEFAULT_TIMER_INTERVAL_S)
 #undef _
@@ -520,7 +571,7 @@ sfdp_set_icmp_error_node (sfdp_main_t *sfdp, u32 tenant_id, u8 is_ip6,
  * the expired vector and stop a timer on the owner's wheel.
  */
 static void
-sfdp_expire_session_now (sfdp_session_t *session, f64 now)
+sfdp_expire_session_now (sfdp_session_t *session)
 {
   u16 thread_index = session->owning_thread_index;
   if (thread_index == SFDP_UNBOUND_THREAD_INDEX)
@@ -547,8 +598,10 @@ sfdp_expire_session_now (sfdp_session_t *session, f64 now)
   /* Stop the timer to prevent it from firing again later. */
   sfdp_session_timer_stop (&tptd->wheel, timer);
 
-  /* Wake up sfdp-expire on the owning worker. */
-  vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread_index), sfdp_expire_node.index);
+  /* The owner drains the entire vector before resetting its length.
+     Under the owner/barrier rule only the first enqueue needs a wakeup. */
+  if (vec_len (ptd->expired_sessions) == 1)
+    vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread_index), sfdp_expire_node.index);
 }
 
 int
@@ -559,7 +612,7 @@ sfdp_expire_owned_session (u32 index)
   if (session->owning_thread_index != vm->thread_index ||
       SFDP_SESSION_TIMER (session)->expiry_pending)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
-  sfdp_expire_session_now (session, vlib_time_now (vm));
+  sfdp_expire_session_now (session);
   return 0;
 }
 
@@ -581,12 +634,11 @@ sfdp_tenant_drain_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_
 	  /* Bound work under the barrier, including sparse session pools. */
 	  u32 end = clib_min (cursor + VLIB_FRAME_SIZE, sfdp_num_sessions ());
 	  vlib_worker_thread_barrier_sync (vm);
-	  f64 now = vlib_time_now (vm);
 	  for (; cursor < end; cursor++)
 	    {
 	      sfdp_session_t *session = sfdp_session_at_index_if_valid (cursor);
 	      if (session && clib_bitmap_get (sfdp->drain_current, session->tenant_idx))
-		sfdp_expire_session_now (session, now);
+		sfdp_expire_session_now (session);
 	    }
 	  vlib_worker_thread_barrier_release (vm);
 	  if (cursor < sfdp_num_sessions ())
@@ -624,8 +676,6 @@ sfdp_tenant_drain (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id)
 int
 sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all)
 {
-  vlib_main_t *vm = vlib_get_main ();
-  f64 now = vlib_time_now (vm);
   sfdp_session_t *session;
   uword index;
 
@@ -634,7 +684,7 @@ sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all)
 
   if (is_all)
     {
-      sfdp_foreach_session (sfdp, index, session) { sfdp_expire_session_now (session, now); }
+      sfdp_foreach_session (sfdp, index, session) { sfdp_expire_session_now (session); }
       return 0;
     }
 
@@ -642,15 +692,13 @@ sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all)
   if (!session)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
 
-  sfdp_expire_session_now (session, now);
+  sfdp_expire_session_now (session);
   return 0;
 }
 
 int
 sfdp_kill_session_batch (sfdp_main_t *sfdp, u32 max)
 {
-  vlib_main_t *vm = vlib_get_main ();
-  f64 now = vlib_time_now (vm);
   sfdp_session_t *session;
   uword index;
   u32 inspected = 0;
@@ -664,7 +712,7 @@ sfdp_kill_session_batch (sfdp_main_t *sfdp, u32 max)
       break;
 
     inspected++;
-    sfdp_expire_session_now (session, now);
+    sfdp_expire_session_now (session);
   }
 
   return 0;
@@ -836,6 +884,10 @@ sfdp_config (vlib_main_t *vm, unformat_input_t *input)
 	}
     }
 
+  /* Resolve capacity before deriving the cache size. A cache exponent of
+     zero is valid and must survive initialization for small tables. */
+  if (!sfdp->log2_sessions)
+    sfdp->log2_sessions = SFDP_DEFAULT_LOG2_SESSIONS;
   if (!sessions_cache_specified)
     {
       if (sfdp->log2_sessions > SFDP_DEFAULT_LOG2_SESSIONS_CACHE_RATIO + 4)
@@ -845,9 +897,7 @@ sfdp_config (vlib_main_t *vm, unformat_input_t *input)
 	}
       else
 	{
-	  /* If the total number of sessions is really small (can happen in
-	   * tests) we don't use session caching by default to protect against
-	   * exhaustion. */
+	  /* Retain at most one spare per thread on small tables. */
 	  sfdp->log2_sessions_cache_per_thread = 0;
 	}
     }

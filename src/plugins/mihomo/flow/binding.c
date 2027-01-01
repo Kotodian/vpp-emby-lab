@@ -123,7 +123,7 @@ SFDP_REGISTER_DELETED_TENANT_CALLBACK (mihomo_tenant) = { .fun = mihomo_deleted_
 static_always_inline void
 mihomo_flow_init (mihomo_session_opaque_t *flow, u32 generation)
 {
-  flow->binding = (mihomo_flow_binding_t){ .outbound = INDEX_INVALID };
+  flow->binding = (mihomo_flow_binding_t) { .outbound = INDEX_INVALID };
   flow->pair_index = 0;
   flow->generation = generation;
   flow->fakeip.handle = 0;
@@ -156,7 +156,7 @@ mihomo_deleted_sessions (const u32 *indices, u32 count)
 	mihomo_sniff_unlink (index, owner);
       if (flow->binding.outbound != INDEX_INVALID)
 	vlib_decrement_simple_counter (&mihomo_main.flow_refs, owner, flow->binding.outbound, 1);
-      flow->binding = (mihomo_flow_binding_t){ .outbound = INDEX_INVALID };
+      flow->binding = (mihomo_flow_binding_t) { .outbound = INDEX_INVALID };
       flow->generation = 0;
     }
   return count;
@@ -173,6 +173,12 @@ VLIB_NODE_FN (mihomo_output_node)
   batch.count = 0;
   bool compact = false;
   vlib_buffer_t *buffers[VLIB_FRAME_SIZE];
+  /* The worker barrier keeps tenant activation and the owner bitmap
+     stable for the frame. An unrelated SFDP tenant may arrive first. */
+  const u32 *generations = mihomo_main.tenant_generation;
+  u32 n_tenants = vec_len (generations);
+  u32 owner = vm->thread_index;
+  uword *active = n_tenants ? mihomo_connection_owners[owner].active : 0;
   vlib_get_buffers (vm, from, buffers, frame->n_vectors);
   for (u32 i = 0; i < frame->n_vectors; i++)
     {
@@ -181,25 +187,32 @@ VLIB_NODE_FN (mihomo_output_node)
       sfdp_session_t *session = sfdp_session_at_index (index);
       ASSERT (session->owning_thread_index == vm->thread_index);
       mihomo_buffer_opaque_t *metadata = mihomo_buffer (b);
-      /* Independent SFDP interface tenants can dispatch this service
-	 without a Mihomo DPO or a corresponding traffic counter. */
-      u32 counter = 2 * session->tenant_idx + (b->flow_id & 1);
-      u32 generation = mihomo_generation (session->tenant_idx);
-      if (!generation || session->type != SFDP_SESSION_TYPE_IP4 ||
-	  session->tenant_idx != sfdp_buffer (b)->tenant_index ||
-	  (metadata->source_type != mihomo_main.group_type &&
-	   metadata->source_type != mihomo_fakeip_type) ||
-	  counter >= vec_len (mihomo_main.traffic.counters[vm->thread_index]) ||
-	  (session->proto != IP_PROTOCOL_TCP && session->proto != IP_PROTOCOL_UDP))
+      u32 tenant = session->tenant_idx;
+      if (PREDICT_FALSE (tenant >= n_tenants || tenant != sfdp_buffer (b)->tenant_index ||
+			 (metadata->source_type != mihomo_main.group_type &&
+			  metadata->source_type != mihomo_fakeip_type)))
 	goto invalid;
-      /* Claim only on first owner dispatch. This also covers sessions
-	 created before service activation and subsequently bound owners. */
+
+      u32 generation = generations[tenant];
+      if (PREDICT_FALSE (!generation))
+	goto invalid;
       mihomo_session_opaque_t *flow = mihomo_session (session);
-      if (mihomo_connection_set (vm->thread_index, index, true))
-	mihomo_flow_init (flow, generation);
-      else if (flow->generation != generation)
+      if (PREDICT_FALSE (!clib_bitmap_get_no_check (active, index)))
+	{
+	  /* Type and protocol are fixed for the lifetime of the SFDP slot.
+	     Validate before claiming even a pre-existing session. */
+	  if (session->type != SFDP_SESSION_TYPE_IP4 ||
+	      (session->proto != IP_PROTOCOL_TCP && session->proto != IP_PROTOCOL_UDP))
+	    goto invalid;
+	  mihomo_connection_set (owner, index, true);
+	  mihomo_flow_init (flow, generation);
+	}
+      else if (PREDICT_FALSE (flow->generation != generation))
 	goto invalid;
-      vlib_increment_combined_counter (&mihomo_main.traffic, vm->thread_index, counter, 1,
+
+      u32 counter = 2 * tenant + (b->flow_id & 1);
+      ASSERT (counter < vec_len (mihomo_main.traffic.counters[owner]));
+      vlib_increment_combined_counter (&mihomo_main.traffic, owner, counter, 1,
 				       vlib_buffer_length_in_chain (vm, b));
       if (metadata->source_type == mihomo_fakeip_type)
 	{
@@ -211,7 +224,7 @@ VLIB_NODE_FN (mihomo_output_node)
 	    compact |= mihomo_fakeip_flush (vm, node, &batch, buffers, nexts);
 	  continue;
 	}
-      if (mihomo_fakeip_bound (index))
+      if (flow->fakeip.handle)
 	goto invalid;
       mihomo_flow_binding_t *binding = &flow->binding;
       index_t *slot = &binding->outbound;

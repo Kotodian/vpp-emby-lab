@@ -341,6 +341,7 @@ sfdp_get_session_expiry_opaque (sfdp_session_t *s)
 
 typedef struct
 {
+  CLIB_CACHE_LINE_ALIGN_MARK (cache0);
   u32 *expired_sessions; // per thread expired session vector
   u64 session_id_ctr;
   u64 session_id_template;
@@ -807,6 +808,9 @@ sfdp_notify_deleted_tenant (u32 tenant_index)
   SFDP_CALLBACKS_CALL (notify_deleted_tenant, tenant_index);
 }
 
+__clib_export void sfdp_session_pool_put (sfdp_main_t *sfdp, const u32 *indices, u32 count);
+bool sfdp_session_cache_refill (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd, u32 remaining);
+
 static_always_inline u32
 sfdp_alloc_session (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
 		    bool bound_to_thread)
@@ -844,22 +848,42 @@ sfdp_free_session (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
 {
   if (ptd &&
       vec_len (ptd->session_freelist) < sfdp_num_sessions_cache_per_thread ())
-    vec_add1 (ptd->session_freelist, session_index);
-  else
     {
-      clib_spinlock_lock_if_init (&sfdp->session_lock);
-      pool_put_index (sfdp->sessions, session_index);
-      sfdp->free_sessions += 1;
-      clib_spinlock_unlock_if_init (&sfdp->session_lock);
+      /* A collision can return a never-used slot. Pool walkers must
+	 skip it while it is held in this thread's cache. */
+      sfdp_session_t *session = pool_elt_at_index (sfdp->sessions, session_index);
+      session->state = SFDP_SESSION_STATE_FREE;
+      session->owning_thread_index = SFDP_UNBOUND_THREAD_INDEX;
+      vec_add1 (ptd->session_freelist, session_index);
     }
+  else
+    sfdp_session_pool_put (sfdp, &session_index, 1);
   if (ptd)
     ptd->n_sessions -= 1;
 }
 
+__clib_export int sfdp_bihash_add_del_inline_with_hash_24_8 (clib_bihash_24_8_t *h,
+							     clib_bihash_kv_24_8_t *kv, u64 hash,
+							     u8 is_add);
+
+__clib_export int sfdp_bihash_add_del_inline_with_hash_48_8 (clib_bihash_48_8_t *h,
+							     clib_bihash_kv_48_8_t *kv, u64 hash,
+							     u8 is_add);
+
+/* The two directions are adjacent on every thread, including threads
+   which previously handed off packets for this slot. */
 static_always_inline void
-sfdp_session_generate_and_set_id (sfdp_main_t *sfdp,
-				  sfdp_per_thread_data_t *ptd,
-				  sfdp_session_t *session)
+sfdp_zero_lookup_counters (sfdp_main_t *sfdp, u32 session_index)
+{
+  vlib_combined_counter_main_t *cm = &sfdp->per_session_ctr[SFDP_FLOW_COUNTER_LOOKUP];
+  vlib_counter_t **counters;
+  vec_foreach (counters, cm->counters)
+    clib_memset (vec_elt_at_index (*counters, 2 * session_index), 0, 2 * sizeof (vlib_counter_t));
+}
+
+static_always_inline void
+sfdp_session_generate_and_set_id (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
+				  sfdp_session_t *session, f64 time_now)
 {
   clib_bihash_kv_8_8_t kv2;
   u64 value;
@@ -871,7 +895,7 @@ sfdp_session_generate_and_set_id (sfdp_main_t *sfdp,
   ptd->session_id_ctr +=
     2; /* two at a time, because last bit is reserved for direction */
   session->session_id = session_id;
-  session->created_at = vlib_time_now (vlib_get_main ());
+  session->created_at = time_now;
   value = sfdp_session_mk_table_value (thread_index, pseudo_flow_idx,
 				       session->session_version);
   kv2.key = session_id;
@@ -914,7 +938,7 @@ sfdp_create_session_inline (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
       clib_memcpy_fast (&kv.kv6.key, k, sizeof (kv.kv6.key));
       kv.kv6.value = value;
       proto = ((sfdp_session_ip6_key_t *) k)->ip6_key.proto;
-      if (clib_bihash_add_del_48_8 (&sfdp->table6, &kv.kv6, 2))
+      if (sfdp_bihash_add_del_inline_with_hash_48_8 (&sfdp->table6, &kv.kv6, *h, 2))
 	{
 	  /* colision - remote thread created same entry */
 	  sfdp_free_session (sfdp, ptd, session_idx);
@@ -928,7 +952,7 @@ sfdp_create_session_inline (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
       clib_memcpy_fast (&kv.kv4.key, k, sizeof (kv.kv4.key));
       kv.kv4.value = value;
       proto = ((sfdp_session_ip4_key_t *) k)->ip4_key.proto;
-      if (clib_bihash_add_del_24_8 (&sfdp->table4, &kv.kv4, 2))
+      if (sfdp_bihash_add_del_inline_with_hash_24_8 (&sfdp->table4, &kv.kv4, *h, 2))
 	{
 	  /* colision - remote thread created same entry */
 	  sfdp_free_session (sfdp, ptd, session_idx);
@@ -946,7 +970,7 @@ sfdp_create_session_inline (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
   session->owning_thread_index = thread_index;
   session->scope_index = scope_index;
   if (ptd)
-    sfdp_session_generate_and_set_id (sfdp, ptd, session);
+    sfdp_session_generate_and_set_id (sfdp, ptd, session, time_now);
 
   clib_memcpy_fast (session->bitmaps, tenant->bitmaps,
 		    sizeof (session->bitmaps));
@@ -960,11 +984,7 @@ sfdp_create_session_inline (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
   session->proto = proto;
 
   lookup_val[0] ^= value;
-  /* Bidirectional counter zeroing */
-  vlib_zero_combined_counter (&sfdp->per_session_ctr[SFDP_FLOW_COUNTER_LOOKUP],
-			      lookup_val[0]);
-  vlib_zero_combined_counter (&sfdp->per_session_ctr[SFDP_FLOW_COUNTER_LOOKUP],
-			      lookup_val[0] | 0x1);
+  sfdp_zero_lookup_counters (sfdp, session_idx);
   vlib_increment_simple_counter (
     &sfdp->tenant_session_ctr[SFDP_TENANT_SESSION_COUNTER_CREATED],
     thread_index, tenant_idx, 1);
@@ -1011,14 +1031,6 @@ void sfdp_table_format_add_header_col (table_t *t);
 u32 sfdp_table_format_insert_session (table_t *t, u32 n, u32 session_index,
 				      sfdp_session_t *session, u32 tenant_id,
 				      f64 now);
-__clib_export int sfdp_bihash_add_del_inline_with_hash_24_8 (clib_bihash_24_8_t *h,
-							     clib_bihash_kv_24_8_t *kv, u64 hash,
-							     u8 is_add);
-
-__clib_export int sfdp_bihash_add_del_inline_with_hash_48_8 (clib_bihash_48_8_t *h,
-							     clib_bihash_kv_48_8_t *kv, u64 hash,
-							     u8 is_add);
-
 void sfdp_ip4_full_reass_custom_context_register_next_node (u16 node_index);
 void sfdp_ip6_full_reass_custom_context_register_next_node (u16 node_index);
 void

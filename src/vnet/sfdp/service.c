@@ -202,8 +202,12 @@ sfdp_service_init_nodes_for_scope (vlib_main_t *vm, u32 scope_index)
 
   /* Last node index is handoff node */
   sfdp->frame_queue_index_per_scope[scope_index] =
-    vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t) {
       .node_index = node_index,
+      /* A short enqueue consumes a whole slot. Allow 1024 such bursts
+	 on the default multi-worker path before dropping on congestion. */
+      .queue_size =
+	!scope_index && vlib_num_workers () > 1 ? 1024 * VLIB_HANDOFF_QUEUE_SLOT_N_ELTS : 0,
     });
 
   /* Same work for all parser nodes */

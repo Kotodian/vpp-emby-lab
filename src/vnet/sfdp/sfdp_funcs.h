@@ -8,9 +8,7 @@
 #include <vnet/sfdp/lookup/sfdp_bihashes.h>
 
 static_always_inline void
-sfdp_session_remove (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
-		     sfdp_session_t *session, u32 thread_index,
-		     u32 session_index)
+sfdp_session_unlink (sfdp_main_t *sfdp, sfdp_session_t *session, u32 thread_index)
 {
   clib_bihash_kv_8_8_t kv2 = { 0 };
   sfdp_bihash_kv46_t kv = { 0 };
@@ -79,7 +77,6 @@ sfdp_session_remove (sfdp_main_t *sfdp, sfdp_per_thread_data_t *ptd,
     thread_index, session->tenant_idx, 1);
   session->state = SFDP_SESSION_STATE_FREE;
   session->owning_thread_index = SFDP_UNBOUND_THREAD_INDEX;
-  sfdp_free_session (sfdp, ptd, session_index);
 }
 
 static_always_inline int
@@ -301,7 +298,7 @@ sfdp_session_bind_to_thread (u32 session_index, u16 *thread_index,
   if (new_session)
     {
       sfdp_notify_new_sessions (sfdp, &session_index, 1);
-      sfdp_session_generate_and_set_id (sfdp, ptd, session);
+      sfdp_session_generate_and_set_id (sfdp, ptd, session, vlib_time_now (vlib_get_main ()));
     }
   return 0;
 }

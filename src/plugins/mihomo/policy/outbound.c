@@ -178,7 +178,7 @@ mihomo_dns_slots_flush (u8 changed)
 {
   mihomo_fakeip_slots_flush (changed);
   if (changed & 1)
-    mihomo_probe_dns_done (INDEX_INVALID, INDEX_INVALID, (ip4_address_t){});
+    mihomo_probe_dns_done (INDEX_INVALID, INDEX_INVALID, (ip4_address_t) {});
 }
 
 __clib_export const mihomo_dns_core_t mihomo_dns_core = {

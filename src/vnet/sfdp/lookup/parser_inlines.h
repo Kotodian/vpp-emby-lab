@@ -223,7 +223,7 @@ sfdp_parser_create_session_inline (const sfdp_parser_registration_t *reg,
   session->owning_thread_index = thread_index;
   session->scope_index = scope_index;
   if (ptd)
-    sfdp_session_generate_and_set_id (sfdp, ptd, session);
+    sfdp_session_generate_and_set_id (sfdp, ptd, session, time_now);
 
   clib_memcpy_fast (session->bitmaps, tenant->bitmaps,
 		    sizeof (session->bitmaps));
@@ -234,11 +234,7 @@ sfdp_parser_create_session_inline (const sfdp_parser_registration_t *reg,
   session->proto = proto;
 
   lookup_val[0] ^= value;
-  /* Bidirectional counter zeroing */
-  vlib_zero_combined_counter (&sfdp->per_session_ctr[SFDP_FLOW_COUNTER_LOOKUP],
-			      lookup_val[0]);
-  vlib_zero_combined_counter (&sfdp->per_session_ctr[SFDP_FLOW_COUNTER_LOOKUP],
-			      lookup_val[0] | 0x1);
+  sfdp_zero_lookup_counters (sfdp, session_idx);
   vlib_increment_simple_counter (
     &sfdp->tenant_session_ctr[SFDP_TENANT_SESSION_COUNTER_CREATED],
     thread_index, tenant_idx, 1);

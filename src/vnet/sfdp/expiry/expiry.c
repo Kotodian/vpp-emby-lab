@@ -86,7 +86,6 @@ VLIB_NODE_FN (sfdp_expire_node)
   u32 thread_index = vm->thread_index;
   sfdp_per_thread_data_t *ptd =
     vec_elt_at_index (sfdp->per_thread_data, thread_index);
-  u32 *session_index;
 
   u32 n_remaining_sessions = sfdp_sessions_available_for_this_thread (ptd);
   u32 desired_evictions =
@@ -110,11 +109,31 @@ VLIB_NODE_FN (sfdp_expire_node)
   sfdp_notify_deleted_sessions (sfdp, ptd->expired_sessions,
 				vec_len (ptd->expired_sessions));
 
-  vec_foreach (session_index, ptd->expired_sessions)
+  u32 count = vec_len (ptd->expired_sessions);
+  for (u32 i = 0; i < count; i++)
     {
-      sfdp_session_t *session = sfdp_session_at_index (*session_index);
-      sfdp_session_remove (sfdp, ptd, session, thread_index, *session_index);
+      if (i + 12 < count)
+	{
+	  sfdp_session_t *next = sfdp_session_at_index (ptd->expired_sessions[i + 12]);
+	  clib_prefetch_store (next);
+	  clib_prefetch_load (next->keys);
+	}
+      if (i + 4 < count)
+	{
+	  sfdp_session_t *next = sfdp_session_at_index (ptd->expired_sessions[i + 4]);
+	  clib_bihash_kv_8_8_t id = { .key = next->session_id };
+	  clib_bihash_prefetch_bucket_8_8 (&sfdp->session_index_by_id, clib_bihash_hash_8_8 (&id));
+	}
+      sfdp_session_unlink (sfdp, sfdp_session_at_index (ptd->expired_sessions[i]), thread_index);
     }
+
+  /* Retain the same prefix in the owner cache as individual frees would. */
+  u32 cached =
+    clib_min (count, sfdp_num_sessions_cache_per_thread () - vec_len (ptd->session_freelist));
+  if (cached)
+    vec_add (ptd->session_freelist, ptd->expired_sessions, cached);
+  sfdp_session_pool_put (sfdp, ptd->expired_sessions + cached, count - cached);
+  ptd->n_sessions -= count;
 
   vlib_node_increment_counter (vm, node->node_index, SFDP_EXPIRE_ERROR_EXPIRED,
 			       vec_len (ptd->expired_sessions));

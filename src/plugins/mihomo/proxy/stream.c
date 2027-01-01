@@ -11,7 +11,7 @@ mihomo_stream_route (index_t index, mihomo_stream_route_t *route)
   if (pool_is_free_index (mihomo_main.outbounds, index))
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   mihomo_outbound_t *ob = mihomo_outbound_get (index);
-  *route = (mihomo_stream_route_t){};
+  *route = (mihomo_stream_route_t) {};
   if (ob->action == MIHOMO_ACTION_DIRECT)
     return 0;
   u32 binding = ob->dpo.dpoi_index;

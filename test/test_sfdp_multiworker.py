@@ -602,6 +602,14 @@ class TestSfdpKillTwoWorkers(VppTestCase):
         remaining = self._sessions()
         self.assertEqual(len(remaining), 0)
 
+        # Small tables retain at most one spare per worker after a batch free.
+        status = self.vapi.sfdp_status()
+        cached = [t.session_in_freelist for t in status.per_thread_data]
+        self.assertTrue(all(n <= 1 for n in cached), cached)
+        self.assertEqual(
+            status.session_global_free + sum(cached), status.session_capacity
+        )
+
     def test_kill_individual_sessions_on_different_workers(self):
         """Killing sessions individually works regardless of owning worker
 

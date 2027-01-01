@@ -356,6 +356,8 @@ sfdp_lookup_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   vlib_buffer_t *to_sp_bufs[VLIB_FRAME_SIZE];
   u32 local_flow_indices[VLIB_FRAME_SIZE];
   u32 created_session_indices[VLIB_FRAME_SIZE], n_created = 0;
+  bool borrowed = false;
+  bool batch = vlib_num_workers () > 1;
   SFDP_SESSION_IP46_KEYS_TYPE (VLIB_FRAME_SIZE) keys;
 
   sfdp_session_ip4_key_t *k4 = keys.keys4;
@@ -436,9 +438,13 @@ sfdp_lookup_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		lv[0] = (u64) SFDP_SP_NODE_IP6_PRE_FILTERED << 32 | SFDP_LV_TO_SP;
 		goto next_pkt6;
 	      }
-	    rv = sfdp_create_session_v6 (sfdp, ptd, tenant, tenant_idx,
-					 thread_index, time_now, k6, h, lv,
-					 scope_index);
+	    if (batch && n_created && !vec_len (ptd->session_freelist))
+	      {
+		batch = sfdp_session_cache_refill (sfdp, ptd, n_left);
+		borrowed |= batch;
+	      }
+	    rv = sfdp_create_session_v6 (sfdp, ptd, tenant, tenant_idx, thread_index, time_now, k6,
+					 h, lv, scope_index);
 	    if (PREDICT_FALSE (rv == 1))
 	      {
 		vlib_node_increment_counter (
@@ -504,9 +510,13 @@ sfdp_lookup_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		lv[0] = (u64) SFDP_SP_NODE_IP4_PRE_FILTERED << 32 | SFDP_LV_TO_SP;
 		goto next_pkt4;
 	      }
-	    rv = sfdp_create_session_v4 (sfdp, ptd, tenant, tenant_idx,
-					 thread_index, time_now, k4, h, lv,
-					 scope_index);
+	    if (batch && n_created && !vec_len (ptd->session_freelist))
+	      {
+		batch = sfdp_session_cache_refill (sfdp, ptd, n_left);
+		borrowed |= batch;
+	      }
+	    rv = sfdp_create_session_v4 (sfdp, ptd, tenant, tenant_idx, thread_index, time_now, k4,
+					 h, lv, scope_index);
 	    if (PREDICT_FALSE (rv == 1))
 	      {
 		vlib_node_increment_counter (
@@ -546,6 +556,12 @@ sfdp_lookup_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	len += 1;
 	l4o += 1;
       }
+
+  if (borrowed && vec_len (ptd->session_freelist))
+    {
+      sfdp_session_pool_put (sfdp, ptd->session_freelist, vec_len (ptd->session_freelist));
+      vec_reset_length (ptd->session_freelist);
+    }
 
   // Notify created sessions
   if (n_created)

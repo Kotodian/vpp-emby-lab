@@ -19,6 +19,12 @@ add_vpp_plugin(mihomo
   mihomo.c
   mihomo_api.c
   probe.c
+  proxy/session.c
+  proxy/pair.c
+  proxy/dialer.c
+  proxy/stream.c
+  proxy/sniff/sniff.c
+  proxy/sniff/parse.c
   cli.c
   policy/group.c
   policy/outbound.c
@@ -39,4 +45,15 @@ add_vpp_plugin(mihomo
   API_FILES
   mihomo.api
   mihomo_probe.api
+  proxy/mihomo_dialer.api
+  proxy/sniff/mihomo_sniff.api
 )
+
+# Explicit test target only. Keep the mock out of builds and packages.
+add_library(mihomo_session_unittest_plugin MODULE EXCLUDE_FROM_ALL proxy/test/outbound.c)
+add_dependencies(mihomo_session_unittest_plugin vpp_version_h api_headers)
+target_compile_options(mihomo_session_unittest_plugin PRIVATE
+  ${VPP_DEFAULT_MARCH_FLAGS} -fvisibility=hidden)
+set_target_properties(mihomo_session_unittest_plugin PROPERTIES
+  PREFIX ""
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/vpp_plugins)

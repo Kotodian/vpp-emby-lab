@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the IPv4 DNS resolver against a local packet-generator peer with DPDK no-pci.
 
-ninja -C build-root/build-m121a mihomo_dns_test_plugin
+ninja -C <build-dir> mihomo_dns_test_plugin
 PYTHONPATH=src/vpp-api/python python3 src/plugins/mihomo_dns/test_resolver.py \
-    build-root/build-m121a [--workers 2]
+    <build-dir> [--workers 2]
 """
 
 import argparse

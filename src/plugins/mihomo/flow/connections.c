@@ -54,6 +54,7 @@ mihomo_connections_init (u32 capacity)
       clib_bitmap_alloc (w->words, vec_len (w->active));
       clib_interrupt_init (&w->requests, REQUEST_LIMIT);
       w->last = -1;
+      w->sweep = INDEX_INVALID;
     }
 }
 
@@ -72,12 +73,14 @@ connection_tenant (u32 table_id)
 static sfdp_session_t *
 connection_at (u32 index, const request_t *r)
 {
-  mihomo_flow_binding_t *b = mihomo_main.bindings + index;
+  mihomo_flow_binding_t *b = &mihomo_flow (index)->binding;
   if (b->outbound == INDEX_INVALID && !b->sniff_slot && !mihomo_fakeip_bound (index))
     return 0;
   sfdp_session_t *session = sfdp_session_at_index_no_check (index);
   ASSERT (session->owning_thread_index == vlib_get_thread_index ());
-  if (session->tenant_idx != r->tenant || session->type != SFDP_SESSION_TYPE_IP4 ||
+  if (session->tenant_idx != r->tenant ||
+      mihomo_session (session)->generation != mihomo_generation (r->tenant) ||
+      session->type != SFDP_SESSION_TYPE_IP4 ||
       session->keys[SFDP_SESSION_KEY_PRIMARY].key4.context_id != r->table)
     return 0;
   return session;
@@ -109,8 +112,8 @@ encode_connection (u32 index, f64 now, vl_api_mihomo_connection_t *out)
   out->download = traffic_bytes (ctr, 2 * index + 1);
   clib_memset (out->host, 0, sizeof (out->host));
   if (mihomo_fakeip_bound (index))
-    mihomo_main.fakeip_held_name (mihomo_fakeip_bindings[index].handle, (char *) out->host);
-  index_t leaf = mihomo_main.bindings[index].outbound;
+    mihomo_main.dns->held_name (mihomo_flow (index)->fakeip.handle, (char *) out->host);
+  index_t leaf = mihomo_flow (index)->binding.outbound;
   clib_memset (out->outbound, 0, sizeof (out->outbound));
   if (leaf != INDEX_INVALID)
     {
@@ -151,7 +154,7 @@ reply (request_t *mp)
   u32 next = mp->count == PAGE_SIZE_MAX ? mp->indices[mp->order[mp->count - 1]] + 1 : 0;
   u32 tenant = connection_tenant (mp->table);
   REPLY_MACRO3_END (VL_API_MIHOMO_CONNECTIONS_GET_REPLY, mp->count * sizeof (mp->rows[0]), ({
-		      rmp->next_cursor = next < vec_len (mihomo_main.bindings) ? next : 0;
+		      rmp->next_cursor = next < sfdp_num_sessions () ? next : 0;
 		      rmp->upload_total =
 			tenant == mp->tenant ? traffic_bytes (&mihomo_main.traffic, 2 * tenant) : 0;
 		      rmp->download_total = tenant == mp->tenant ?
@@ -178,21 +181,28 @@ dispatch (request_t *r, u32 owner)
 static bool
 walk (mihomo_connection_owner_t *w, request_t *r, f64 now)
 {
+  /* A withdrawal needs just the owner cursor, without an API response page. */
+  u32 *scan = r ? &r->scan : &w->sweep;
   u32 budget = VLIB_FRAME_SIZE;
-  uword word = clib_bitmap_next_set (w->words, r->scan / uword_bits);
+  uword word = clib_bitmap_next_set (w->words, *scan / uword_bits);
   while (word != ~0UL)
     {
       uword bits = w->active[word];
-      if (word == r->scan / uword_bits)
-	bits &= ~((uword) 0) << (r->scan % uword_bits);
+      if (word == *scan / uword_bits)
+	bits &= ~((uword) 0) << (*scan % uword_bits);
       uword bit;
       foreach_set_bit_index (bit, bits)
 	{
 	  u32 index = word * uword_bits + bit;
-	  if (r->count == PAGE_SIZE_MAX && index >= r->indices[r->order[PAGE_SIZE_MAX - 1]])
+	  if (r && r->count == PAGE_SIZE_MAX && index >= r->indices[r->order[PAGE_SIZE_MAX - 1]])
 	    return true;
-	  sfdp_session_t *s = connection_at (index, r);
-	  if (s)
+	  sfdp_session_t *s = sfdp_session_at_index_no_check (index);
+	  if (!r)
+	    {
+	      if (mihomo_session (s)->generation != mihomo_generation (s->tenant_idx))
+		sfdp_expire_owned_session (index);
+	    }
+	  else if (connection_at (index, r))
 	    {
 	      if (r->op == LIST)
 		merge_row (r, index, now);
@@ -201,7 +211,7 @@ walk (mihomo_connection_owner_t *w, request_t *r, f64 now)
 	    }
 	  if (!--budget)
 	    {
-	      r->scan = index + 1;
+	      *scan = index + 1;
 	      return false;
 	    }
 	}
@@ -248,6 +258,20 @@ service (vlib_main_t *vm, mihomo_connection_owner_t *w, request_t *r)
   busy &= ~(1u << (r - requests));
 }
 
+/* A service change runs under the worker barrier. Coalesce withdrawals
+   and let each owner expire only its retired Mihomo flows, one frame at a time. */
+void
+mihomo_connections_drain (void)
+{
+  mihomo_connection_owner_t *w;
+  vec_foreach (w, mihomo_connection_owners)
+    {
+      w->sweep = 0;
+      vlib_node_set_interrupt_pending (vlib_get_main_by_index (w - mihomo_connection_owners),
+				       connections_node.index);
+    }
+}
+
 VLIB_NODE_FN (connections_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
@@ -261,7 +285,9 @@ VLIB_NODE_FN (connections_node)
       processed++;
     }
   w->last = id;
-  if (id >= 0 || start >= 0)
+  if (w->sweep != INDEX_INVALID && walk (w, 0, 0))
+    w->sweep = INDEX_INVALID;
+  if (id >= 0 || start >= 0 || w->sweep != INDEX_INVALID)
     vlib_node_set_interrupt_pending (vm, node->node_index);
   return processed;
 }

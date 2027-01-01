@@ -31,8 +31,8 @@ table_bind (ip4_main_t *im, uword opaque, u32 sw_if_index, u32 fib, u32 old)
 
 /* The mapping plugin serializes pool changes under the worker barrier and
    drains references before removing the aggregate. DPO indices are FIB indices. */
-__clib_export int
-mihomo_fakeip_route (bool add, u32 table_id, ip4_address_t base, u8 len)
+int
+mihomo_fakeip_route (bool add, u8 mapping_index, u32 table_id, ip4_address_t base, u8 len)
 {
   u32 fib = fib_table_find (FIB_PROTOCOL_IP4, table_id);
   if (!table_id || fib == ~0 || len < 15 || len > 29 ||
@@ -55,7 +55,7 @@ mihomo_fakeip_route (bool add, u32 table_id, ip4_address_t base, u8 len)
 	  return VNET_API_ERROR_RSRC_IN_USE;
 
       fib_table_lock (fib, FIB_PROTOCOL_IP4, mihomo_main.source);
-      *route = (mihomo_fakeip_route_t){ .base = base, .len = len };
+      *route = (mihomo_fakeip_route_t){ .base = base, .len = len, .mapping_index = mapping_index };
       mihomo_flow_configure_fib (fib, table_id);
       dpo_id_t dpo = DPO_INVALID;
       dpo_set (&dpo, mihomo_fakeip_type, DPO_PROTO_IP4, fib);
@@ -93,7 +93,7 @@ to_owner (vlib_buffer_t *b, u32 fib)
   b->flow_id = config->context_id;
   *mihomo_buffer (b) = (mihomo_buffer_opaque_t){
     .sfdp.tenant_index = config->tenant_index,
-    .selected = fib,
+    .fib_index = fib,
     .source_type = mihomo_fakeip_type,
   };
 }

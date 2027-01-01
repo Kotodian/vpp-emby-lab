@@ -47,7 +47,8 @@ autoreply define mihomo_dns_upstream
 };
 
 /** TCP, DoT and DoH can select an existing IPv4 policy table or a
-    named group. Zero table and empty group use the default direct path. */
+    named group or static outbound. With a zero table, an empty group or
+    DIRECT selects the default direct path. */
 typedef mihomo_dns_endpoint
 {
   vl_api_mihomo_dns_transport_t transport;

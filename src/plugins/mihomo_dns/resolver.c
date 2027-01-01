@@ -11,12 +11,7 @@ static clib_error_t *
 mihomo_dns_init (vlib_main_t *vm)
 {
   dns_main_t *dm = &mihomo_dns_main;
-  dm->route = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_dns_route");
-  dm->stream_proto =
-    vlib_get_plugin_symbol ("mihomo_session_plugin.so", "mihomo_session_stream_proto");
-  dm->slot_done = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_slot_done");
-  dm->slots_flush = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_slots_flush");
-  dm->fakeip_route = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_fakeip_route");
+  dm->core = vlib_get_plugin_symbol ("mihomo_plugin.so", "mihomo_dns_core");
 
   bool http = vlib_get_plugin_symbol ("http_plugin.so", "vlib_plugin_registration");
   bool tls = vlib_get_plugin_symbol ("tlspicotls_plugin.so", "vlib_plugin_registration");
@@ -123,6 +118,30 @@ validate_endpoint (dns_endpoint_t *ep)
   return ep->path[0] == '/';
 }
 
+static int
+validate_route (dns_main_t *dm, dns_endpoint_t *ep)
+{
+  if (!ep->table_id && (!ep->group[0] || !strcmp ((const char *) ep->group, "DIRECT")))
+    return 0;
+  if (!dm->core || ep->transport < DNS_UPSTREAM_TCP || ep->transport > DNS_UPSTREAM_DOH)
+    return VNET_API_ERROR_UNSUPPORTED;
+  return dm->core->resolve (ep->table_id, ep->group, ep->server, ep->port, ep->hostname,
+			    &ep->route);
+}
+
+static void
+ref_routes (dns_resolver_t *resolvers, u8 changed, bool acquire)
+{
+  u32 id;
+  foreach_set_bit_index (id, changed)
+    {
+      dns_endpoint_t *ep;
+      vec_foreach (ep, resolvers[id].endpoints)
+	if (ep->route.type != DNS_ROUTE_DIRECT)
+	  mihomo_dns_main.core->ref (&ep->route, acquire);
+    }
+}
+
 static bool
 validate_resolver (dns_resolver_t *resolver, bool *datagrams)
 {
@@ -168,15 +187,11 @@ dns_configure_policy (dns_resolver_t *resolvers, u32 capacity, dns_policy_t *pol
 	return VNET_API_ERROR_INVALID_VALUE;
       dns_endpoint_t *ep;
       vec_foreach (ep, next->endpoints)
-	if (ep->table_id || ep->group[0])
-	  {
-	    if (!dm->route || !dm->stream_proto || ep->transport < DNS_UPSTREAM_TCP ||
-		ep->transport > DNS_UPSTREAM_DOH)
-	      return VNET_API_ERROR_UNSUPPORTED;
-	    int rv = dm->route (ep->table_id, ep->group, ep->server, ep->port, ep->hostname, 0);
-	    if (rv)
-	      return rv;
-	  }
+	{
+	  int rv = validate_route (dm, ep);
+	  if (rv)
+	    return rv;
+	}
       if (old->timeout_ms != next->timeout_ms || !vec_is_equal (old->endpoints, next->endpoints))
 	changed |= 1 << i;
     }
@@ -201,6 +216,10 @@ dns_configure_policy (dns_resolver_t *resolvers, u32 capacity, dns_policy_t *pol
   int rv = dns_channels_configure (owners, resolvers, datagrams, changed);
   if (rv)
     goto done;
+  /* A FIB may move between resolvers while DNS holds its last lock. */
+  ref_routes (resolvers, changed, true);
+  if (dm->core)
+    dm->core->slots_flush (changed);
   dns_intercept_flush (changed);
   for (u32 i = 0; i < clib_max (dm->owners, owners); i++)
     {
@@ -218,6 +237,7 @@ dns_configure_policy (dns_resolver_t *resolvers, u32 capacity, dns_policy_t *pol
       else if (!w->by_id)
 	w->by_id = hash_create (w->capacity, sizeof (uword));
     }
+  ref_routes (dm->resolvers, changed, false);
   for (u32 i = 0; i < DNS_MAX_RESOLVERS; i++)
     if (changed & (1 << i))
       {

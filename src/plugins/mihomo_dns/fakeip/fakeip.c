@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <mihomo_dns/fakeip/fakeip.h>
+#include <mihomo_dns/mihomo_dns.h>
 #include <mihomo/policy/pattern.h>
 #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
 #include <vlibapi/api.h>
@@ -206,11 +206,13 @@ mihomo_fakeip_release (u64 handle)
     }
 }
 
-int
-mihomo_fakeip_hold (u32 table_id, ip4_address_t address, mihomo_fakeip_result_t *out)
+static int
+hold_mapping (u8 mapping_index, ip4_address_t address, mihomo_fakeip_result_t *out)
 {
-  mapping_t *m = find_mapping (table_id);
-  if (!m || !m->enabled || !out)
+  if (mapping_index >= ARRAY_LEN (mappings) || !out)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  mapping_t *m = &mappings[mapping_index];
+  if (!m->enabled)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   u32 index = clib_net_to_host_u32 (address.as_u32) - m->base - 4;
   if (index >= m->cfg.capacity)
@@ -237,6 +239,20 @@ mihomo_fakeip_hold (u32 table_id, ip4_address_t address, mihomo_fakeip_result_t 
       return 0;
     }
   return VNET_API_ERROR_NO_SUCH_ENTRY;
+}
+
+__clib_export const mihomo_dns_vft_t mihomo_dns_vft = {
+  .hold = hold_mapping,
+  .reserved = mihomo_fakeip_reserved,
+  .release = mihomo_fakeip_release,
+  .held_name = mihomo_fakeip_held_name,
+  .resolve_slot = mihomo_dns_resolve_slot,
+};
+
+int
+mihomo_fakeip_hold (u32 table_id, ip4_address_t address, mihomo_fakeip_result_t *out)
+{
+  return hold_mapping (mihomo_fakeip_mapping_index (table_id), address, out);
 }
 
 int
@@ -452,12 +468,20 @@ publish (mapping_t *m, u32 index, const char *name, u64 deadline)
   count (m, allocated);
 }
 
-int
-mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, u32 *ttl)
+u8
+mihomo_fakeip_mapping_index (u32 table_id)
 {
   mapping_t *m = find_mapping (table_id);
-  if (!m || !m->enabled || vlib_get_thread_index () != owner ())
+  return m && m->enabled ? m - mappings : (u8) ~0;
+}
+
+int
+mihomo_fakeip_allocate (u8 mapping_index, const char *name, ip4_address_t *address, u32 *ttl)
+{
+  if (mapping_index >= ARRAY_LEN (mappings) || !mappings[mapping_index].enabled ||
+      vlib_get_thread_index () != owner ())
     return VNET_API_ERROR_FEATURE_DISABLED;
+  mapping_t *m = &mappings[mapping_index];
   if (!name || !name[0] || strnlen (name, 254) == 254 || !address || !ttl)
     return VNET_API_ERROR_INVALID_VALUE;
   if (bypass (m, name))
@@ -535,8 +559,9 @@ configure (vl_api_mihomo_fakeip_config_t *mp)
 	  vlib_get_simple_counter (&unpins, m - mappings))
 	return VNET_API_ERROR_INSTANCE_IN_USE;
       addr.as_u32 = clib_host_to_net_u32 (m->base);
-      int rv = mihomo_dns_main.fakeip_route ?
-		 mihomo_dns_main.fakeip_route (false, cfg->table_id, addr, m->cfg.prefix_len) :
+      int rv = mihomo_dns_main.core ?
+		 mihomo_dns_main.core->fakeip_route (false, m - mappings, cfg->table_id, addr,
+						     m->cfg.prefix_len) :
 		 0;
       if (rv)
 	return rv;
@@ -579,20 +604,23 @@ configure (vl_api_mihomo_fakeip_config_t *mp)
   if (!m || total > (1u << 18))
     return VNET_API_ERROR_LIMIT_EXCEEDED;
   bool replace = m->enabled && (m->base != base || m->cfg.prefix_len != cfg->prefix_len);
-  if (mihomo_dns_main.fakeip_route && (!m->enabled || replace))
+  if (mihomo_dns_main.core && (!m->enabled || replace))
     {
       ip4_address_t old = { .as_u32 = clib_host_to_net_u32 (m->base) };
       if (replace)
 	{
-	  int rv = mihomo_dns_main.fakeip_route (false, cfg->table_id, old, m->cfg.prefix_len);
+	  int rv = mihomo_dns_main.core->fakeip_route (false, m - mappings, cfg->table_id, old,
+						       m->cfg.prefix_len);
 	  if (rv)
 	    return rv;
 	}
-      int rv = mihomo_dns_main.fakeip_route (true, cfg->table_id, addr, cfg->prefix_len);
+      int rv = mihomo_dns_main.core->fakeip_route (true, m - mappings, cfg->table_id, addr,
+						   cfg->prefix_len);
       if (rv)
 	{
 	  if (replace)
-	    mihomo_dns_main.fakeip_route (true, cfg->table_id, old, m->cfg.prefix_len);
+	    mihomo_dns_main.core->fakeip_route (true, m - mappings, cfg->table_id, old,
+						m->cfg.prefix_len);
 	  return rv;
 	}
     }
@@ -629,6 +657,14 @@ vl_api_mihomo_fakeip_config_t_handler (vl_api_mihomo_fakeip_config_t *mp)
 {
   vl_api_mihomo_fakeip_config_reply_t *rmp;
   int rv = configure (mp);
+  if (!rv)
+    {
+      u8 index = mihomo_fakeip_mapping_index (mp->pool.table_id);
+      dns_intercept_t *cfg;
+      vec_foreach (cfg, mihomo_dns_main.interfaces)
+	if (cfg->enabled && cfg->fakeip && cfg->table_id == mp->pool.table_id)
+	  cfg->mapping_index = index;
+    }
   REPLY_MACRO_END (VL_API_MIHOMO_FAKEIP_CONFIG_REPLY);
 }
 

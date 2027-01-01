@@ -193,6 +193,19 @@ dns_flush (dns_worker_t *worker, u8 changed)
     worker->next_upstream[i] = 0;
 }
 
+/* Notify every consumer on the owner before releasing or reusing the slot. */
+static void
+notify_waiters (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address, u32 ttl, u8 rcode)
+{
+  u32 thread = worker - mihomo_dns_main.workers;
+  u32 slot = entry - worker->entries;
+  if (mihomo_dns_main.core)
+    mihomo_dns_main.core->slot_done (
+      thread, slot, ttl && ttl <= 0x7fffffff && !rcode ? address : (ip4_address_t){});
+  if (thread == dns_owner_thread (0))
+    dns_intercept_finish (slot, address, ttl, rcode);
+}
+
 void
 dns_expire_entry (dns_worker_t *worker, dns_entry_t *entry)
 {
@@ -200,7 +213,7 @@ dns_expire_entry (dns_worker_t *worker, dns_entry_t *entry)
     {
       if (!finish_request (worker, entry, true, true))
 	return;
-      dns_intercept_finish (worker, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE);
+      notify_waiters (worker, entry, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE);
       dns_count (worker, timeouts);
     }
   else
@@ -257,7 +270,7 @@ dns_complete (vlib_main_t *vm, dns_worker_t *worker, dns_entry_t *entry, ip4_add
 {
   if (!finish_request (worker, entry, retry, retry || rcode || !address.as_u32))
     return;
-  dns_intercept_finish (worker, entry, address, ttl, retry ? DNS_RCODE_SERVER_FAILURE : rcode);
+  notify_waiters (worker, entry, address, ttl, retry ? DNS_RCODE_SERVER_FAILURE : rcode);
   if (!ttl || ttl > 0x7fffffff)
     {
       dns_count (worker, failed);

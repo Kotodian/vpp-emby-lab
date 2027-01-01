@@ -3,7 +3,7 @@
 #ifndef included_mihomo_forward_h
 #define included_mihomo_forward_h
 
-#include <mihomo/mihomo.h>
+#include <mihomo/flow/session.h>
 #include <vnet/sfdp/common.h>
 #include <vnet/ip/ip4_inlines.h>
 #include <vnet/tcp/tcp_packet.h>
@@ -27,19 +27,27 @@ typedef enum
 typedef struct
 {
   sfdp_buffer_opaque_t sfdp;
-  index_t selected;
+  union
+  {
+    index_t group_index;
+    index_t fib_index;
+    index_t outbound_index;
+  };
   clib_thread_index_t ingress_thread;
   dpo_type_t source_type;
 } __attribute__ ((may_alias)) mihomo_buffer_opaque_t;
 
+STATIC_ASSERT_OFFSET_OF (mihomo_buffer_opaque_t, outbound_index, 16);
+STATIC_ASSERT (STRUCT_OFFSET_OF (vnet_buffer_opaque_t, ip.adj_index[VLIB_TX]) + sizeof (u32) <=
+		 STRUCT_OFFSET_OF (vnet_buffer_opaque_t, unused) +
+		   STRUCT_OFFSET_OF (mihomo_buffer_opaque_t, outbound_index),
+	       "Rule DPO overwrites selected outbound");
 STATIC_ASSERT (sizeof (mihomo_buffer_opaque_t) <= VNET_BUFFER_OPAQUE_SIZE,
 	       "Mihomo metadata exceeds VNET buffer opaque space");
 
-static_always_inline mihomo_buffer_opaque_t *
-mihomo_buffer (vlib_buffer_t *b)
-{
-  return vnet_buffer_get_opaque (b);
-}
+#define mihomo_buffer(b)                                                                           \
+  ((mihomo_buffer_opaque_t *) ((u8 *) (b)->opaque +                                                \
+			       STRUCT_OFFSET_OF (vnet_buffer_opaque_t, unused)))
 
 typedef struct
 {
@@ -127,7 +135,7 @@ mihomo_forward_outbound (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer
 			 index_t outbound)
 {
   mihomo_trace (vm, node, b, index, outbound);
-  const dpo_id_t *next = mihomo_main.bindings[index].sniff_slot ?
+  const dpo_id_t *next = mihomo_flow (index)->binding.sniff_slot ?
 			   &mihomo_main.sniff_dpo :
 			   &mihomo_outbound_get (outbound)->dpo;
   /* SFDP and ip share the primary buffer opaque union. */

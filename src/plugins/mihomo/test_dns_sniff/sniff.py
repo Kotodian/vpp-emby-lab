@@ -10,7 +10,9 @@ from unittest.mock import patch
 
 from lab import instance
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "mihomo_vless/test/xray"))
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / "mihomo_outbound/vless/test/xray")
+)
 import endpoint
 import policy
 from run import Bridges, Client, drain, peer

@@ -60,7 +60,13 @@ def check_intercept(client, root, workers, probe):
     assert pool(base="198.18.0.1") < 0
     for invalid in ("bad..test", "bad*.test", "*bad", "time.**.com"):
         assert pool(patterns=[invalid]) < 0
+    # Bind before publication, then reuse the original pool index for another table.
+    assert intercept() == 0
     assert pool(base="198.19.0.0") == pool() == 0
+    assert pool(enable=False) == 0
+    assert pool(table_id=102, base="198.19.0.0") == 0
+    assert pool() == 0
+    assert pool(enable=False, table_id=102) == 0
     assert api.mihomo_fakeip_dump()[0].filter.pattern == "+.real.test"
     assert intercept() == 0
     assert api.mihomo_dns_intercept_dump()[0].sw_if_index == index

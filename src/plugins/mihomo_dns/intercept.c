@@ -27,8 +27,8 @@ static waiter_t *waiters;
 static u16 heads[DNS_MAX_CAPACITY], ready;
 #define MAX_WAITERS 1024
 
-static void
-finish_list (u32 slot, ip4_address_t address, u32 ttl, u8 rcode)
+void
+dns_intercept_finish (u32 slot, ip4_address_t address, u32 ttl, u8 rcode)
 {
   u16 link = heads[slot];
   if (!link)
@@ -49,26 +49,13 @@ finish_list (u32 slot, ip4_address_t address, u32 ttl, u8 rcode)
 }
 
 void
-dns_intercept_finish (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address, u32 ttl,
-		      u8 rcode)
-{
-  if (mihomo_dns_main.slot_done)
-    mihomo_dns_main.slot_done (worker - mihomo_dns_main.workers, entry - worker->entries,
-			       ttl && ttl <= 0x7fffffff && !rcode ? address : (ip4_address_t){});
-  if (worker == &mihomo_dns_main.workers[dns_owner_thread (0)])
-    finish_list (entry - worker->entries, address, ttl, rcode);
-}
-
-void
 dns_intercept_flush (u8 changed)
 {
-  if (mihomo_dns_main.slots_flush)
-    mihomo_dns_main.slots_flush (changed);
   if (!pool_elts (waiters))
     return;
   for (u32 i = 0; i < ARRAY_LEN (heads); i++)
     if (heads[i] && (changed & (1 << waiters[heads[i] - 1].resolver_id)))
-      finish_list (i, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE);
+      dns_intercept_finish (i, (ip4_address_t){}, 0, DNS_RCODE_SERVER_FAILURE);
   for (u16 link = ready; link; link = waiters[link - 1].next)
     if (changed & (1 << waiters[link - 1].resolver_id))
       waiters[link - 1].rcode = DNS_RCODE_SERVER_FAILURE;
@@ -85,7 +72,7 @@ binding (vlib_buffer_t *b)
   dns_intercept_t *cfg = &mihomo_dns_main.interfaces[rx];
   const dns_intercept_t *saved = vnet_buffer_get_opaque (b);
   if (!cfg->enabled || cfg->table_id != saved->table_id || cfg->resolver_id != saved->resolver_id ||
-      cfg->fakeip != saved->fakeip)
+      cfg->fakeip != saved->fakeip || cfg->mapping_index != saved->mapping_index)
     return 0;
   return cfg;
 }
@@ -326,7 +313,8 @@ VLIB_NODE_FN (query_node)
 	  int rv = 0;
 	  if (type == DNS_TYPE_A)
 	    {
-	      rv = cfg->fakeip ? mihomo_fakeip_allocate (cfg->table_id, name, &address, &ttl) : 1;
+	      rv =
+		cfg->fakeip ? mihomo_fakeip_allocate (cfg->mapping_index, name, &address, &ttl) : 1;
 	      key.resolver_id = cfg->resolver_id;
 	      if (rv > 0 && resolve (vm, bi, &key, &address, &ttl, &rv))
 		continue;
@@ -443,7 +431,11 @@ dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, b
   if (cfg->enabled)
     cancel_interface (sw_if_index);
   *cfg = (dns_intercept_t){
-    .table_id = table_id, .resolver_id = resolver_id, .fakeip = fakeip, .enabled = enable
+    .table_id = table_id,
+    .resolver_id = resolver_id,
+    .fakeip = fakeip,
+    .enabled = enable,
+    .mapping_index = fakeip && enable ? mihomo_fakeip_mapping_index (table_id) : (u8) ~0,
   };
   return 0;
 }

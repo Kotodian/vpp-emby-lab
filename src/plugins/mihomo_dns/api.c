@@ -38,25 +38,33 @@ valid_string (const u8 *s, u32 size)
 }
 
 static bool
+decode_endpoint (dns_endpoint_t *ep, const vl_api_ip4_address_t server,
+		 vl_api_mihomo_dns_transport_t transport, u16 port, const u8 *hostname,
+		 const u8 *path)
+{
+  if (!valid_string (hostname, sizeof (ep->hostname)) || !valid_string (path, sizeof (ep->path)))
+    return false;
+  ip4_address_decode (server, &ep->server);
+  ep->transport = (dns_transport_t) transport;
+  ep->port = port;
+  clib_memcpy (ep->hostname, hostname, sizeof (ep->hostname));
+  clib_memcpy (ep->path, path, sizeof (ep->path));
+  return true;
+}
+
+static bool
 add_endpoint (dns_resolver_t *resolver, const vl_api_mihomo_dns_endpoint_t *src, u32 timeout)
 {
   if (vec_len (resolver->endpoints) == DNS_MAX_UPSTREAMS ||
       (resolver->endpoints && resolver->timeout_ms != timeout) ||
-      !valid_string (src->hostname, sizeof (src->hostname)) ||
-      !valid_string (src->path, sizeof (src->path)) ||
       !valid_string (src->group, sizeof (src->group)) || (src->table_id && src->group[0]))
     return false;
   dns_endpoint_t *ep;
   vec_add2 (resolver->endpoints, ep, 1);
   resolver->timeout_ms = timeout;
-  ip4_address_decode (src->server, &ep->server);
-  ep->transport = (dns_transport_t) src->transport;
-  ep->port = src->port;
   ep->table_id = src->table_id;
   clib_memcpy (ep->group, src->group, sizeof (ep->group));
-  clib_memcpy (ep->hostname, src->hostname, sizeof (ep->hostname));
-  clib_memcpy (ep->path, src->path, sizeof (ep->path));
-  return true;
+  return decode_endpoint (ep, src->server, src->transport, src->port, src->hostname, src->path);
 }
 
 static void
@@ -245,11 +253,14 @@ static void
 vl_api_mihomo_dns_upstream_t_handler (vl_api_mihomo_dns_upstream_t *mp)
 {
   vl_api_mihomo_dns_upstream_reply_t *rmp;
-  vl_api_mihomo_dns_endpoint_t ep = { .transport = mp->transport, .port = mp->port };
-  clib_memcpy (ep.server, mp->server, sizeof (ep.server));
-  clib_memcpy (ep.hostname, mp->hostname, sizeof (ep.hostname));
-  clib_memcpy (ep.path, mp->path, sizeof (ep.path));
-  int rv = configure_upstreams (&ep, 1, mp->capacity, mp->timeout_ms);
+  dns_resolver_t groups[DNS_MAX_RESOLVERS] = {};
+  groups[0].timeout_ms = mp->timeout_ms;
+  vec_validate (groups[0].endpoints, 0);
+  int rv = VNET_API_ERROR_INVALID_VALUE;
+  if (decode_endpoint (groups[0].endpoints, mp->server, mp->transport, mp->port, mp->hostname,
+		       mp->path))
+    rv = dns_configure (groups, mp->capacity);
+  vec_free (groups[0].endpoints);
   REPLY_MACRO_END (VL_API_MIHOMO_DNS_UPSTREAM_REPLY);
 }
 

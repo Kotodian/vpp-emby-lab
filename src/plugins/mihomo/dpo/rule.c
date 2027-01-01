@@ -55,11 +55,11 @@ last_stage (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b)
   id &= ~MIHOMO_RULE_RESUME;
   /* After aggregate withdrawal a cached answer can still hit MATCH.
      SFDP already validated the lease on the resume arc. */
-  if (!resume && mihomo_main.fakeip_reserved)
+  if (!resume && mihomo_main.dns)
     {
       ip4_header_t *ip = vlib_buffer_get_current (b);
       if (PREDICT_FALSE (
-	    mihomo_main.fakeip_reserved (mihomo_rule_get (id)->key.table_id, ip->dst_address)))
+	    mihomo_main.dns->reserved (mihomo_rule_get (id)->key.table_id, ip->dst_address)))
 	{
 	  b->error = node->errors[0];
 	  return 0;

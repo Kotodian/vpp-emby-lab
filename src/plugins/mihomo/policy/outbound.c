@@ -2,6 +2,7 @@
 
 #include <mihomo/mihomo.h>
 #include <mihomo/policy/domain.h>
+#include <mihomo_dns/route.h>
 #include <mihomo/dpo/forward.h>
 #include <vnet/fib/ip4_fib.h>
 #include <arpa/inet.h>
@@ -43,9 +44,9 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action)
 					LOOKUP_TABLE_FROM_CONFIG, &parent);
   else if (action == MIHOMO_ACTION_REJECT)
     dpo_copy (&parent, drop_dpo_get (DPO_PROTO_IP4));
-  else if (action == MIHOMO_ACTION_SESSION && mm->session_get_dpo)
+  else if (action == MIHOMO_ACTION_SESSION)
     {
-      int rv = mm->session_get_dpo (&parent, name);
+      int rv = mihomo_session_get_dpo_by_name (&parent, name);
       if (rv)
 	return rv;
     }
@@ -72,52 +73,119 @@ mihomo_outbound_add_del (bool is_add, const u8 *name, u8 action)
   return 0;
 }
 
-/* Resolve on the connect thread, after any intervening group replacement.
-   Configuration checks never advance a load-balancer cursor. A zero
-   outbound on success selects the native Session TCP path. */
-__clib_export int
-mihomo_dns_route (u32 table_id, const u8 *name, ip4_address_t address, u16 port,
-		  const char *hostname, u32 *outbound)
+static index_t
+dns_policy_group (const dns_route_t *route, ip4_address_t address, u16 port, const char *hostname)
 {
-  index_t group;
-  if (table_id)
+  domain_policy_t *policy = domain_policy_get (route->index);
+  index_t rule;
+  if (policy)
     {
-      u32 fib = fib_table_find (FIB_PROTOCOL_IP4, table_id);
-      if (fib == INDEX_INVALID)
-	return VNET_API_ERROR_NO_SUCH_FIB;
-      domain_policy_t *policy = domain_policy_get (fib);
-      index_t rule;
-      if (policy)
-	{
-	  ip4_address_t literal;
-	  const char *host =
-	    hostname[0] && inet_pton (AF_INET, hostname, &literal) != 1 ? hostname : 0;
-	  rule = domain_rule (policy, domain_evaluate_tcp (policy, address, port, host));
-	}
-      else
-	{
-	  u32 lb = ip4_fib_forwarding_lookup (fib, &address);
-	  const dpo_id_t *dpo = load_balance_get_bucket (lb, 0);
-	  rule = dpo->dpoi_type == mihomo_main.rule_type ? dpo->dpoi_index : INDEX_INVALID;
-	}
-      if (rule == INDEX_INVALID)
-	return VNET_API_ERROR_NO_SUCH_ENTRY;
-      group = mihomo_rule_next (rule)->dpoi_index;
+      const char *host = route->use_hostname ? hostname : 0;
+      rule = domain_rule (policy, domain_evaluate_tcp (policy, address, port, host));
     }
   else
     {
-      int rv = domain_target_group (name, &group);
-      if (rv)
-	return rv;
+      u32 lb = ip4_fib_forwarding_lookup (route->index, &address);
+      const dpo_id_t *dpo = load_balance_get_bucket (lb, 0);
+      rule = dpo->dpoi_type == mihomo_main.rule_type ? dpo->dpoi_index : INDEX_INVALID;
     }
-  if (!outbound)
-    return 0;
-  index_t selected = mihomo_group_pick (group, address, true, false);
-  if (selected == INDEX_INVALID)
-    return VNET_API_ERROR_NO_SUCH_ENTRY;
-  mihomo_outbound_t *ob = mihomo_outbound_get (selected);
-  if (ob->action == MIHOMO_ACTION_REJECT)
-    return VNET_API_ERROR_INVALID_VALUE;
-  *outbound = ob->action == MIHOMO_ACTION_DIRECT ? 0 : ob->dpo.dpoi_index;
-  return 0;
+  return rule == INDEX_INVALID ? INDEX_INVALID : mihomo_rule_next (rule)->dpoi_index;
 }
+
+/* Validation must neither advance a load-balancer cursor nor acquire references. */
+static int
+dns_route_resolve (u32 table_id, const u8 *name, ip4_address_t address, u16 port,
+		   const char *hostname, dns_route_t *route)
+{
+  if (table_id)
+    {
+      route->type = DNS_ROUTE_POLICY;
+      route->index = fib_table_find (FIB_PROTOCOL_IP4, table_id);
+      if (route->index == INDEX_INVALID)
+	return VNET_API_ERROR_NO_SUCH_FIB;
+      ip4_address_t literal;
+      route->use_hostname = hostname[0] && inet_pton (AF_INET, hostname, &literal) != 1;
+      return dns_policy_group (route, address, port, hostname) == INDEX_INVALID ?
+	       VNET_API_ERROR_NO_SUCH_ENTRY :
+	       0;
+    }
+  route->index = mihomo_group_by_name (name);
+  if (route->index != INDEX_INVALID)
+    {
+      route->type = DNS_ROUTE_GROUP;
+      return mihomo_group_get (route->index)->selected == INDEX_INVALID ?
+	       VNET_API_ERROR_NO_SUCH_ENTRY :
+	       0;
+    }
+  uword *leaf = hash_get_mem (mihomo_main.outbound_by_name, name);
+  if (!leaf)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  route->type = DNS_ROUTE_OUTBOUND;
+  route->index = *leaf;
+  mihomo_stream_route_t stream;
+  return mihomo_stream_route (route->index, &stream);
+}
+
+static void
+dns_route_ref (const dns_route_t *route, bool acquire)
+{
+  index_t index = route->index;
+  switch (route->type)
+    {
+    case DNS_ROUTE_POLICY:
+      if (acquire)
+	fib_table_lock (index, FIB_PROTOCOL_IP4, mihomo_main.source);
+      else
+	fib_table_unlock (index, FIB_PROTOCOL_IP4, mihomo_main.source);
+      break;
+    case DNS_ROUTE_GROUP:
+      if (acquire)
+	mihomo_group_get (index)->locks++;
+      else
+	mihomo_dialer_group_unlock (index);
+      break;
+    case DNS_ROUTE_OUTBOUND:
+      mihomo_stream_ref (index, acquire);
+      break;
+    case DNS_ROUTE_DIRECT:
+      break;
+    }
+}
+
+static int
+dns_route_select (const dns_route_t *route, ip4_address_t address, u16 port, const char *hostname,
+		  mihomo_stream_route_t *stream)
+{
+  index_t index = route->index;
+  if (route->type == DNS_ROUTE_POLICY)
+    index = dns_policy_group (route, address, port, hostname);
+  if (route->type != DNS_ROUTE_OUTBOUND && index != INDEX_INVALID)
+    index = mihomo_group_pick (index, address, true, false);
+  if (index == INDEX_INVALID)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  return mihomo_stream_route (index, stream);
+}
+
+static void
+mihomo_dns_slot_done (u32 thread, u32 slot, ip4_address_t address)
+{
+  mihomo_fakeip_slot_done (thread, slot, address);
+  mihomo_probe_dns_done (thread, slot, address);
+}
+
+static void
+mihomo_dns_slots_flush (u8 changed)
+{
+  mihomo_fakeip_slots_flush (changed);
+  if (changed & 1)
+    mihomo_probe_dns_done (INDEX_INVALID, INDEX_INVALID, (ip4_address_t){});
+}
+
+__clib_export const mihomo_dns_core_t mihomo_dns_core = {
+  .resolve = dns_route_resolve,
+  .ref = dns_route_ref,
+  .select = dns_route_select,
+  .slot_done = mihomo_dns_slot_done,
+  .slots_flush = mihomo_dns_slots_flush,
+  .fakeip_route = mihomo_fakeip_route,
+};

@@ -199,5 +199,5 @@ def check_logic(api, workers, capacity):
 if __name__ == "__main__":
     main(
         check_logic,
-        "plugin mihomo_dns_plugin.so { enable } plugin mihomo_session_plugin.so { enable }",
+        "plugin mihomo_dns_plugin.so { enable }",
     )

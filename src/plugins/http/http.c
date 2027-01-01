@@ -1235,7 +1235,12 @@ http_connect_connection (session_endpoint_cfg_t *sep)
 
   clib_memset (cargs, 0, sizeof (*cargs));
   clib_memcpy (&cargs->sep_ext, sep, sizeof (session_endpoint_cfg_t));
-  cargs->sep.transport_proto = TRANSPORT_PROTO_TCP;
+  transport_endpt_ext_cfg_t *lower =
+    session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_STREAM);
+  if (lower && !transport_valid_stream_cfg (lower))
+    return SESSION_E_INVALID;
+  /* Crypto below selects TLS, which consumes the same stream extension. */
+  cargs->sep.transport_proto = lower ? lower->stream.protocol : TRANSPORT_PROTO_TCP;
   cargs->app_index = hm->app_index;
   app = application_get (app_wrk->app_index);
   cargs->sep_ext.ns_index = app->ns_index;

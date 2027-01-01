@@ -9,8 +9,7 @@
 #include <vnet/dpo/load_balance.h>
 #include <vlibapi/api_types.h>
 #include <mihomo/mihomo.api_types.h>
-#include <mihomo_dns/fakeip/fakeip.h>
-#include <mihomo_dns/resolve.h>
+#include <mihomo_dns/mihomo_dns.h>
 
 /* Internal action outside the legacy API enum. */
 #define MIHOMO_ACTION_SESSION 3
@@ -109,10 +108,9 @@ STATIC_ASSERT_SIZEOF (mihomo_flow_binding_t, 8);
 typedef struct
 {
   mihomo_fib_config_t *config_by_fib;
-  /* Each SFDP session owner writes its own outbound slot. */
-  mihomo_flow_binding_t *bindings;
+  u32 *tenant_generation;
+  u32 generation;
   dpo_id_t sniff_dpo;
-  bool (*sniff_enabled) (u16 port, ip4_address_t dst, const char *name);
   /* Keep lifecycle refs unnamed and private to avoid stats segment resets.
      SFDP owners update their own row. Read totals under the worker barrier. */
   vlib_simple_counter_main_t flow_refs;
@@ -127,14 +125,7 @@ typedef struct
   fib_source_t source;
   dpo_type_t group_type;
   dpo_type_t rule_type;
-  int (*session_get_dpo) (dpo_id_t *parent, const u8 *name);
-  bool (*session_mapped_udp) (u32 outbound);
-  void (*session_decided) (u32 index, int result, ip4_address_t dst);
-  typeof (mihomo_fakeip_reserved) *fakeip_reserved;
-  typeof (mihomo_fakeip_hold) *fakeip_hold;
-  typeof (mihomo_fakeip_release) *fakeip_release;
-  typeof (mihomo_fakeip_held_name) *fakeip_held_name;
-  typeof (mihomo_dns_resolve_slot) *dns_resolve_slot;
+  const mihomo_dns_vft_t *dns;
 } mihomo_main_t;
 
 extern mihomo_main_t mihomo_main;
@@ -175,6 +166,21 @@ mihomo_rule_next (index_t id)
   return &mihomo_rule_get (id)->next;
 }
 
+int mihomo_session_get_dpo_by_name (dpo_id_t *parent, const u8 *name);
+bool mihomo_session_mapped_udp (u32 outbound);
+void mihomo_session_decided (u32 index, int result, ip4_address_t dst);
+bool mihomo_sniff_enabled (u16 port, ip4_address_t dst, const char *name);
+int mihomo_sniff_prepare (void);
+int mihomo_sniff_decide (u32 index, const char *host, const char *destination, ip4_address_t *dst);
+ip4_address_t mihomo_fakeip_udp_target (u32 index, ip4_address_t dst);
+int mihomo_fakeip_flow_domain (u32 flow_index, char *name);
+int mihomo_dialer_group_lock (const char *name, u32 *index);
+const u8 *mihomo_dialer_group_name (u32 index);
+void mihomo_dialer_group_unlock (u32 index);
+int mihomo_dialer_group_pick (u32 index, ip4_address_t dst, bool traffic);
+int mihomo_fakeip_route (bool add, u8 mapping_index, u32 table_id, ip4_address_t base, u8 len);
+void mihomo_fakeip_slot_done (u32 thread, u32 slot, ip4_address_t address);
+void mihomo_fakeip_slots_flush (u8 changed);
 void mihomo_probe_dns_done (u32 thread, u32 slot, ip4_address_t address);
 void mihomo_group_dpo_init (void);
 void mihomo_rule_dpo_init (void);

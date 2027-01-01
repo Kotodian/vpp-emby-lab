@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Run from the VPP root with Scapy, OpenSSL and Xray-core as in mihomo_vless/test/xray.
+"""Run from the VPP root with Scapy, OpenSSL and Xray-core as in mihomo_outbound/vless/test/xray.
 
 PYTHONPATH=src/vpp-api/python python3 -B src/plugins/mihomo/test_dns_sniff/check.py \
     build-root/build-dsqa5 /path/to/mihomod /path/to/xray /path/to/work
 
 The VPP build must include acl, sfdp_services, dpdk, http, tlspicotls, mihomo,
-mihomo_dns, mihomo_session and mihomo_vless. All VPP traffic stays on PG.
+mihomo_dns and mihomo_outbound. All VPP traffic stays on PG.
 The Xray peer uses loopback only.
 """
 

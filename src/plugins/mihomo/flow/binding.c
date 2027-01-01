@@ -1,23 +1,22 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo/flow/fakeip.h>
+#include <mihomo/proxy/pair.h>
 #include <mihomo/flow/connections.h>
 #include <mihomo/policy/domain.h>
 #include <vnet/ip/ip.h>
 #include <vnet/sfdp/sfdp.h>
 #include <vnet/sfdp/service.h>
 
-/* The Session plugin owns its listener and a private direct connector.
+/* The proxy owns its listener and a private direct connector.
    Existing intercepted flows retain this graph edge across sniff disable. */
 __clib_export int
 mihomo_sniff_prepare (void)
 {
   if (dpo_id_is_valid (&mihomo_main.sniff_dpo))
     return 0;
-  if (!mihomo_main.sniff_enabled || !mihomo_main.session_get_dpo)
-    return VNET_API_ERROR_UNSUPPORTED;
   dpo_id_t parent = DPO_INVALID;
-  int rv = mihomo_main.session_get_dpo (&parent, (const u8 *) "");
+  int rv = mihomo_session_get_dpo_by_name (&parent, (const u8 *) "");
   if (rv)
     return rv;
   mihomo_flow_workers_init ();
@@ -52,11 +51,14 @@ mihomo_configure_tenant (u32 fib_index, u32 tenant_index)
       forward != (output | (1ULL << *l4)))
     return;
 
-  if (!mihomo_main.bindings)
+  if (!mihomo_connection_owners)
+    mihomo_connections_init (sfdp_num_sessions ());
+  if (!mihomo_generation (tenant_index))
     {
-      mihomo_flow_binding_t empty = { .outbound = INDEX_INVALID };
-      vec_validate_init_empty (mihomo_main.bindings, sfdp_num_sessions () - 1, empty);
-      mihomo_connections_init (sfdp_num_sessions ());
+      vec_validate (mihomo_main.tenant_generation, tenant_index);
+      if (!++mihomo_main.generation)
+	++mihomo_main.generation;
+      mihomo_main.tenant_generation[tenant_index] = mihomo_main.generation;
     }
   if (mihomo_fakeip_enabled (fib_index))
     mihomo_fakeip_prepare ();
@@ -87,11 +89,20 @@ mihomo_services_changed (u32 tenant_index)
   u32 fib_index = fib_table_find (FIB_PROTOCOL_IP4, tenant->tenant_id);
   if (fib_index < vec_len (mihomo_main.config_by_fib))
     mihomo_configure_tenant (fib_index, tenant_index);
+  if (mihomo_generation (tenant_index) &&
+      (fib_index >= vec_len (mihomo_main.config_by_fib) ||
+       mihomo_main.config_by_fib[fib_index].mode != MIHOMO_STATEFUL))
+    {
+      mihomo_main.tenant_generation[tenant_index] = 0;
+      mihomo_connections_drain ();
+    }
 }
 
 static void
 mihomo_deleted_tenant (u32 tenant_index)
 {
+  if (mihomo_generation (tenant_index))
+    mihomo_main.tenant_generation[tenant_index] = 0;
   if (mihomo_main.traffic.counters &&
       vlib_combined_counter_n_counters (&mihomo_main.traffic) > 2 * tenant_index + 1)
     {
@@ -107,28 +118,46 @@ mihomo_deleted_tenant (u32 tenant_index)
 SFDP_REGISTER_TENANT_SERVICES_CALLBACK (mihomo_services) = { .fun = mihomo_services_changed };
 SFDP_REGISTER_DELETED_TENANT_CALLBACK (mihomo_tenant) = { .fun = mihomo_deleted_tenant };
 
+/* Only a held lease makes the rest of the Fake-IP fields live. Reverse
+   lookups can still be testing the publication word on another worker. */
+static_always_inline void
+mihomo_flow_init (mihomo_session_opaque_t *flow, u32 generation)
+{
+  flow->binding = (mihomo_flow_binding_t){ .outbound = INDEX_INVALID };
+  flow->pair_index = 0;
+  flow->generation = generation;
+  flow->fakeip.handle = 0;
+  __atomic_store_n (&flow->fakeip.published, 0, __ATOMIC_RELEASE);
+}
+
 static u32
 mihomo_deleted_sessions (const u32 *indices, u32 count)
 {
-  if (!mihomo_main.bindings)
+  if (!mihomo_connection_owners)
     return count;
+  /* SFDP dispatches expiry on the owner. The owner bitmap also excludes
+     unbound sessions and sessions admitted by unrelated services. */
+  u32 owner = vlib_get_thread_index ();
+  uword *active = mihomo_connection_owners[owner].active;
   for (u32 i = 0; i < count; i++)
     {
-      sfdp_session_t *session = sfdp_session_at_index (indices[i]);
-      if (session->owning_thread_index != SFDP_UNBOUND_THREAD_INDEX)
-	mihomo_connection_set (session->owning_thread_index, indices[i], false);
-      mihomo_fakeip_cleanup (indices[i], session->owning_thread_index);
-      mihomo_flow_binding_t *binding = &mihomo_main.bindings[indices[i]];
-      if (binding->sniff_slot)
-	mihomo_sniff_unlink (indices[i], session->owning_thread_index);
-      binding->sniff_slot = 0;
-      index_t *slot = &binding->outbound;
-      if (*slot != INDEX_INVALID)
-	{
-	  vlib_decrement_simple_counter (&mihomo_main.flow_refs, session->owning_thread_index,
-					 *slot, 1);
-	  *slot = INDEX_INVALID;
-	}
+      if (i + 8 < count && clib_bitmap_get_no_check (active, indices[i + 8]))
+	clib_prefetch_store (mihomo_flow (indices[i + 8]));
+      u32 index = indices[i];
+      if (!mihomo_connection_set (owner, index, false))
+	continue;
+      ASSERT (sfdp_session_at_index (index)->owning_thread_index == owner);
+      mihomo_session_opaque_t *flow = mihomo_flow (index);
+      if (flow->pair_index)
+	pair_detach (flow->pair_index);
+      if (flow->fakeip.handle)
+	mihomo_fakeip_cleanup (index, owner);
+      if (flow->binding.sniff_slot)
+	mihomo_sniff_unlink (index, owner);
+      if (flow->binding.outbound != INDEX_INVALID)
+	vlib_decrement_simple_counter (&mihomo_main.flow_refs, owner, flow->binding.outbound, 1);
+      flow->binding = (mihomo_flow_binding_t){ .outbound = INDEX_INVALID };
+      flow->generation = 0;
     }
   return count;
 }
@@ -155,16 +184,23 @@ VLIB_NODE_FN (mihomo_output_node)
       /* Independent SFDP interface tenants can dispatch this service
 	 without a Mihomo DPO or a corresponding traffic counter. */
       u32 counter = 2 * session->tenant_idx + (b->flow_id & 1);
-      if (!mihomo_main.bindings || session->type != SFDP_SESSION_TYPE_IP4 ||
+      u32 generation = mihomo_generation (session->tenant_idx);
+      if (!generation || session->type != SFDP_SESSION_TYPE_IP4 ||
 	  session->tenant_idx != sfdp_buffer (b)->tenant_index ||
 	  (metadata->source_type != mihomo_main.group_type &&
 	   metadata->source_type != mihomo_fakeip_type) ||
 	  counter >= vec_len (mihomo_main.traffic.counters[vm->thread_index]) ||
 	  (session->proto != IP_PROTOCOL_TCP && session->proto != IP_PROTOCOL_UDP))
 	goto invalid;
+      /* Claim only on first owner dispatch. This also covers sessions
+	 created before service activation and subsequently bound owners. */
+      mihomo_session_opaque_t *flow = mihomo_session (session);
+      if (mihomo_connection_set (vm->thread_index, index, true))
+	mihomo_flow_init (flow, generation);
+      else if (flow->generation != generation)
+	goto invalid;
       vlib_increment_combined_counter (&mihomo_main.traffic, vm->thread_index, counter, 1,
 				       vlib_buffer_length_in_chain (vm, b));
-      mihomo_connection_set (vm->thread_index, index, true);
       if (metadata->source_type == mihomo_fakeip_type)
 	{
 	  nexts[i] = mihomo_fakeip_output (vm, node, b, session, index, &batch, i);
@@ -177,18 +213,19 @@ VLIB_NODE_FN (mihomo_output_node)
 	}
       if (mihomo_fakeip_bound (index))
 	goto invalid;
-      mihomo_flow_binding_t *binding = &mihomo_main.bindings[index];
+      mihomo_flow_binding_t *binding = &flow->binding;
       index_t *slot = &binding->outbound;
       if (PREDICT_FALSE (*slot == INDEX_INVALID && !binding->sniff_slot))
 	{
 	  /* Never dereference a selection carried across a worker queue.
 	     Handed-off packets use only the owner's existing binding. */
 	  if (metadata->ingress_thread != vm->thread_index ||
-	      pool_is_free_index (mihomo_main.groups, metadata->selected))
+	      pool_is_free_index (mihomo_main.groups, metadata->group_index))
 	    goto invalid;
 	  ip4_header_t *ip = vlib_buffer_get_current (b);
 	  u32 table = session->keys[SFDP_SESSION_KEY_PRIMARY].key4.context_id;
-	  domain_policy_t *policy = domain_policy_get (fib_table_find (FIB_PROTOCOL_IP4, table));
+	  domain_policy_t *policy =
+	    domain_by_fib ? domain_policy_get (fib_table_find (FIB_PROTOCOL_IP4, table)) : 0;
 	  if (policy && dpo_id_is_valid (&mihomo_main.sniff_dpo) &&
 	      mihomo_should_sniff (policy, index, ip, 0))
 	    {
@@ -206,7 +243,7 @@ VLIB_NODE_FN (mihomo_output_node)
 	      *slot = mihomo_rule_pick (rule, ip->dst_address, true);
 	    }
 	  else
-	    *slot = mihomo_group_pick (metadata->selected, ip->dst_address, true, false);
+	    *slot = mihomo_group_pick (metadata->group_index, ip->dst_address, true, false);
 	  vlib_increment_simple_counter (&mihomo_main.flow_refs, session->owning_thread_index,
 					 *slot, 1);
 	}

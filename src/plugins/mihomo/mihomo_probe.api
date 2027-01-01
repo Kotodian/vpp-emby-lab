@@ -3,7 +3,7 @@ option version = "1.1.0";
 
 import "vnet/ip/ip_types.api";
 
-/** Queue an HTTP HEAD through a concrete DIRECT or VLESS outbound.
+/** Queue an HTTP HEAD through DIRECT or a stream-capable outbound.
     IDs are nonzero and client-local. Timeout 1..60000 ms. Host excludes
     port, path includes leading slash and query. Address zero selects
     host resolution by the selected outbound. With TLS, host is also the

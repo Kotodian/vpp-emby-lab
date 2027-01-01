@@ -8,7 +8,7 @@
 typedef struct
 {
   ip4_address_t base;
-  u8 len;
+  u8 len, mapping_index;
 } mihomo_fakeip_route_t;
 
 extern mihomo_fakeip_route_t *mihomo_fakeip_routes;
@@ -28,25 +28,10 @@ void mihomo_sniff_unlink (u32 index, clib_thread_index_t owner);
 void mihomo_policy_invalidate (u32 fib);
 void mihomo_fakeip_cleanup (u32 index, clib_thread_index_t owner);
 bool mihomo_fakeip_reverse (vlib_buffer_t *b, u32 context);
-/* Only the SFDP owner accesses a binding. The return feature on another
-   worker reads just the published version, then hands off via SFDP. */
-typedef struct
-{
-  u64 handle;
-  ip4_address_t fake, real;
-  u16 original_port, translated_port;
-  u32 fib;
-  u32 published;
-  u16 pending : 12, resolver_id : 3, retry : 1;
-  u16 udp_tail;
-} mihomo_fakeip_binding_t;
-
-extern mihomo_fakeip_binding_t *mihomo_fakeip_bindings;
-
 static_always_inline bool
 mihomo_fakeip_bound (u32 index)
 {
-  return mihomo_fakeip_bindings && mihomo_fakeip_bindings[index].handle;
+  return mihomo_flow (index)->fakeip.handle != 0;
 }
 
 /* Only first packets with a domain decision use a slot. Positions

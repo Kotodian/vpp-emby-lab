@@ -248,6 +248,18 @@ def check_flows(api, workers, capacity):
     state = tenants()
     assert state[202].context_id == 303
     assert state[101].active_sessions == state[202].active_sessions == 1
+    # A partial service withdrawal retires only admitted flows, even if
+    # both directions are restored before the owner completes its sweep.
+    cli("set sfdp services tenant 101 sfdp-l4-lifecycle reverse")
+    cli("set sfdp services tenant 101 sfdp-l4-lifecycle mihomo-output-ip4 reverse")
+    deadline = time.monotonic() + 1
+    while tenants()[101].active_sessions:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert tenants()[202].active_sessions == 1
+    assert "outbound allow refs 0" in cli("show mihomo flows")
+    send("old", 3)
+    assert "outbound allow refs 1" in cli("show mihomo flows")
     check(api.sfdp_tenant_delete(tenant_id=202, context_id=202), -7)
     check(api.sfdp_tenant_drain(tenant_id=202, context_id=101), -7)
     check(api.sfdp_tenant_drain(tenant_id=303, context_id=303), -6)

@@ -130,6 +130,18 @@ typedef struct _transport_proto_vft
 
 __clib_export extern transport_proto_vft_t *tp_vfts;
 
+/* The transport validates its private options following the common prefix. */
+static inline bool
+transport_valid_stream_cfg (const transport_endpt_ext_cfg_t *cfg)
+{
+  if (cfg->len < sizeof (cfg->stream))
+    return false;
+  u32 proto = cfg->stream.protocol;
+  return proto >= TRANSPORT_PROTO_FIRST_DYNAMIC && proto < vec_len (tp_vfts) &&
+	 tp_vfts[proto].connect &&
+	 tp_vfts[proto].transport_options.service_type == TRANSPORT_SERVICE_VC;
+}
+
 #define transport_proto_foreach(VAR, VAR_ALLOW_BM)                            \
   for (VAR = 0; VAR < vec_len (tp_vfts); VAR++)                               \
     if (tp_vfts[VAR].push_header != 0)                                        \

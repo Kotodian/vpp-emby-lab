@@ -1,0 +1,25 @@
+---
+name: Mihomo outbound protocols
+maintainer: QianKaiLin <417350372@qq.com>
+features:
+  - Carry TCP streams and UDP datagrams over native Session pairs
+  - Use BLAKE3 with AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305
+  - Support extended identity headers for AES with up to eight keys
+  - Compare named outbound configurations without exposing credentials
+  - Chain TCP and UDP through named Shadowsocks or VLESS dialers and groups
+  - Carry UDP datagrams over authenticated default and unshaped Snell v6 records
+  - Derive per-direction keys in a bounded VLIB process and use VNET AES-128-GCM
+  - Reuse Session pairs and SFDP timers with direct DF IPv4 return traffic
+  - Select named VLESS TCP endpoints through Mihomo Session
+  - Carry IPv4 UDP datagrams over XUDP directly or as a Shadowsocks dialer
+  - Resolve Fake-IP names for XUDP and restore the synthetic address on client replies
+  - Carry IPv4 streams over XHTTP packet-up with TLS and HTTP/2
+  - Support XHTTP auto over TLS h2 as packet-up
+  - >-
+    Optional VLESS Encryption mlkem768x25519plus.native.0rtt with a single
+    ML-KEM-768 public key requires OpenSSL 1.1.1 or later, liboqs with
+    ML-KEM-768, libblake3 and a VPP AES-256-GCM crypto engine
+  - Multiplex packet-up streams with bounded per-worker connections and upload buffers
+description: Shadowsocks 2022, Snell v6 and VLESS adapters for Mihomo Session pairs
+state: experimental
+properties: [API, STATS, MULTITHREAD]

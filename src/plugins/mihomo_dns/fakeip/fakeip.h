@@ -24,5 +24,7 @@ __clib_export int mihomo_fakeip_held_name (u64 handle, char *name);
 /* Covers active pools and the quarantine of revoked leases. */
 __clib_export bool mihomo_fakeip_reserved (u32 table_id, ip4_address_t address);
 
+u8 mihomo_fakeip_mapping_index (u32 table_id);
+
 /* DNS owner only (first packet thread). Positive means resolve upstream. */
-int mihomo_fakeip_allocate (u32 table_id, const char *name, ip4_address_t *address, u32 *ttl);
+int mihomo_fakeip_allocate (u8 mapping_index, const char *name, ip4_address_t *address, u32 *ttl);

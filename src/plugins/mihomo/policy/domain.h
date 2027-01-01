@@ -128,11 +128,10 @@ static_always_inline bool
 mihomo_should_sniff (domain_policy_t *p, u32 index, ip4_header_t *ip, const char *name)
 {
   bool mapped = name != 0;
-  if (ip->protocol != IP_PROTOCOL_TCP || !mihomo_main.sniff_enabled ||
-      p->first_domain >= p->fallback)
+  if (ip->protocol != IP_PROTOCOL_TCP || p->first_domain >= p->fallback)
     return false;
   tcp_header_t *tcp = ip4_next_header (ip);
-  if (!mihomo_main.sniff_enabled (clib_net_to_host_u16 (tcp->dst_port), ip->dst_address, name))
+  if (!mihomo_sniff_enabled (clib_net_to_host_u16 (tcp->dst_port), ip->dst_address, name))
     return false;
   /* A terminal rule before the first domain predicate can decide the
      SYN without accepting a stream. Pending DNS still needs the name. */

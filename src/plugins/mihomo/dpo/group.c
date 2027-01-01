@@ -70,7 +70,7 @@ mihomo_group_next (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
   b->flow_id = config->context_id;
   *mihomo_buffer (b) = (mihomo_buffer_opaque_t){
     .sfdp.tenant_index = config->tenant_index,
-    .selected = id,
+    .group_index = id,
     .ingress_thread = vm->thread_index,
     .source_type = mihomo_main.group_type,
   };

@@ -2,7 +2,7 @@
 #pragma once
 
 #include <vnet/vnet.h>
-#include <mihomo_dns/resolve.h>
+#include <mihomo_dns/route.h>
 
 #define DNS_MAX_UPSTREAMS 8
 #define DNS_MAX_PEERS	  (DNS_MAX_UPSTREAMS * DNS_MAX_RESOLVERS)
@@ -22,7 +22,9 @@ typedef struct
   ip4_address_t server;
   dns_transport_t transport;
   u16 port;
+  dns_route_t route;
   char hostname[254], path[256];
+  /* Preserve the exact API spelling for dumps. */
   u32 table_id;
   u8 group[128];
 } dns_endpoint_t;
@@ -118,6 +120,7 @@ typedef struct
   u32 table_id;
   u8 resolver_id;
   bool fakeip, enabled;
+  u8 mapping_index;
 } dns_intercept_t;
 
 typedef struct
@@ -129,18 +132,12 @@ typedef struct
   u16 msg_id_base, fakeip_msg_id_base;
   bool datagrams;
   u32 capacity, owners;
-  int (*route) (u32 table_id, const u8 *group, ip4_address_t address, u16 port,
-		const char *hostname, u32 *outbound);
-  u32 (*stream_proto) (void);
-  mihomo_dns_slot_done_fn *slot_done;
-  mihomo_dns_slots_flush_fn *slots_flush;
-  int (*fakeip_route) (bool add, u32 table, ip4_address_t base, u8 len);
+  const mihomo_dns_core_t *core;
   bool transport_supported[DNS_UPSTREAM_DOH3 + 1];
 } dns_main_t;
 
 int dns_intercept_set (u32 sw_if_index, bool enable, u32 table_id, u8 resolver_id, bool fakeip);
-void dns_intercept_finish (dns_worker_t *worker, dns_entry_t *entry, ip4_address_t address, u32 ttl,
-			   u8 rcode);
+void dns_intercept_finish (u32 slot, ip4_address_t address, u32 ttl, u8 rcode);
 void dns_intercept_flush (u8 changed);
 extern dns_main_t mihomo_dns_main;
 extern vlib_node_registration_t mihomo_dns_sched_node;

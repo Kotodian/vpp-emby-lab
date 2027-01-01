@@ -122,8 +122,8 @@ define mihomo_rule_details
   string group[];
 };
 
-/** Session outbounds share the group namespace. Requires the mihomo_session
-    plugin, the Session layer and an SFDP policy chain for delivery.
+/** Session outbounds share the group namespace. Delivery requires the
+    Session layer and an SFDP policy chain.
 */
 autoreply define mihomo_session_outbound_add_del
 {

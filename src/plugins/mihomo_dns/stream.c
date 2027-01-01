@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <mihomo_dns/stream.h>
+#include <mihomo/proxy/cancel.h>
 #include <dns/dns_packet.h>
 #include <vppinfra/interrupt.h>
 
@@ -143,18 +144,6 @@ free_reply (exchange_t *x)
 static void
 reset_exchange (exchange_t *x)
 {
-  /* Only inspect a pending dial under the worker barrier. A transport
-     may already have migrated or scheduled its own cleanup. */
-  if (x->state == CONNECTING && x->half_open != SESSION_INVALID_HANDLE)
-    {
-      session_t *ho = session_get_from_handle_if_valid (x->half_open);
-      if (ho &&
-	  ho->app_wrk_index ==
-	    application_get_default_worker (application_get (app_index))->wrk_index &&
-	  (ho->flags & SESSION_F_HALF_OPEN) && ho->opaque == x->slot &&
-	  ho->session_state == SESSION_STATE_CONNECTING)
-	session_cleanup_half_open (x->half_open);
-    }
   close_connection (x);
   free_reply (x);
 }
@@ -207,17 +196,12 @@ dns_stream_configure (u32 app, u32 owners, dns_resolver_t *resolvers, u8 changed
 	    }
 	}
       if (x->state == CONNECTING)
-	cancelled = clib_bitmap_set (cancelled, slot, 1);
+	mihomo_cancel_connect (app_index, x->half_open, slot, &cancelled);
       exchange_by_slot[slot] = ~0u;
       reset_exchange (x);
       pool_put (exchanges, x);
     }
-  if (cancelled)
-    {
-      app_worker_t *worker = application_get_default_worker (application_get (app_index));
-      app_worker_invalidate_connects (worker, cancelled);
-      clib_bitmap_free (cancelled);
-    }
+  mihomo_cancel_flush (app_index, cancelled);
   if (slots != vec_len (exchange_by_slot))
     {
       ASSERT (pool_elts (exchanges) == 0);
@@ -416,55 +400,25 @@ dial (exchange_t *x)
   vnet_connect_args_t a = { .app_index = app_index,
 			    .api_context = x->slot,
 			    .sep_ext = SESSION_ENDPOINT_CFG_NULL };
-  a.sep.is_ip4 = 1;
-  a.sep.ip.ip4 = ep->server;
-  a.sep.port = clib_host_to_net_u16 (ep->port);
-  a.sep.transport_proto = x->protocol;
-  transport_endpt_ext_cfg_t *ext;
+  mihomo_stream_route_t route = {};
+  if (ep->route.type != DNS_ROUTE_DIRECT &&
+      mihomo_dns_main.core->select (&ep->route, ep->server, ep->port, ep->hostname, &route))
+    {
+      finish (x, false);
+      return;
+    }
+  static const u8 alpn[] = {
+    [DNS_UPSTREAM_DOT] = TLS_ALPN_PROTO_DNS_OVER_TLS,
+    [DNS_UPSTREAM_DOH] = TLS_ALPN_PROTO_HTTP_2,
+    [DNS_UPSTREAM_DOQ] = TLS_ALPN_PROTO_DOQ,
+    [DNS_UPSTREAM_DOH3] = TLS_ALPN_PROTO_HTTP_3,
+  };
+  mihomo_stream_endpoint (&a.sep_ext, ep->server, clib_host_to_net_u16 (ep->port), x->protocol,
+			  (u32) (u64) (x->deadline * 1000));
   if (x->protocol != TRANSPORT_PROTO_TCP)
-    {
-      a.sep_ext.flags = SESSION_ENDPT_CFG_F_SECURE;
-      ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
-					  sizeof (transport_endpt_crypto_cfg_t));
-      transport_endpt_crypto_cfg_t *c = &ext->crypto;
-      c->crypto_engine = CRYPTO_ENGINE_PICOTLS;
-      c->tls_profile_index = ~0;
-      c->verify_cfg = TLS_VERIFY_F_PEER | TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT;
-      clib_memcpy (c->hostname, ep->hostname, sizeof (ep->hostname));
-      static const u8 alpn[] = {
-	[DNS_UPSTREAM_DOT] = TLS_ALPN_PROTO_DNS_OVER_TLS,
-	[DNS_UPSTREAM_DOH] = TLS_ALPN_PROTO_HTTP_2,
-	[DNS_UPSTREAM_DOQ] = TLS_ALPN_PROTO_DOQ,
-	[DNS_UPSTREAM_DOH3] = TLS_ALPN_PROTO_HTTP_3,
-      };
-      c->alpn_protos[0] = alpn[ep->transport];
-      if (ep->transport == DNS_UPSTREAM_DOH)
-	c->alpn_protos[1] = TLS_ALPN_PROTO_HTTP_1_1;
-    }
-  if (ep->table_id || ep->group[0])
-    {
-      u32 outbound = 0;
-      if (mihomo_dns_main.route (ep->table_id, ep->group, ep->server, ep->port, ep->hostname,
-				 &outbound))
-	{
-	  session_endpoint_free_ext_cfgs (&a.sep_ext);
-	  finish (x, false);
-	  return;
-	}
-      if (outbound)
-	{
-	  u32 proto = mihomo_dns_main.stream_proto ();
-	  ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_STREAM,
-					      sizeof (transport_endpt_stream_cfg_t));
-	  ext->stream.protocol = proto;
-	  ext->stream.context = outbound;
-	  if (x->protocol == TRANSPORT_PROTO_TCP)
-	    a.sep.transport_proto = proto;
-	}
-    }
-  ext = session_endpoint_add_ext_cfg (&a.sep_ext, TRANSPORT_ENDPT_EXT_CFG_CONNECT_DEADLINE,
-				      sizeof (u32));
-  ext->opaque = (u32) (u64) (x->deadline * 1000);
+    mihomo_stream_tls (&a.sep_ext, ep->hostname, alpn[ep->transport],
+		       ep->transport == DNS_UPSTREAM_DOH ? TLS_ALPN_PROTO_HTTP_1_1 : 0);
+  mihomo_stream_lower (&a.sep_ext, &route, 0, 0);
   int rv = vnet_connect (&a);
   x->half_open = rv ? SESSION_INVALID_HANDLE : a.sh;
   session_endpoint_free_ext_cfgs (&a.sep_ext);

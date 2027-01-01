@@ -827,15 +827,12 @@ tls_connect (transport_endpoint_cfg_t * tep)
     session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_STREAM);
   if (lower)
     {
-      u32 proto = lower->len == sizeof (lower->stream) ? lower->stream.protocol : ~0u;
-      if (proto < TRANSPORT_PROTO_FIRST_DYNAMIC || proto >= vec_len (tp_vfts) ||
-	  !tp_vfts[proto].connect ||
-	  tp_vfts[proto].transport_options.service_type != TRANSPORT_SERVICE_VC)
+      if (!transport_valid_stream_cfg (lower))
 	{
 	  tls_ctx_half_open_free (ctx_index);
 	  return SESSION_E_INVALID;
 	}
-      cargs->sep.transport_proto = proto;
+      cargs->sep.transport_proto = lower->stream.protocol;
     }
   if (lower || ctx->connect_deadline)
     cargs->sep_ext.ext_cfgs = sep->ext_cfgs;

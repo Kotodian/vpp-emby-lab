@@ -110,8 +110,8 @@ def instance(build, root, workers, daemon, initial):
     plugins = next(build.glob("lib*/**/vpp_plugins/mihomo_plugin.so")).parent
     sock = root / "api.sock"
     names = (
-        "acl sfdp_services dpdk http tlspicotls mihomo mihomo_session "
-        "mihomo_dns mihomo_vless"
+        "acl sfdp_services dpdk http tlspicotls mihomo "
+        "mihomo_dns mihomo_outbound"
     )
     enabled = " ".join(f"plugin {n}_plugin.so {{ enable }}" for n in names.split())
     config = f"""

@@ -106,6 +106,7 @@ domain_fib_index_free (domain_fib_index_t *index)
   clib_bihash_free_8_8 (&index->names);
   vec_free (index->strings);
   vec_free (index->keys);
+  vec_free (index->slot_keys);
   clib_mem_free (index);
 }
 
@@ -253,9 +254,11 @@ show_domain_fib (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *c
         {
           if (fib->entries[i] == FIB_NODE_INDEX_INVALID)
             continue;
-          if (fib->index && i < vec_len (fib->index->keys))
+          domain_fib_index_t *index = fib->index;
+          u32 id = index && i < vec_len (index->slot_keys) ? index->slot_keys[i] : i;
+          if (index && id < vec_len (index->keys))
             {
-              domain_fib_key_t *key = &fib->index->keys[i];
+              domain_fib_key_t *key = &index->keys[id];
               vlib_cli_output (vm, "  [%u] kind %u %s", i, key->kind, fib->index->strings + key->offset);
             }
           vlib_cli_output (vm, "%U", format_fib_entry, fib->entries[i], FIB_ENTRY_FORMAT_DETAIL);

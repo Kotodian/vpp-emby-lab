@@ -16,6 +16,19 @@ typedef struct
   u32 *ranks;
 } dns_domain_index_t;
 
+/* Offsets survive vector growth and the handoff from staging to the FIB. */
+typedef struct
+{
+  union
+  {
+    u32 offset;
+    ip4_address_t address;
+  };
+  u8 length, kind, resolver_id;
+  bool fallback;
+} dns_policy_rule_t;
+STATIC_ASSERT_SIZEOF (dns_policy_rule_t, 8);
+
 typedef struct
 {
   u8 normal_id, direct_id, fallback_id, dependencies;
@@ -27,13 +40,15 @@ typedef struct
   u64 bytes;
   void *database;
   void **scratch;
-  vl_api_mihomo_dns_policy_rule_t *rules;
+  u8 *expressions;
+  dns_policy_rule_t *rules;
   vl_api_ip4_prefix_t *geo;
 } dns_policy_t;
 
 extern dns_policy_t dns_policy;
 extern uword *dns_geo_readers;
 
+void dns_rules_encode (vl_api_mihomo_dns_policy_rule_t *out, u32 offset, u32 count);
 int dns_rules_append (vl_api_mihomo_dns_rules_append_t *mp);
 int dns_geo_append (vl_api_mihomo_dns_geo_append_t *mp);
 void dns_geo_abort (u32 client);

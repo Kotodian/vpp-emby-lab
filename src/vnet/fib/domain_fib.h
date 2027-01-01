@@ -30,6 +30,8 @@ typedef struct
   u8 *strings;
   u64 suffix_lengths[4];
   bool exact, suffix;
+  /* Optional representative key per forwarding slot for shared routes. */
+  u32 *slot_keys;
   CLIB_CACHE_LINE_ALIGN_MARK (cache1);
   clib_bihash_8_8_t names;
 } domain_fib_index_t;

@@ -55,7 +55,11 @@ typedef struct
 {
   u32 domain_index;
   index_t group;
-  ip4_address_t address;
+  union
+  {
+    ip4_address_t address;
+    u32 fib_slot;
+  };
   u8 len, kind;
   u16 reserved;
 } domain_slot_t;
@@ -91,6 +95,12 @@ extern domain_table_t *domain_tables;
 extern domain_policy_t *domain_policies;
 extern u32 *domain_by_fib;
 
+static_always_inline u32
+domain_slot_count (const domain_table_t *t)
+{
+  return t->index && t->managed ? vec_len (t->index->slot_keys) : vec_len (t->groups);
+}
+
 static_always_inline domain_policy_t *
 domain_policy_get (u32 fib)
 {
@@ -119,7 +129,7 @@ domain_rule (domain_policy_t *p, u32 rank)
     return INDEX_INVALID;
   domain_slot_t *entry = p->entries + rank;
   const dpo_id_t *dpo = entry->kind <= DOMAIN_REGEX ?
-			  domain_fib_forwarding_lookup (p->table_index, entry->domain_index) :
+			  domain_fib_forwarding_lookup (p->table_index, entry->fib_slot) :
 			  p->rules + rank;
   return dpo && dpo->dpoi_type == mihomo_main.rule_type ? dpo->dpoi_index : INDEX_INVALID;
 }
@@ -164,7 +174,9 @@ int ruleset_get (vl_api_mihomo_ruleset_get_t *mp, vl_api_mihomo_ruleset_get_repl
    byte counts are added once per allocation. */
 /* Heap-backed bihash allocates its first chunk even for a single key. */
 #define RULESET_INDEX_BYTES  (128ULL << 10)
-#define RULESET_DOMAIN_BYTES (400ULL + 2 * sizeof (vlib_counter_t) * vlib_num_workers ())
+#define RULESET_KEY_BYTES    128ULL
+#define RULESET_ROUTE_BYTES  (272ULL + 2 * sizeof (vlib_counter_t) * vlib_num_workers ())
+#define RULESET_DOMAIN_BYTES (RULESET_KEY_BYTES + RULESET_ROUTE_BYTES)
 #define RULESET_POLICY_BYTES 32ULL
 #define RULESET_ACTION_BYTES 128ULL
 

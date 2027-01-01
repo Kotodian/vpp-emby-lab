@@ -10,7 +10,7 @@
 
 #define DNS_GEO_LIMIT (1u << 17)
 #define DNS_GEO_IDLE  30
-/* Includes serialized rules, both domain indexes, GeoIP, compiled
+/* Includes compact rules, expression strings, both domain indexes, GeoIP, compiled
    patterns and worker scratch. Bound input count before allocation. */
 #define DNS_POLICY_RESIDENT (96ULL << 20)
 #define DNS_POLICY_PEAK	    (160ULL << 20)
@@ -90,6 +90,7 @@ dns_policy_free (dns_policy_t *policy)
 #endif
   vec_free (policy->scratch);
   vec_free (policy->patterns);
+  vec_free (policy->expressions);
   vec_free (policy->rules);
   vec_free (policy->geo);
   hash_free (policy->prefixes);
@@ -211,7 +212,8 @@ dns_geo_append (vl_api_mihomo_dns_geo_append_t *mp)
 /* A child wildcard is an exact lookup after removing one label.
    A subdomain wildcard is a suffix lookup on that same tail. */
 static int
-add_domain (dns_policy_t *p, vl_api_mihomo_dns_policy_rule_t *rule, u32 rank, u32 capacity)
+add_domain (dns_policy_t *p, vl_api_mihomo_dns_policy_rule_t *rule, dns_policy_rule_t *stored,
+	    u32 rank, u32 capacity)
 {
   u8 wire[255];
   u32 len = strnlen ((char *) rule->pattern, sizeof (rule->pattern));
@@ -231,7 +233,10 @@ add_domain (dns_policy_t *p, vl_api_mihomo_dns_policy_rule_t *rule, u32 rank, u3
   if (rv)
     return rv;
   vec_add1 (idx->ranks, rank);
-  u32 first = vec_end (table->keys)[-1].canonical;
+  const domain_fib_key_t *key = vec_end (table->keys) - 1;
+  stored->offset = key->offset;
+  stored->length = key->length;
+  u32 first = key->canonical;
   idx->ranks[first] = clib_min (idx->ranks[first], rank);
   return 0;
 }
@@ -296,8 +301,8 @@ check_budget (dns_policy_t *p, u64 prefix_bytes, u64 patterns)
   if (!prefix_bytes && p->prefixes)
     prefix_bytes = vec_mem_size (p->prefixes) + 4 * sizeof (uword) * hash_elts (p->prefixes);
   p->bytes = vec_mem_size (p->rules) + vec_mem_size (p->geo) + vec_mem_size (p->patterns) +
-	     vec_mem_size (p->scratch) + prefix_bytes + index_bytes (&p->full) +
-	     index_bytes (&p->tail) + patterns;
+	     vec_mem_size (p->expressions) + vec_mem_size (p->scratch) + prefix_bytes +
+	     index_bytes (&p->full) + index_bytes (&p->tail) + patterns;
   if (p->bytes <= DNS_POLICY_RESIDENT && p->bytes + dns_policy.bytes <= DNS_POLICY_PEAK)
     return 0;
   failures++;
@@ -306,34 +311,75 @@ check_budget (dns_policy_t *p, u64 prefix_bytes, u64 patterns)
 }
 
 static int
-index_rules (dns_policy_t *p, u32 offset, u32 capacity)
+index_rules (dns_policy_t *p, vl_api_mihomo_dns_policy_rule_t *rules, u32 count, u32 capacity)
 {
-  for (u32 i = offset; i < vec_len (p->rules); i++)
+  for (u32 i = 0; i < count; i++)
     {
-      vl_api_mihomo_dns_policy_rule_t *r = p->rules + i;
+      vl_api_mihomo_dns_policy_rule_t *r = rules + i;
       if (!r->kind || r->kind > DNS_REGEX)
 	return VNET_API_ERROR_INVALID_VALUE;
+      dns_policy_rule_t stored = { .kind = r->kind,
+				   .resolver_id = r->resolver_id,
+				   .fallback = r->fallback };
+      u32 rank = vec_len (p->rules) + (r->fallback ? DNS_POLICY_LIMIT : 0);
       if (r->kind == DNS_CIDR)
 	{
 	  if (!r->fallback || r->pattern[0] || !add_prefix (p, &r->prefix, DNS_FILTER))
 	    return VNET_API_ERROR_INVALID_VALUE;
-	  continue;
+	  clib_memcpy_fast (&stored.address, r->prefix.address, sizeof (stored.address));
+	  stored.length = r->prefix.len;
 	}
-      u32 rank = i + (r->fallback ? DNS_POLICY_LIMIT : 0);
-      if (r->kind >= DNS_KEYWORD)
+      else if (r->kind >= DNS_KEYWORD)
 	{
 	  if (!r->pattern[0] || r->pattern[sizeof (r->pattern) - 1])
 	    return VNET_API_ERROR_INVALID_VALUE;
 	  if (vec_len (p->patterns) >= 256)
 	    return VNET_API_ERROR_LIMIT_EXCEEDED;
+	  stored.offset = vec_len (p->expressions);
+	  stored.length = strlen ((char *) r->pattern);
+	  vec_add (p->expressions, r->pattern, stored.length + 1);
 	  vec_add1 (p->patterns, rank);
-	  continue;
 	}
-      int rv = add_domain (p, r, rank, capacity);
-      if (rv)
-	return rv;
+      else
+	{
+	  int rv = add_domain (p, r, &stored, rank, capacity);
+	  if (rv)
+	    return rv;
+	}
+      vec_add1 (p->rules, stored);
     }
   return 0;
+}
+
+static const u8 *
+domain_strings (const dns_domain_index_t *idx)
+{
+  const domain_fib_index_t *index = idx->fib ? domain_fib_get (idx->fib - 1)->index : idx->staged;
+  return index ? index->strings : 0;
+}
+
+void
+dns_rules_encode (vl_api_mihomo_dns_policy_rule_t *out, u32 offset, u32 count)
+{
+  const dns_policy_t *p = &dns_policy;
+  clib_memset (out, 0, count * sizeof (*out));
+  for (u32 i = 0; i < count; i++)
+    {
+      const dns_policy_rule_t *r = &p->rules[offset + i];
+      out[i].kind = r->kind;
+      out[i].resolver_id = r->resolver_id;
+      out[i].fallback = r->fallback;
+      if (r->kind == DNS_CIDR)
+	{
+	  clib_memcpy_fast (out[i].prefix.address, &r->address, sizeof (r->address));
+	  out[i].prefix.len = r->length;
+	  continue;
+	}
+      const u8 *strings = r->kind >= DNS_KEYWORD ?
+			    p->expressions :
+			    domain_strings (r->kind >= DNS_SUBDOMAIN ? &p->tail : &p->full);
+      clib_memcpy_fast (out[i].pattern, strings + r->offset, r->length);
+    }
 }
 
 int
@@ -366,8 +412,7 @@ dns_rules_append (vl_api_mihomo_dns_rules_append_t *mp)
     vlib_process_signal_event (vlib_get_main (), dns_geo_expiry_node.index, 1, 0);
   upload.client = mp->client_index;
   upload.expires = now + DNS_GEO_IDLE;
-  vec_add (p->rules, mp->rules, mp->count);
-  int rv = index_rules (p, mp->offset, DNS_POLICY_LIMIT);
+  int rv = index_rules (p, mp->rules, mp->count, DNS_POLICY_LIMIT);
   if (!rv)
     rv = check_budget (p, 0, 0);
   if (rv)
@@ -398,9 +443,9 @@ compile_patterns (dns_policy_t *p)
   u32 *rank;
   vec_foreach (rank, p->patterns)
     {
-      vl_api_mihomo_dns_policy_rule_t *r = p->rules + (*rank % DNS_POLICY_LIMIT);
+      dns_policy_rule_t *r = p->rules + (*rank % DNS_POLICY_LIMIT);
       u8 *expr = 0;
-      for (u8 *c = r->pattern; *c; c++)
+      for (u8 *c = p->expressions + r->offset; *c; c++)
 	{
 	  if (r->kind == DNS_KEYWORD && strchr ("\\.^$|?*+()[]{}", *c))
 	    vec_add1 (expr, '\\');
@@ -450,7 +495,10 @@ dns_policy_equal (const dns_policy_t *a, const dns_policy_t *b)
 {
   return a->normal_id == b->normal_id && a->direct_id == b->direct_id &&
 	 a->direct_follow == b->direct_follow && a->fallback_id == b->fallback_id &&
-	 vec_is_equal (a->rules, b->rules) && vec_is_equal (a->geo, b->geo);
+	 vec_is_equal (a->rules, b->rules) && vec_is_equal (a->geo, b->geo) &&
+	 vec_is_equal (a->expressions, b->expressions) &&
+	 vec_is_equal (domain_strings (&a->full), domain_strings (&b->full)) &&
+	 vec_is_equal (domain_strings (&a->tail), domain_strings (&b->tail));
 }
 
 static bool
@@ -509,12 +557,11 @@ dns_policy_replace (vl_api_mihomo_dns_policy_replace_t *mp, dns_resolver_t *grou
     next.dependencies |= 1 << next.fallback_id;
   if (mp->count)
     {
-      vec_add (next.rules, mp->rules, mp->count);
-      rv = index_rules (&next, 0, mp->count);
+      rv = index_rules (&next, mp->rules, mp->count, mp->count);
       if (rv)
 	goto done;
     }
-  vl_api_mihomo_dns_policy_rule_t *r;
+  dns_policy_rule_t *r;
   vec_foreach (r, next.rules)
     {
       if (r->fallback ? (!next.fallback_id || r->resolver_id) :

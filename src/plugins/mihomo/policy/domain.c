@@ -312,8 +312,12 @@ domain_compile (domain_table_t *t)
 #endif
 }
 
-/* Domain IDs are dense occurrence slots. A change to the lookup key alone
-   does not change a slot's forwarding path. */
+static index_t
+slot_group (const domain_table_t *t, u32 slot)
+{
+  return t->groups[t->managed ? t->index->slot_keys[slot] : slot];
+}
+
 static u32
 publish_table (domain_table_t *t, domain_table_t *retired)
 {
@@ -324,23 +328,29 @@ publish_table (domain_table_t *t, domain_table_t *retired)
       vec_validate_aligned (domain_tables, fi, CLIB_CACHE_LINE_BYTES);
     }
   *retired = domain_tables[fi];
-  domain_fib_reserve (fi, vec_len (t->groups));
+  u32 count = domain_slot_count (t), previous = domain_slot_count (retired);
+  domain_fib_reserve (fi, count);
   domain_fib_t *fib = domain_fib_get (fi);
   domain_tables[fi] = *t;
   fib->index = t->index;
 #ifdef MIHOMO_HAVE_HS
   fib->scan = t->program ? scan_patterns : 0;
 #endif
-  /* Replacing only match keys preserves every forwarding slot. */
-  if (t->groups && vec_is_equal (retired->groups, t->groups))
-    return fi;
+  if (t->index && count == previous)
+    {
+      u32 i = 0;
+      while (i < count && slot_group (t, i) == slot_group (retired, i))
+	i++;
+      if (i == count)
+	return fi;
+    }
   uword *seen = 0;
   dpo_id_t *rules = 0;
   /* Keep a reference across slot changes so repeated one-row appends
      continue to share a path-list with earlier rows for the same group. */
-  for (u32 i = 0; t->groups && i < vec_len (retired->groups); i++)
+  for (u32 i = 0; count && i < previous; i++)
     {
-      index_t group = retired->groups[i];
+      index_t group = slot_group (retired, i);
       if (hash_get (seen, group))
 	continue;
       dpo_id_t rule = DPO_INVALID;
@@ -348,10 +358,10 @@ publish_table (domain_table_t *t, domain_table_t *retired)
       hash_set (seen, group, vec_len (rules));
       vec_add1 (rules, rule);
     }
-  for (u32 i = 0; i < vec_len (t->groups); i++)
+  for (u32 i = 0; i < count; i++)
     {
-      index_t group = t->groups[i];
-      if (i < vec_len (retired->groups) && retired->groups[i] == group)
+      index_t group = slot_group (t, i);
+      if (i < previous && slot_group (retired, i) == group)
 	continue;
       uword *found = hash_get (seen, group);
       if (!found)
@@ -367,7 +377,7 @@ publish_table (domain_table_t *t, domain_table_t *retired)
       fib_table_entry_special_dpo_update (fi, &prefix, mihomo_main.source, FIB_ENTRY_FLAG_EXCLUSIVE,
 					  rules + target);
     }
-  for (u32 i = vec_len (t->groups); i < vec_len (retired->groups); i++)
+  for (u32 i = count; i < previous; i++)
     {
       fib_prefix_t prefix = { .fp_proto = FIB_PROTOCOL_DOMAIN, .fp_domain = i };
       fib_table_entry_special_remove (fi, &prefix, mihomo_main.source);
@@ -478,6 +488,8 @@ void
 domain_encode_entry (domain_slot_t *slot, domain_entry_t *entry)
 {
   *entry = (domain_entry_t){ .kind = slot->kind, .domain_index = slot->domain_index };
+  if (slot->kind <= DOMAIN_REGEX)
+    return;
   entry->prefix.len = slot->len;
   clib_memcpy_fast (entry->prefix.address, &slot->address, sizeof (slot->address));
   if (slot->group != INDEX_INVALID)
@@ -499,7 +511,10 @@ domain_decode_entry (domain_slot_t *slot, domain_entry_t *e)
       (slot->address.as_u32 & ~ip4_main.fib_masks[slot->len]) || (!ip && slot->len))
     return VNET_API_ERROR_INVALID_VALUE;
   if (e->kind <= DOMAIN_REGEX)
-    return all_zero (e->group, sizeof (e->group)) ? 0 : VNET_API_ERROR_INVALID_VALUE;
+    {
+      slot->fib_slot = e->domain_index;
+      return all_zero (e->group, sizeof (e->group)) ? 0 : VNET_API_ERROR_INVALID_VALUE;
+    }
   if (e->kind <= DOMAIN_MATCH && e->domain_index)
     return VNET_API_ERROR_INVALID_VALUE;
   if (all_zero (e->group, sizeof (e->group)))

@@ -156,7 +156,7 @@ vl_api_mihomo_dns_rules_get_t_handler (vl_api_mihomo_dns_rules_get_t *mp)
   REPLY_MACRO3_END (VL_API_MIHOMO_DNS_RULES_GET_REPLY, bytes, ({
 		      rmp->count = count;
 		      if (bytes)
-			clib_memcpy_fast (rmp->rules, dns_policy.rules + mp->offset, bytes);
+			dns_rules_encode (rmp->rules, mp->offset, count);
 		    }));
 }
 
@@ -212,7 +212,7 @@ encode_policy (vl_api_mihomo_dns_policy_get_reply_t *rmp)
   rmp->staged_count = count > DNS_POLICY_PAGE ? count : 0;
   rmp->count = rmp->staged_count ? 0 : count;
   if (rmp->count)
-    clib_memcpy_fast (rmp->rules, dns_policy.rules, vec_bytes (dns_policy.rules));
+    dns_rules_encode (rmp->rules, 0, count);
 }
 
 static void
@@ -223,7 +223,8 @@ vl_api_mihomo_dns_policy_get_t_handler (vl_api_mihomo_dns_policy_get_t *mp)
   if (paged || vec_len (dns_policy.geo))
     hash_set (dns_geo_readers, mp->client_index, 1);
   int rv = 0;
-  REPLY_MACRO3_END (VL_API_MIHOMO_DNS_POLICY_GET_REPLY, paged ? 0 : vec_bytes (dns_policy.rules),
+  REPLY_MACRO3_END (VL_API_MIHOMO_DNS_POLICY_GET_REPLY,
+		    paged ? 0 : vec_len (dns_policy.rules) * sizeof (rmp->rules[0]),
 		    ({ encode_policy (rmp); }));
 }
 

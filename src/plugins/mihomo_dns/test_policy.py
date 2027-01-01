@@ -88,6 +88,8 @@ def check_policy(client, root, workers, probe):
     assert replace() == 0
     initial = api.mihomo_dns_policy_get()
     assert initial.endpoint_count == 6 and initial.count == len(rules)
+    assert [r.pattern for r in initial.rules[:-1]] == [r["pattern"] for r in rules[:-1]]
+    assert str(initial.rules[-1].prefix) == "203.0.113.0/24"
     assert replace(fallback=7) < 0
     assert replace() == 0
     assert api.mihomo_dns_policy_get().rules == initial.rules
@@ -143,6 +145,9 @@ def check_policy(client, root, workers, probe):
     wait_for(lambda: lookup("outside.test", poll=True).state == 2)
     assert sum(probe.values("fallback_queries")) == 7
     page = [dict(kind=1, resolver_id=3, pattern=f"host{i}.test") for i in range(96)]
+    page[0]["pattern"] = ".".join(["A" * 63] * 3 + ["B" * 61])
+    page[1] = dict(kind=4, resolver_id=3, pattern="child.test")
+    page[2] = dict(kind=1, resolver_id=5, pattern="host95.test")
     tail = [
         dict(kind=6, resolver_id=5, pattern="a.b"),
         dict(kind=7, resolver_id=3, pattern=r"^node[0-9]+\.test$"),
@@ -179,11 +184,30 @@ def check_policy(client, root, workers, probe):
     assert api.mihomo_dns_rules_get(offset=0).retval < 0
     snap = api.mihomo_dns_policy_get()
     assert snap.staged_count == 99 and snap.count == 0
-    assert api.mihomo_dns_rules_get(offset=96).count == 3
-    verify("host95.test", 1, 3)
+    first = api.mihomo_dns_rules_get(offset=0).rules
+    assert [r.pattern for r in first] == [r["pattern"].lower() for r in page]
+    assert first[2].resolver_id == 5 and first[95].resolver_id == 3
+    assert [r.pattern for r in api.mihomo_dns_rules_get(offset=96).rules] == [
+        r["pattern"] for r in tail
+    ]
+    verify("host95.test", 1, 5)
     verify("a.b.test", 2, 5)
     verify("axb.test", 1, 4)
     verify("node42.test", 1, 3)
+    # Equal-length edits preserve every offset but must invalidate the snapshot.
+    for rule, pattern in [
+        (page[1], "other.test"),
+        (page[3], "edit3.test"),
+        (tail[0], "b.c" if patterns else "b.c.test"),
+    ]:
+        rule["pattern"] = pattern
+        stage()
+        assert publish() == 0
+        assert api.mihomo_dns_rules_get(offset=0).retval < 0
+        assert api.mihomo_dns_policy_get().staged_count == 99
+    assert api.mihomo_dns_rules_get(offset=1).rules[0].pattern == "other.test"
+    assert api.mihomo_dns_rules_get(offset=3).rules[0].pattern == "edit3.test"
+    assert api.mihomo_dns_rules_get(offset=96).rules[0].pattern == tail[0]["pattern"]
     previous = tail[1]["pattern"]
     tail[1] = dict(kind=7, resolver_id=3, pattern="[")
     stage()

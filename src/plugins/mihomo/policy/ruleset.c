@@ -310,7 +310,7 @@ int
 ruleset_check_publish (u64 replaced, u64 next, u64 temporary, domain_table_t *old,
 		       domain_table_t *table)
 {
-  if (!domain_counters_fit (old ? vec_len (old->groups) : 0, vec_len (table->groups)))
+  if (!domain_counters_fit (old ? domain_slot_count (old) : 0, domain_slot_count (table)))
     {
       failures++;
       account ();
@@ -388,7 +388,7 @@ ruleset_begin (vl_api_mihomo_ruleset_begin_t *mp, u64 *handle)
   u->counts[POLICY] = mp->policy_count;
   u->counts[PREFIXES] = mp->fib_count;
   u->expires = vlib_time_now (vlib_get_main ()) + RULESET_IDLE;
-  u64 charge = RULESET_DOMAIN_BYTES * mp->domain_count + RULESET_POLICY_BYTES * mp->policy_count +
+  u64 charge = RULESET_KEY_BYTES * mp->domain_count + RULESET_POLICY_BYTES * mp->policy_count +
 	       RULESET_FIB_BYTES * mp->fib_count;
   u64 temp = 1024 + 96ULL * mp->domain_count + 32ULL * mp->policy_count + 80ULL * mp->fib_count;
   /* Reserve both publication bitmaps, including a full withdrawal. */
@@ -572,6 +572,30 @@ unchanged (upload_t *u, ruleset_t *old)
 	 !memcmp (a->strings, b->strings, vec_bytes (a->strings));
 }
 
+/* A managed policy owns its table. Assign one dense route per group in
+   occurrence order and compile it into each validated row, including copies.
+   Duplicate names may select different groups, so use the original key ID. */
+static int
+prepare_routes (upload_t *u)
+{
+  domain_table_t *t = &u->table;
+  uword *slots = 0;
+  for (u32 i = 0; i < vec_len (t->groups); i++)
+    {
+      index_t group = t->groups[i];
+      if (hash_get (slots, group))
+	continue;
+      hash_set (slots, group, vec_len (t->index->slot_keys));
+      vec_add1 (t->index->slot_keys, i);
+    }
+  domain_slot_t *e;
+  vec_foreach (e, u->policy.entries)
+    if (e->kind <= DOMAIN_REGEX)
+      e->fib_slot = *hash_get (slots, t->groups[e->domain_index]);
+  hash_free (slots);
+  return reserve (u, RULESET_ROUTE_BYTES * domain_slot_count (t), 0);
+}
+
 static int
 prepare (upload_t *u, ruleset_t *old)
 {
@@ -602,6 +626,8 @@ prepare (upload_t *u, ruleset_t *old)
       fib_table_find (FIB_PROTOCOL_DOMAIN, u->table.id) != INDEX_INVALID)
     return VNET_API_ERROR_RSRC_IN_USE;
   int rv = domain_prepare_policy (p, &u->table);
+  if (!rv)
+    rv = prepare_routes (u);
   return rv ? rv : domain_compile (&u->table);
 }
 

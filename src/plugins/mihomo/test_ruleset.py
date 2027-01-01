@@ -108,6 +108,10 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         measure("staged")
         commit(handle)
         measure("commit")
+        summary = "show domain fib table 101 summary"
+        assert "entries 2 " in ok(api.cli_inband(cmd=summary)).reply
+        detail = ok(api.cli_inband(cmd="show domain fib table 101")).reply
+        assert "[1] kind 1 large.example" in detail
         assert not list(api.mihomo_domain_table_dump())
         assert not list(api.mihomo_domain_policy_dump())
         assert not list(api.mihomo_rule_dump())
@@ -165,8 +169,8 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
             api.mihomo_ruleset_begin(
                 table_id=101,
                 domain_table_id=101,
-                domain_count=200000,
-                policy_count=200001,
+                domain_count=524288,
+                policy_count=524288,
             ).retval
             < 0
         )
@@ -233,8 +237,35 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
                     "allow" if remove else "deny"
                 )
             measure(f"middle -{remove} +{add}")
+        # Recompile copied rows when a shared route splits, moves or merges.
+        for i, groups in enumerate(
+            [("deny", "deny"), ("deny", "allow"), ("allow", "deny"), ("allow", "allow")]
+        ):
+            handle = begin(2, 3, 0)
+            append(handle, 1, 0, [row(1, g, "large.example") for g in groups])
+            if i:
+                append(handle, 2, 0, count=3)
+            else:
+                append(handle, 2, 0, [row(1, index=1), row(1), row(7, "deny")])
+            commit(handle)
+            assert get().domain_count == 2
+            assert (
+                f"entries {len(set(groups))} " in ok(api.cli_inband(cmd=summary)).reply
+            )
+            assert get(stream_id=1, offset=1, limit=1).entries[0].group == groups[1]
+            entry = get(stream_id=2, limit=1).entries[0]
+            assert entry.domain_index == 1 and str(entry.prefix) == "0.0.0.0/0"
+            packet(fake, 910 + i, 5110 + i)
+            if groups[1] == "allow":
+                forwarded(910 + i)
+            else:
+                time.sleep(0.05)
+                assert not any(
+                    IP in pkt and pkt[IP].id == 910 + i for pkt in packets(1)
+                )
         commit(begin(0, 0, 0))
         assert not get().domain_count
+        assert "domain table 101" not in ok(api.cli_inband(cmd=summary)).reply
         stats.refresh()
         assert stats["/mihomo/rules/current-bytes"] == 0
         measure("clear")
@@ -251,7 +282,7 @@ def check_ruleset(api, workers, capacity, client, pid, runtime):
         # Allow either upload by itself, but not their combined resident charge.
         ok(api.cli_inband(cmd="ip table add 102"))
         handles = []
-        count = 90016
+        count = 262176
         for table in (101, 102):
             ok(api.mihomo_ruleset_get(table_id=table))
             handle = ok(
